@@ -1,0 +1,6 @@
+[submodule "k6s-onos-transport"]
+	path = k6s-onos-transport
+	url = https://gitlab.lasse.ufpa.br/nextwins/wp1/k6s-onos-transport
+[submodule "k6s-telegraf"]
+	path = k6s-telegraf
+	url = https://gitlab.lasse.ufpa.br/nextwins/wp1/k6s-telegraf
