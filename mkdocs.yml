@@ -1,0 +1,8 @@
+site_name: "Lab WP1 - Ka6s Testbed"
+theme:
+  name: material  
+
+nav:
+  - Home: index.md
+  - Teste K8s: teste.md
+  - Proposal: proposal.md
