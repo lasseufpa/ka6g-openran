@@ -1,10 +1,14 @@
 # KA6G ADR-0003: Selection of Single-Node etcd and Control Plane Strategy
 
-status: "accepted" 
-date: 2026-05-05 
-decision-makers: Kauan Miranda (WP1 Member) 
-consulted: NexTwins WP1 Team
-informed: NexTwins Group
+**Status**: Accepted 
+
+**Date**: 2026-05-05 
+
+**Decision-Makers**: Kauan Miranda (WP1 Member) 
+
+**Consulted**: NexTwins WP1 Team
+
+**Informed**: NexTwins Group
 
 ## **Context and Problem Statement**
 

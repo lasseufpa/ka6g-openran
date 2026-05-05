@@ -1,10 +1,14 @@
 # KA6G ADR-0002: Selection of Proxmox VE and KVM Virtualization for KA6G Testbed
 
-status: "accepted"
-date: 2025-08-31
-decision-makers: Cleverson Nahum (WP1 Lead)
-consulted: NexTwins Group
-informed: LASSE Infra Team
+**Status**: Accepted
+
+**Date**: 2025-08-31
+
+**Decision-Makers**: Cleverson Nahum (WP1 Lead)
+
+**Consulted**: NexTwins Group
+
+**Informed**: LASSE Infra Team
 
 ## **Context and Problem Statement**
 

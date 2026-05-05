@@ -1,10 +1,14 @@
 # KA6G ADR-0004: Selection of Kube-OVN and Multus CNI for 5G Networking
 
-status: "accepted" 
-date: 2026-01-15 
-decision-makers: Kauan Miranda 
-consulted: NexTwins WP1 Team 
-informed: NexTwins Group
+**Status**: Accepted 
+
+**Date**: 2026-01-15 
+
+**Decision-Makers**: Kauan Miranda 
+
+**Consulted**: NexTwins WP1 Team 
+
+**Informed**: NexTwins Group
 
 ## **Context and Problem Statement**
 

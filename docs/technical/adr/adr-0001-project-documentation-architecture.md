@@ -1,10 +1,14 @@
 # KA6G ADR-0001: Adoption of MkDocs and Hub-and-Spoke Architecture for Project Documentation
 
-status: "accepted" 
-date: 2026-05-05 
-decision-makers: Kauan Miranda Tavares (WP1 Member) 
-consulted: Cleverson Nahum (WP1 Lead) 
-informed: NexTwins WP1 Team
+**Status**: Accepted
+
+**Date**: 2026-05-05 
+
+**Decision-Makers**: Kauan Miranda Tavares (WP1 Member) 
+
+**Consulted**: Cleverson Nahum (WP1 Lead) 
+
+**Informed**: NexTwins WP1 Team
 
 ## **Context and Problem Statement**
 
