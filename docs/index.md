@@ -1,12 +1,16 @@
-# Lab WP1 - Portal Técnico
+# Technical Documentation
 
-Bem-vindo ao portal de documentação do repositório **ka6s-testbed**. 
+Welcome to the Technical Documentation section of the KA6G Testbed. This area houses all deep-dive architectural documents, standard operating procedures, and design files specific to the infrastructure setup and validation.
 
-Este ambiente foi projetado para centralizar o conhecimento sobre nossa infraestrutura 5G e experimentos de rede.
+## Section Overview
 
-## Links Rápidos
+* **[Architecture Decision Records (ADRs)](adr/index.md):** The historical log of critical design choices, answering the "Why" behind our infrastructure.
+* **[Diagrams & Topology](diagrams/index.md):** Visual representations of our physical and logical networks, including Kubernetes arrangements and Proxmox hypervisors.
+* **[Specifications (Specs)](specs/index.md):** Detailed technical setups and cluster configurations.
+
+## Root Documents
+* [Testbed Proposal](proposal.md)
 * [Teste do Kubernetes](teste.md)
-* [Repositório Central](https://gitlab.lasse.ufpa.br/nextwins/wp1/wp1-docs)
 
-!!! info "Nota"
-    Esta documentação é gerada automaticamente via MkDocs e servida dentro de um cluster Kubernetes bare-metal.
+!!! tip "Traceability"
+    All technical documents here are strictly linked to their originating discussions in the [WP1 Admin Repository](https://gitlab.lasse.ufpa.br/nextwins/wp1/admin). Look for the "References" section at the bottom of each page.
