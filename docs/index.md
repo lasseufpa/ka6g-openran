@@ -33,11 +33,9 @@ Following the **KA6G Documentation Standard**, information in this repository is
 
 ## 3. Quick Start for Researchers
 
-To begin working with the testbed, follow the established onboarding flow in the project "Brain":
+To begin working with the testbed, read the KA6G cluster setup specification:
 
-1.  **Onboarding**: Complete the environment setup described in the [Global Onboarding Guide](https://wp1-docs.lasse.ufpa.br/onboarding/env-setup).
-2.  **Infrastructure State**: Review the [Kubespray Technical Specification](./technical/specs/kubespray-specification.md) to understand the current cluster limits.
-3.  **Execution**: Use the [Cluster Initialization Runbook](./runbooks/init-cluster-guide.md) before running any new experimental scenarios.
+- **Infrastructure State**: Review the [Kubespray Technical Specification](./technical/specs/cluster-setup.md) to understand the current cluster limits.
 
 ---
 
