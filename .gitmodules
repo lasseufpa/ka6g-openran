@@ -1,0 +1,12 @@
+[submodule "ran-helm-charts"]
+	path = ran-helm-charts
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ran-helm-charts.git
+[submodule "core-helm-charts"]
+	path = core-helm-charts
+	url = https://gitlab.lasse.ufpa.br/nextwins/wp1/core-helm-charts
+[submodule "tn-mininet-charts"]
+	path = tn-mininet-charts
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/tn-mininet-charts.git
+[submodule "xapps/kpm-python-xapp"]
+	path = xapps/kpm-python-xapp
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/kpm-python-xapp.git
