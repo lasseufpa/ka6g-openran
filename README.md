@@ -127,6 +127,11 @@ gNB"). See [`oai-gnb/README.md`](ran-helm-charts/oai-gnb/README.md) for details.
 The **OCUDU (srsRAN) gNB** is the main deployment here. See
 [`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md) for the full
 description of the folder, the network modes and the N2/N3 entrypoint fix.
+The container image is pinned in `values.yaml` (`image.tag`); OCUDU publishes
+**nightly** images whose dated tags are cleaned up after ~a few weeks to a month,
+so on `ImagePullBackOff` / `not found` just bump `image.tag` to a current tag or
+`latest` — see the "Updating the OCUDU image" section in
+[`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md).
 
 #### Deploy
 
