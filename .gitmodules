@@ -10,3 +10,6 @@
 [submodule "xapps/kpm-python-xapp"]
 	path = xapps/kpm-python-xapp
 	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/kpm-python-xapp.git
+[submodule "k8s/kubespray"]
+	path = k8s/kubespray
+	url = https://github.com/kubernetes-sigs/kubespray.git

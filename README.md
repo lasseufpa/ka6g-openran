@@ -13,6 +13,15 @@ deploy/remove commands and points you to the right place for details.
 | [`ran-helm-charts/`](ran-helm-charts/README.md) | RAN gNBs (OAI / OCUDU) | [README](ran-helm-charts/README.md) |
 | [`xapps/`](xapps/kpm-python-xapp/README.md) | RIC xApps (KPM `hw-python`) | [README](xapps/kpm-python-xapp/README.md) |
 
+---
+
+## Prerequisites
+
+A **Kubernetes cluster must be created first**, before deploying any of the
+components below. The cluster is provisioned with **Kubespray** using the
+inventory in [`k8s/`](k8s/README.md) — see [`k8s/README.md`](k8s/README.md) for
+the commands to create the cluster, add/remove nodes and upgrade it.
+
 Deployment order (after the cluster and the RIC platform are up):
 
 1. Transport network with Mininet *(optional)*
