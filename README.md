@@ -22,6 +22,9 @@ components below. The cluster is provisioned with **Kubespray** using the
 inventory in [`k8s/`](k8s/README.md) — see [`k8s/README.md`](k8s/README.md) for
 the commands to create the cluster, add/remove nodes and upgrade it.
 
+The **LLM deployment** is also a prerequisite — see
+[`vllm-helm-chart/README.md`](vllm-helm-chart/README.md) for how to deploy it.
+
 Deployment order (after the cluster and the RIC platform are up):
 
 1. Transport network with Mininet *(optional)*

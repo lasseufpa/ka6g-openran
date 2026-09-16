@@ -13,3 +13,6 @@
 [submodule "k8s/kubespray"]
 	path = k8s/kubespray
 	url = https://github.com/kubernetes-sigs/kubespray.git
+[submodule "vllm-helm-chart"]
+	path = vllm-helm-chart
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/vllm-helm-chart.git
