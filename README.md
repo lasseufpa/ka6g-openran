@@ -13,6 +13,16 @@ deploy/remove commands and points you to the right place for details.
 | [`ran-helm-charts/`](ran-helm-charts/README.md) | RAN gNBs (OAI / OCUDU) | [README](ran-helm-charts/README.md) |
 | [`xapps/`](xapps/kpm-python-xapp/README.md) | RIC xApps (KPM `hw-python`) | [README](xapps/kpm-python-xapp/README.md) |
 
+Each component is deployed into its own namespace:
+
+| Namespace | Contents |
+| --- | --- |
+| `tp-net` | Transport network — ONOS + Mininet (section 1) |
+| `core` | 5G Core — Open5GS, including its AMF/UPF Multus NADs (section 2) |
+| `ran` | RAN gNBs — OAI / OCUDU, including their Multus NADs (section 3) |
+
+The RIC platform and the xApps run in `ricplt` / `ricxapp` (section 4).
+
 ---
 
 ## Prerequisites
@@ -47,6 +57,9 @@ transport), skip this section and use the `direct` mode described below.
 > runtime source tree must exist on the worker node (`/opt/mininet/runtime`).
 > The chart creates the `nad-mininet` NAD it needs itself — no external NADs are
 > required.
+
+The `tp-net` namespace must be created before deploying this section:
+`kubectl create namespace tp-net`.
 
 Deploy (ONOS first, then Mininet):
 
@@ -83,22 +96,24 @@ provisioning, Multus N2/N3). See
 
 ### Deploy
 
+The `core` namespace must exist first (`kubectl create namespace core`). Its
+AMF/UPF NADs are created by the chart **into the release namespace**, so that
+must match `multus.amf.namespace` / `multus.upf.namespace` in
+`core-helm-charts/open5gs/open5gs/values.yaml`.
+
 ```bash
 cd core-helm-charts/open5gs
 
 # Only needed on a fresh clone: vendors the upstream charts into open5gs/charts/
 ./build.sh
 
-helm install open5gs open5gs -n tp-net --post-renderer ./post-render.sh
+helm install open5gs open5gs -n core --post-renderer ./post-render.sh
 ```
-
-The `tp-net` namespace must exist (created above by the transport network, or
-with `kubectl create namespace tp-net`).
 
 ### Remove
 
 ```bash
-helm uninstall open5gs -n tp-net
+helm uninstall open5gs -n core
 ```
 
 This also removes the Multus NADs and the chart-managed `open5gs-mongodb` PVC.
@@ -116,8 +131,8 @@ The core supports two topologies, selected with `multus.mode` in
 To switch mode on a running deployment:
 
 ```bash
-helm upgrade open5gs open5gs/open5gs -n tp-net --post-renderer open5gs/post-render.sh --set multus.mode=direct
-kubectl rollout restart deploy/open5gs-amf deploy/open5gs-upf -n tp-net
+helm upgrade open5gs open5gs/open5gs -n core --post-renderer open5gs/post-render.sh --set multus.mode=direct
+kubectl rollout restart deploy/open5gs-amf deploy/open5gs-upf -n core
 ```
 
 ---
@@ -147,6 +162,10 @@ so on `ImagePullBackOff` / `not found` just bump `image.tag` to a current tag or
 
 #### Deploy
 
+The `ran` namespace must exist first (`kubectl create namespace ran`). The NAD
+manifests declare `namespace: ran`, which must match the
+`k8s.v1.cni.cncf.io/networks` annotation in `values.yaml`.
+
 ```bash
 cd ran-helm-charts/ocudu-gnb
 
@@ -156,14 +175,14 @@ kubectl apply -f ocudu-nads.yaml            # direct to the 5G Core
 kubectl apply -f ocudu-nads-mininet.yaml    # through Mininet
 
 # 2. Install/upgrade the gNB (post-renderer injects the entrypoint fix):
-helm upgrade --install ocudu-gnb ./ocudu_helm/charts/ocudu-gnb -n tp-net \
+helm upgrade --install ocudu-gnb ./ocudu_helm/charts/ocudu-gnb -n ran \
   -f values.yaml --post-renderer ./post-render.py
 ```
 
 #### Remove
 
 ```bash
-helm uninstall ocudu-gnb -n tp-net
+helm uninstall ocudu-gnb -n ran
 
 # remove the NAD set you applied above:
 kubectl delete -f ocudu-nads.yaml           # or ocudu-nads-mininet.yaml
