@@ -16,3 +16,6 @@
 [submodule "vllm-helm-chart"]
 	path = vllm-helm-chart
 	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/vllm-helm-chart.git
+[submodule "ops"]
+	path = ops
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ops.git
