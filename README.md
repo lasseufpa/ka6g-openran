@@ -91,14 +91,16 @@ troubleshooting.
 ## 2. 5G Core — Open5GS (`core-helm-charts`)
 
 This folder deploys the **5G Core with Open5GS** (5G SA, MongoDB, subscriber
-provisioning, Multus N2/N3). See
+provisioning, Multus N2/N3). Subscriber provisioning runs as a Job that batches
+the configured subscriber records into MongoDB; Helm waits for this Job to
+finish before reporting a successful deployment. See
 [`core-helm-charts/README.md`](core-helm-charts/README.md) for the full design.
 
 ### Deploy
 
-The `core` namespace must exist first (`kubectl create namespace core`). Its
-AMF/UPF NADs are created by the chart **into the release namespace**, so that
-must match `multus.amf.namespace` / `multus.upf.namespace` in
+The chart creates the `core` namespace if needed. Its AMF/UPF NADs are created
+by the chart **into the release namespace**, so that must match
+`multus.amf.namespace` / `multus.upf.namespace` in
 `core-helm-charts/open5gs/open5gs/values.yaml`.
 
 ```bash
@@ -107,7 +109,9 @@ cd core-helm-charts/open5gs
 # Only needed on a fresh clone: vendors the upstream charts into open5gs/charts/
 ./build.sh
 
-helm install open5gs open5gs -n core --post-renderer ./post-render.sh
+helm upgrade --install open5gs open5gs -n core --create-namespace \
+  --post-renderer ./post-render.sh \
+  --wait --wait-for-jobs --timeout 15m
 ```
 
 ### Remove
@@ -131,7 +135,9 @@ The core supports two topologies, selected with `multus.mode` in
 To switch mode on a running deployment:
 
 ```bash
-helm upgrade open5gs open5gs/open5gs -n core --post-renderer open5gs/post-render.sh --set multus.mode=direct
+helm upgrade open5gs core-helm-charts/open5gs/open5gs -n core \
+  --post-renderer core-helm-charts/open5gs/post-render.sh \
+  --set multus.mode=direct
 kubectl rollout restart deploy/open5gs-amf deploy/open5gs-upf -n core
 ```
 
@@ -159,6 +165,9 @@ The container image is pinned in `values.yaml` (`image.tag`); OCUDU publishes
 so on `ImagePullBackOff` / `not found` just bump `image.tag` to a current tag or
 `latest` — see the "Updating the OCUDU image" section in
 [`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md).
+
+Deploy the RAN after the core is ready. The OCUDU gNB command below is
+unchanged; choose the NAD set matching the core's `multus.mode`.
 
 #### Deploy
 
