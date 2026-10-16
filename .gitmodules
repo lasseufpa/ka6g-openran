@@ -19,3 +19,6 @@
 [submodule "ops"]
 	path = ops
 	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ops.git
+[submodule "xapps/ccc-python-x-app"]
+	path = xapps/ccc-python-x-app
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ccc-python-x-app.git
