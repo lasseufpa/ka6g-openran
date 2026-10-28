@@ -140,3 +140,17 @@ unsafe_show_logs: false
 
 ## If enabled it will allow kubespray to attempt setup even if the distribution is not supported. For unsupported distributions this can lead to unexpected failures in some cases.
 allow_unsupported_distribution_setup: false
+
+## Extra kernel tunables, applied on every node by the kubernetes/preinstall role
+## (tasks/0080-system-configurations.yml) and persisted in sysctl_file_path
+## (/etc/sysctl.d/99-sysctl.conf by default).
+##
+## inotify instances are accounted per-UID and every container runs as root, so
+## the kernel default (128) is shared by kubelet, by each
+## containerd-shim-runc-v2 and by every in-container process. On the node hosting
+## the near-RT RIC the post-reboot demand is ~134 instances, which made new pods
+## fail in inotify_init1() with EMFILE ("Too many open files") — this crashed
+## every replacement e2term pod and blocked the Argo e2term -> e2mgr -> gNB
+## recovery cascade after the power outage.
+additional_sysctl:
+  - { name: fs.inotify.max_user_instances, value: 1024 }
