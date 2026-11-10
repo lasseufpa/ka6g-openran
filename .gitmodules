@@ -22,3 +22,6 @@
 [submodule "xapps/ccc-python-x-app"]
 	path = xapps/ccc-python-x-app
 	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ccc-python-x-app.git
+[submodule "rics/near-rt-ric/ric-dep"]
+	path = rics/near-rt-ric/ric-dep
+	url = https://gerrit.o-ran-sc.org/r/ric-plt/ric-dep

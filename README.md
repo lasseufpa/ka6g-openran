@@ -135,7 +135,7 @@ The core supports two topologies, selected with `multus.mode` in
 To switch mode on a running deployment:
 
 ```bash
-helm upgrade open5gs core-helm-charts/open5gs/open5gs -n core \
+helm upgrade --install open5gs core-helm-charts/open5gs/open5gs -n core \
   --post-renderer core-helm-charts/open5gs/post-render.sh \
   --set multus.mode=direct
 kubectl rollout restart deploy/open5gs-amf deploy/open5gs-upf -n core
@@ -183,10 +183,21 @@ kubectl apply -f ocudu-nads.yaml            # direct to the 5G Core
 #   or
 kubectl apply -f ocudu-nads-mininet.yaml    # through Mininet
 
-# 2. Install/upgrade the gNB (post-renderer injects the entrypoint fix):
+# 2. Create the NETCONF system-auth Secret (required because O1 is enabled):
+python3 -c 'import secrets; print("password=" + secrets.token_urlsafe(32))' \
+  | kubectl create secret generic ocudu-netconf-auth -n ran \
+      --from-env-file=/dev/stdin --dry-run=client -o yaml \
+  | kubectl apply -f -
+
+# 3. Install/upgrade the gNB (post-renderer injects the local overrides):
 helm upgrade --install ocudu-gnb ./ocudu_helm/charts/ocudu-gnb -n ran \
   -f values.yaml --post-renderer ./post-render.py
 ```
+
+The Secret provides the shared NETCONF system-auth password to the server and
+O1 adapter. Keep it unchanged for a permanent credential; after rotation,
+restart the gNB pod and update the SDNC device credential to match. See
+[`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md) for details.
 
 #### Remove
 
