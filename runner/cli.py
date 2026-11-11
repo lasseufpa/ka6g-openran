@@ -139,6 +139,12 @@ def _validate(plan) -> int:
             f"    {gnb.id} -> {core.id}: {gnb.namespace}/{core.namespace} "
             f"({mode}), node {gnb.node}"
         )
+        # The three selectors are the ones a future scenario will change, so
+        # `validate` names them rather than leaving them implicit.
+        print(
+            f"      {gnb.kind.value} / {gnb.split.value} / "
+            f"{gnb.radio.frontend.value} radio"
+        )
     for warning in testbed.warnings:
         print(f"  warning: {warning}")
     return 0

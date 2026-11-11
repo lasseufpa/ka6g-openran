@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -192,6 +193,81 @@ class Core:
     via_transport: bool
 
 
+class GnbKind(StrEnum):
+    """The gNB **software**: which implementation a ``gnbs[]`` entry deploys.
+
+    One gNB per entry, but not one implementation forever: OCUDU is the
+    reference today, OpenAirInterface is the intended alternative.  The value
+    selects the renderer (chart values, image, config-file format) and the
+    Deployment name the gates look for, so adding an implementation is a new
+    module plus an entry in :data:`SUPPORTED_GNB_KINDS` -- nothing else in the
+    runner needs to know which one is running.
+    """
+
+    OCUDU = "ocudu"
+    OAI = "oai"
+
+
+class GnbSplit(StrEnum):
+    """Where the CU/DU boundary sits.
+
+    ``monolithic`` runs CU and DU in one process, which is what the testbed
+    does today.  ``cu-du`` separates them: that introduces an F1 interface (its
+    own addressing) and a second Deployment per cell.
+    """
+
+    MONOLITHIC = "monolithic"
+    CU_DU = "cu-du"
+
+
+class RadioFrontend(StrEnum):
+    """How the radio front end is attached to the gNB.
+
+    ``oran`` is a radio unit on a 7.2 split: the gNB binds an SR-IOV VF to DPDK
+    and speaks OFH to an external O-RU, whose MAC is a *node* fact.  ``usrp`` is
+    an SDR on the host instead: no VF, no O-RU, different clock/gain handling.
+    """
+
+    ORAN = "oran"
+    USRP = "usrp"
+
+
+#: What the runner can actually deploy TODAY.
+#:
+#: The schema accepts every value above -- a scenario can be written before the
+#: code catches up -- but an entry naming an unimplemented option is REFUSED at
+#: parse time, with a message saying what this runner does deploy.  The
+#: alternative (quietly rendering the OCUDU monolithic gNB anyway) would bring up
+#: something the file does not describe, and the first symptom would be a cell
+#: that starts and never carries traffic.
+SUPPORTED_GNB_KINDS: tuple[GnbKind, ...] = (GnbKind.OCUDU,)
+SUPPORTED_GNB_SPLITS: tuple[GnbSplit, ...] = (GnbSplit.MONOLITHIC,)
+SUPPORTED_RADIO_FRONTENDS: tuple[RadioFrontend, ...] = (RadioFrontend.ORAN,)
+
+
+def _choice(
+    value: Any,
+    enum_type: type[StrEnum],
+    where: str,
+    implemented: tuple[StrEnum, ...],
+) -> Any:
+    """Parse one selector, distinguishing "typo" from "not implemented yet"."""
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where}: expected a string, got {value!r}")
+    try:
+        choice = enum_type(value.strip().lower())
+    except ValueError:
+        known = ", ".join(sorted(member.value for member in enum_type))
+        raise ConfigError(f"{where}: {value!r} is not one of: {known}") from None
+    if choice not in implemented:
+        ready = ", ".join(sorted(member.value for member in implemented))
+        raise ConfigError(
+            f"{where}: {choice.value!r} is recognised but not implemented yet; "
+            f"this runner can deploy: {ready}"
+        )
+    return choice
+
+
 @dataclass(frozen=True)
 class Radio:
     plmn: Plmn
@@ -199,6 +275,8 @@ class Radio:
     gnb_id: int
     pci: int
     slices: tuple[int, ...]
+    #: How the radio front end is attached.  See :class:`RadioFrontend`.
+    frontend: RadioFrontend = RadioFrontend.ORAN
 
 
 @dataclass(frozen=True)
@@ -208,6 +286,10 @@ class Gnb:
     node: str
     core: str
     radio: Radio
+    #: Which gNB software this entry deploys.  See :class:`GnbKind`.
+    kind: GnbKind = GnbKind.OCUDU
+    #: Where the CU/DU boundary is.  See :class:`GnbSplit`.
+    split: GnbSplit = GnbSplit.MONOLITHIC
 
 
 @dataclass(frozen=True)
@@ -473,7 +555,9 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
 
 def _parse_radio(raw: Any, where: str) -> Radio:
     data = _require_mapping(raw if raw is not None else {}, where)
-    _reject_unknown(data, {"plmn", "tac", "gnb_id", "pci", "slices"}, where)
+    _reject_unknown(
+        data, {"frontend", "plmn", "tac", "gnb_id", "pci", "slices"}, where
+    )
     slices_raw = data.get("slices", list(DEFAULT_SLICES))
     if not isinstance(slices_raw, list) or not slices_raw:
         raise ConfigError(f"{where}.slices: expected a non-empty list of SSTs")
@@ -486,6 +570,12 @@ def _parse_radio(raw: Any, where: str) -> Radio:
         gnb_id=_as_int(_require(data, "gnb_id", where), f"{where}.gnb_id"),
         pci=_as_int(data.get("pci", 1), f"{where}.pci"),
         slices=slices,
+        frontend=_choice(
+            data.get("frontend", RadioFrontend.ORAN.value),
+            RadioFrontend,
+            f"{where}.frontend",
+            SUPPORTED_RADIO_FRONTENDS,
+        ),
     )
 
 
@@ -499,7 +589,7 @@ def _parse_gnbs(raw: Any) -> tuple[Gnb, ...]:
         where = f"gnbs[{index}]"
         data = _require_mapping(item, where)
         _reject_unknown(
-            data, {"id", "namespace", "node", "core", "radio"}, where
+            data, {"id", "namespace", "node", "core", "kind", "split", "radio"}, where
         )
         gnbs.append(
             Gnb(
@@ -510,6 +600,18 @@ def _parse_gnbs(raw: Any) -> tuple[Gnb, ...]:
                 node=_as_str(_require(data, "node", where), f"{where}.node"),
                 core=_as_str(_require(data, "core", where), f"{where}.core"),
                 radio=_parse_radio(data.get("radio"), f"{where}.radio"),
+                kind=_choice(
+                    data.get("kind", GnbKind.OCUDU.value),
+                    GnbKind,
+                    f"{where}.kind",
+                    SUPPORTED_GNB_KINDS,
+                ),
+                split=_choice(
+                    data.get("split", GnbSplit.MONOLITHIC.value),
+                    GnbSplit,
+                    f"{where}.split",
+                    SUPPORTED_GNB_SPLITS,
+                ),
             )
         )
     return tuple(gnbs)

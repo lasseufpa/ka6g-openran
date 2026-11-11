@@ -19,12 +19,14 @@ Two things here are not obvious:
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from ..addressing import AddressPlan, PairPlan
+from ..config import GnbKind
 from ..errors import RenderError
 
 #: Image path inside the registry.  The tag is left to the chart (OCUDU
@@ -41,6 +43,56 @@ GNB_ID_BIT_LENGTH = 22
 
 NAD_N2 = "ocudu-gnb-n2"
 NAD_N3 = "ocudu-gnb-n3"
+
+
+@dataclass(frozen=True)
+class GnbProfile:
+    """Everything the rest of the runner needs to know about one implementation.
+
+    Naming a gNB implementation is not a label: the chart to install, the
+    release name to uninstall, the Deployment the gates look for and even the
+    NAD names differ.  They live here, keyed by :class:`GnbKind`, so adding
+    OpenAirInterface or a CU/DU split is a new profile plus a renderer -- the
+    steps and the Argo catalog stay untouched because they ask for the profile
+    instead of hardcoding "ocudu-gnb".
+    """
+
+    #: Helm chart directory under `ran-helm-charts/`.
+    chart: str
+    #: Helm release name inside the namespace.
+    release: str
+    #: Deployment name the gates and remediation target.
+    deploy: str
+    #: NAD names, which are namespace-scoped but still implementation-specific.
+    nad_n2: str
+    nad_n3: str
+
+
+PROFILES: dict[GnbKind, GnbProfile] = {
+    GnbKind.OCUDU: GnbProfile(
+        chart="ocudu-gnb",
+        release="ocudu-gnb",
+        deploy="ocudu-gnb",
+        nad_n2=NAD_N2,
+        nad_n3=NAD_N3,
+    ),
+}
+
+
+def profile(kind: GnbKind) -> GnbProfile:
+    """The naming profile for one implementation.
+
+    Config validation already refuses an unimplemented kind, but this is the
+    seam a new one plugs into, so it fails loudly here too rather than rendering
+    OCUDU values for something else.
+    """
+    try:
+        return PROFILES[kind]
+    except KeyError:  # pragma: no cover - guarded by config validation
+        raise RenderError(
+            f"no gNB profile for kind {kind.value!r}; implemented: "
+            f"{', '.join(sorted(k.value for k in PROFILES))}"
+        ) from None
 
 #: Route to the whole 172.21.0.0/16 in mininet mode (the reference NADs do
 #: this; the specific /22 blocks are inside it).
@@ -103,10 +155,11 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
     testbed = plan.testbed
     gnb = pair.pair.gnb
     master = testbed.cni_iface(gnb.node)
+    gnb_profile = profile(gnb.kind)
 
     if pair.uses_transport:
         n2 = _nad(
-            name=NAD_N2,
+            name=gnb_profile.nad_n2,
             namespace=gnb.namespace,
             master=master,
             address=pair.gnb_access_n2_ip,
@@ -119,7 +172,7 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
             {"dst": pair.n3_block, "gw": pair.gnb_access_n3_gw},
         ]
         n3 = _nad(
-            name=NAD_N3,
+            name=gnb_profile.nad_n3,
             namespace=gnb.namespace,
             master=master,
             address=pair.gnb_access_n3_ip,
@@ -128,13 +181,13 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
     else:
         # Direct mode: the gNB sits on the core's own subnets, no gateways.
         n2 = _nad(
-            name=NAD_N2,
+            name=gnb_profile.nad_n2,
             namespace=gnb.namespace,
             master=master,
             address=pair.gnb_direct_n2_ip,
         )
         n3 = _nad(
-            name=NAD_N3,
+            name=gnb_profile.nad_n3,
             namespace=gnb.namespace,
             master=master,
             address=pair.gnb_direct_n3_ip,

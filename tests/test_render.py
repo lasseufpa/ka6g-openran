@@ -456,6 +456,39 @@ def test_gnb_e2_block_follows_the_resolved_address(reference_plan) -> None:
 # --------------------------------------------------------------------------- #
 
 
+def test_gnb_naming_comes_from_the_kind_profile(reference_plan) -> None:
+    """Chart, release, Deployment and NAD names are one profile, not literals.
+
+    `kind` selects the implementation; the steps and the Argo catalog must ask
+    for its names, otherwise adding OpenAirInterface would deploy the right
+    values under the wrong release -- or point the gates at `ocudu-gnb` while a
+    different Deployment runs.
+    """
+    from runner.config import GnbKind
+    from runner.render.gnb import PROFILES, profile
+    from runner.steps import build_destroy
+
+    ocudu = profile(GnbKind.OCUDU)
+    assert (ocudu.chart, ocudu.release, ocudu.deploy) == (
+        "ocudu-gnb",
+        "ocudu-gnb",
+        "ocudu-gnb",
+    )
+    assert PROFILES[GnbKind.OCUDU] is ocudu
+
+    catalog = argo_render.render_instances(reference_plan)
+    assert [g["gnbDeploy"] for g in catalog["gnbs"]] == [ocudu.deploy]
+    assert [s["gnbDeploy"] for s in catalog["stacks"]] == [ocudu.deploy]
+
+    # Teardown is likewise profile-driven: release name and NAD names.
+    step = next(s for s in build_destroy(reference_plan).steps if s.name == "gnb-gnb1")
+    argvs = [" ".join(command.argv) for command in step.commands]
+    assert any(f"helm uninstall {ocudu.release}" in a for a in argvs), argvs
+    assert any(
+        f"{ocudu.nad_n2} {ocudu.nad_n3}" in a for a in argvs
+    ), argvs
+
+
 def test_argo_catalog_matches_the_reference_deployment(reference_plan) -> None:
     catalog = argo_render.render_instances(reference_plan)
 

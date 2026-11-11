@@ -214,6 +214,75 @@ def test_ccc_is_ordered_after_kpm() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# gNB selectors: kind / split / radio.frontend
+# --------------------------------------------------------------------------- #
+
+
+def test_gnb_selectors_default_to_the_current_deployment() -> None:
+    cfg = _two_pair_config()
+    cfg["gnbs"] = cfg["gnbs"][:1]
+    cfg["cores"] = cfg["cores"][:1]
+    gnb = config.parse(cfg).gnbs[0]
+    assert (gnb.kind, gnb.split, gnb.radio.frontend) == (
+        config.GnbKind.OCUDU,
+        config.GnbSplit.MONOLITHIC,
+        config.RadioFrontend.ORAN,
+    )
+
+
+def test_gnb_selectors_are_read_from_the_config() -> None:
+    cfg = _two_pair_config()
+    cfg["gnbs"] = cfg["gnbs"][:1]
+    cfg["cores"] = cfg["cores"][:1]
+    cfg["gnbs"][0].update(kind="OCUDU", split="Monolithic")
+    cfg["gnbs"][0]["radio"]["frontend"] = "ORAN"
+    gnb = config.parse(cfg).gnbs[0]
+    # Case is normalised, so a hand-typed value cannot fail on capitalisation.
+    assert gnb.kind is config.GnbKind.OCUDU
+    assert gnb.radio.frontend is config.RadioFrontend.ORAN
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected"),
+    [
+        (
+            lambda g: g.update(kind="oai"),
+            "kind: 'oai' is recognised but not implemented yet",
+        ),
+        (
+            lambda g: g.update(split="cu-du"),
+            "split: 'cu-du' is recognised but not implemented yet",
+        ),
+        (
+            lambda g: g["radio"].update(frontend="usrp"),
+            "radio.frontend: 'usrp' is recognised but not implemented yet",
+        ),
+        (
+            lambda g: g.update(kind="ericsson"),
+            "kind: 'ericsson' is not one of: oai, ocudu",
+        ),
+        (lambda g: g.update(kind=""), "kind: expected a string"),
+    ],
+)
+def test_gnb_selector_values_are_checked(mutate, expected) -> None:
+    """A typo and a reserved value must not look the same to the user."""
+    cfg = _two_pair_config()
+    cfg["gnbs"] = cfg["gnbs"][:1]
+    cfg["cores"] = cfg["cores"][:1]
+    mutate(cfg["gnbs"][0])
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.parse(cfg)
+    assert expected in str(excinfo.value)
+
+
+def test_supported_sets_name_what_is_implemented() -> None:
+    """The rendable set is the single source of truth the error messages use."""
+    assert config.SUPPORTED_GNB_KINDS == (config.GnbKind.OCUDU,)
+    assert config.SUPPORTED_GNB_SPLITS == (config.GnbSplit.MONOLITHIC,)
+    assert config.SUPPORTED_RADIO_FRONTENDS == (config.RadioFrontend.ORAN,)
+
+
+# --------------------------------------------------------------------------- #
 # nori: the optional ns-3 radio
 # --------------------------------------------------------------------------- #
 

@@ -53,7 +53,7 @@ Only what is genuinely site specific:
 | `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely |
 | `transport.namespace` / `.node` | Where it runs |
 | `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), optional `transport` (default: follow `transport.enabled`) |
-| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio` |
+| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, and the selectors `kind` / `split` / `radio.frontend` (see below) |
 | `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
 | `nori` | Optional ns-3 radio: `enabled`, `namespace` (default `ran`), `node`, `command`/`args` (the scenario invocation) |
 | `argo.enabled` / `.cron` | Install the ops loop; enable the reconcile loop |
@@ -63,6 +63,38 @@ Only what is genuinely site specific:
 `gnbs[].core` is the only wiring you write. It decides the AMF address, the NAD
 set and the routes. A gNB never states its transport mode — it inherits its
 core's.
+
+### gNB flavours: `kind`, `split`, `radio.frontend`
+
+What runs in a `gnbs[]` entry is three independent choices, all defaulting to
+the current deployment:
+
+| selector | values | what it decides |
+| --- | --- | --- |
+| `kind` | `ocudu`, `oai` | the gNB **software**: chart, image, config-file format, Deployment name |
+| `split` | `monolithic`, `cu-du` | where the CU/DU boundary is; `cu-du` needs F1 addressing and a second Deployment |
+| `radio.frontend` | `oran`, `usrp` | a 7.2 split to an external O-RU (SR-IOV VF + `ru_mac`) or an SDR on the host |
+
+Only `ocudu` + `monolithic` + `oran` is implemented. The others are **recognised
+but refused**, with a message naming what this runner deploys:
+
+```
+gnbs[0].kind: 'oai' is recognised but not implemented yet; this runner can deploy: ocudu
+```
+
+That is the point of putting them in the schema now: a scenario can be written
+against the shape before the code catches up, and an entry the runner cannot
+honour fails at load time instead of coming up as an OCUDU cell that silently
+ignores the file.
+
+Adding one is additive, not a rewrite. The per-implementation naming lives in
+one place — `render/gnb.PROFILES` (chart, Helm release, Deployment and NAD
+names) — and the steps and the Argo catalog ask for the profile instead of
+hardcoding `ocudu-gnb`. A new implementation is therefore: a renderer, a
+profile entry, and the value added to the `SUPPORTED_*` tuples in
+`runner/config.py`. `validate` prints the three choices per gNB so the plan
+shows what would run.
+
 
 ### What is *not* in the file
 

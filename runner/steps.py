@@ -27,6 +27,7 @@ from typing import Any, Mapping
 
 from .addressing import AddressPlan
 from .errors import ConfigError, StepError
+from .render.gnb import profile as gnb_profile_for
 from .sh import Runner
 
 #: Repository root (the parent of the ``runner`` package).
@@ -42,7 +43,8 @@ OPS_DIR = REPO / "ops"
 #: namespace can always be called ``open5gs`` -- which keeps the reference
 #: deployment's release names intact.
 CORE_RELEASE = "open5gs"
-GNB_RELEASE = "ocudu-gnb"
+#: Where the vendored gNB charts live, relative to the chart repo root.
+GNB_CHART_SUBDIR = "ocudu_helm/charts"
 #: The NORI Deployment name, shared with the renderer and the gate script.
 NORI_DEPLOY = "nori"
 ONOS_RELEASE = "onos"
@@ -204,13 +206,14 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
 
     for pair in reversed(plan.pairs):
         gnb_ns = pair.pair.gnb.namespace
+        gnb_profile = gnb_profile_for(pair.pair.gnb.kind)
         steps.append(
             Step(
                 name=f"gnb-{pair.pair.gnb.id}",
                 title=f"gNB {pair.pair.gnb.id}: uninstall + delete NADs",
                 commands=(
                     Command(
-                        argv=("helm", "uninstall", GNB_RELEASE, "-n", gnb_ns),
+                        argv=("helm", "uninstall", gnb_profile.release, "-n", gnb_ns),
                         ignore_failure=True,
                     ),
                     # Deleted by name rather than from the rendered file, so a
@@ -222,8 +225,8 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
                             gnb_ns,
                             "delete",
                             "network-attachment-definitions",
-                            "ocudu-gnb-n2",
-                            "ocudu-gnb-n3",
+                            gnb_profile.nad_n2,
+                            gnb_profile.nad_n3,
                             "--ignore-not-found",
                         ),
                         ignore_failure=True,
@@ -381,6 +384,9 @@ def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:
     gnb = pair.pair.gnb
     values = outdir / "gnb" / gnb.id / "values.yaml"
     nads = outdir / "gnb" / gnb.id / "nads.yaml"
+    # Chart, release and deployment names follow the implementation, not a
+    # constant: `kind` in the config selects them (see render/gnb.PROFILES).
+    gnb_profile = gnb_profile_for(gnb.kind)
 
     env: dict[str, str] = {}
     if e2term_addr:
@@ -388,7 +394,10 @@ def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:
 
     return Step(
         name=f"gnb-{gnb.id}",
-        title=f"gNB {gnb.id}: NADs + OCUDU in {gnb.namespace} (core {pair.pair.core.id})",
+        title=(
+            f"gNB {gnb.id}: NADs + {gnb.kind.value} ({gnb.split.value}) in "
+            f"{gnb.namespace} (core {pair.pair.core.id})"
+        ),
         commands=(
             Command(
                 argv=("kubectl", "apply", "-f", str(nads)),
@@ -414,8 +423,8 @@ def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:
                     "helm",
                     "upgrade",
                     "--install",
-                    GNB_RELEASE,
-                    "./ocudu_helm/charts/ocudu-gnb",
+                    gnb_profile.release,
+                    f"./{GNB_CHART_SUBDIR}/{gnb_profile.chart}",
                     "-n",
                     gnb.namespace,
                     # The chart's own defaults are NOT the reference deployment:

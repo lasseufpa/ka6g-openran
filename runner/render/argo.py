@@ -32,10 +32,10 @@ import yaml
 
 from ..addressing import AddressPlan
 from ..errors import RenderError
+from .gnb import profile as gnb_profile_for
 
 CORE_AMF = "open5gs-amf"
 CORE_UPF = "open5gs-upf"
-GNB_DEPLOY = "ocudu-gnb"
 
 #: Namespaces the hand-written rbac.yaml already covers, and which reference
 #: Role to clone for each role of a namespace.
@@ -258,7 +258,10 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
             "node": gnb.node,
             "core": gnb.core,
             "coreNamespace": testbed.core(gnb.core).namespace,
-            "gnbDeploy": GNB_DEPLOY,
+            # The gate script targets this Deployment, so it has to follow the
+            # implementation the config selects -- an "ocudu-gnb" here would
+            # point every check at the wrong object once another kind is used.
+            "gnbDeploy": gnb_profile_for(gnb.kind).deploy,
         }
         for gnb in testbed.gnbs
     ]
@@ -278,7 +281,7 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
                 "id": gnb.id,
                 "nsCore": testbed.core(gnb.core).namespace,
                 "nsRan": gnb.namespace,
-                "gnbDeploy": GNB_DEPLOY,
+                "gnbDeploy": gnb_profile_for(gnb.kind).deploy,
                 "amfDeploy": CORE_AMF,
             }
             for gnb in testbed.gnbs

@@ -93,13 +93,44 @@ cores:
 # target, the NAD set and the routes.  A gNB inherits its core's transport mode.
 #
 # One gNB per node (one SR-IOV VF / one O-RU per node).
+#
+# Three selectors say WHAT runs, so a different implementation is a config
+# change rather than a rewrite.  All three default to today's deployment:
+#
+#   kind      the gNB software       ocudu | oai
+#   split     the CU/DU boundary      monolithic | cu-du
+#   radio.frontend  the radio side    oran | usrp
+#
+# The values above the line are implemented; the others are RECOGNISED BUT
+# REFUSED, with a message naming what this runner can deploy.  That is
+# deliberate: an entry the code cannot honour must fail at load time, not come
+# up as an OCUDU cell that quietly ignores what the file asked for.
+#
+#   ocudu  + monolithic + oran      today: OCUDU CU+DU in one pod, an external
+#                                   radio unit on a 7.2 split (needs the node's
+#                                   SR-IOV VF + `ru_mac`).
+#   oai                             OpenAirInterface: reserved, needs its own
+#                                   chart, image and config-file format.
+#   cu-du                           CU and DU as separate Deployments: reserved,
+#                                   needs F1 addressing.
+#   usrp                            an SDR on the host instead of an O-RU:
+#                                   reserved, needs different node facts
+#                                   (no VF, no `ru_mac`).
+#
+# Adding one is additive: a renderer plus an entry in `render/gnb.PROFILES`
+# (chart, release, Deployment and NAD names) and in the `SUPPORTED_*` tuples in
+# `runner/config.py`.  The steps and the Argo catalog ask for the profile, so
+# they do not need to learn the new name.
 # -----------------------------------------------------------------------------
 gnbs:
   - id: gnb1
     namespace: ran
     node: ka6g-dev-wk05
     core: core1
+    kind: ocudu             # gNB software
+    split: monolithic       # CU and DU in one process
     radio:
+      frontend: oran        # 7.2 split to an external radio unit
       plmn: "00101"     # MCC+MNC, 5 or 6 digits
       tac: 1
       gnb_id: 411
