@@ -8,6 +8,36 @@ import pytest
 
 from runner import addressing, config
 
+#: The extended resource every VF on this testbed is exposed as.
+SRIOV_RESOURCE = "openshift.io/ocududpdkresource"
+#: The NIC that carries the gNB fronthaul on the gNB machines.
+RADIO_PF = "enp23s0f1np1"
+
+
+def radio_hw(
+    pf: str = RADIO_PF, vf_pci: str = "0000:17:06.1", **extra: Any
+) -> dict[str, Any]:
+    """The hardware fields one radio needs, to merge into a `radio:` block."""
+    hw: dict[str, Any] = {
+        "frontend": "oran",
+        "pf": pf,
+        "vf_pci": vf_pci,
+        "sriov_resource": SRIOV_RESOURCE,
+    }
+    hw.update(extra)
+    return hw
+
+
+def vf(index: int, *, vlan: int, mac: str = "02:00:00:42:AC:11") -> dict[str, Any]:
+    return {
+        "index": index,
+        "mac": mac,
+        "vlan": vlan,
+        "spoofchk": False,
+        "trust": True,
+        "mtu": 9216,
+    }
+
 
 def reference_config() -> dict[str, Any]:
     """Exactly the deployment documented in the top-level README."""
@@ -21,10 +51,7 @@ def reference_config() -> dict[str, Any]:
             "ka6g-dev-wk00": {"cni_iface": "ens18"},
             "ka6g-dev-wk05": {
                 "cni_iface": "eno1",
-                "dpdk_pci": "0000:17:06.1",
-                "sriov_resource": "openshift.io/ocududpdkresource",
-                "ptp_iface": "enp23s0f1np1",
-                "ru_mac": "e8:c7:4f:25:83:b5",
+                "ptp_iface": RADIO_PF,
             },
         },
         "transport": {"enabled": True, "namespace": "tp-net", "node": "ka6g-dev-wk00"},
@@ -41,6 +68,7 @@ def reference_config() -> dict[str, Any]:
                     "gnb_id": 411,
                     "pci": 1,
                     "slices": [1, 2, 3],
+                    **radio_hw(ru_mac="e8:c7:4f:25:83:b5"),
                 },
             }
         ],
@@ -51,11 +79,7 @@ def reference_config() -> dict[str, Any]:
 
 def two_radio_config() -> dict[str, Any]:
     cfg = reference_config()
-    cfg["nodes"]["ka6g-dev-wk06"] = {
-        "cni_iface": "eno1",
-        "dpdk_pci": "0000:17:06.2",
-        "sriov_resource": "openshift.io/ocududpdkresource",
-    }
+    cfg["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
     cfg["cores"].append({"id": "core2", "namespace": "core-2", "node": "ka6g-dev-wk00"})
     cfg["gnbs"].append(
         {
@@ -63,7 +87,14 @@ def two_radio_config() -> dict[str, Any]:
             "namespace": "ran-2",
             "node": "ka6g-dev-wk06",
             "core": "core2",
-            "radio": {"plmn": "00102", "tac": 2, "gnb_id": 412, "pci": 2, "slices": [1]},
+            "radio": {
+                "plmn": "00102",
+                "tac": 2,
+                "gnb_id": 412,
+                "pci": 2,
+                "slices": [1],
+                **radio_hw(vf_pci="0000:17:06.2"),
+            },
         }
     )
     return cfg
@@ -76,11 +107,7 @@ def shared_core_config() -> dict[str, Any]:
     union (1/2/3/4) while each radio keeps its own emulated-access addressing.
     """
     cfg = reference_config()
-    cfg["nodes"]["ka6g-dev-wk06"] = {
-        "cni_iface": "eno1",
-        "dpdk_pci": "0000:17:06.2",
-        "sriov_resource": "openshift.io/ocududpdkresource",
-    }
+    cfg["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "gnb2",
@@ -93,6 +120,7 @@ def shared_core_config() -> dict[str, Any]:
                 "gnb_id": 412,
                 "pci": 2,
                 "slices": [3, 4],
+                **radio_hw(vf_pci="0000:17:06.2"),
             },
         }
     )
@@ -108,22 +136,21 @@ def mixed_core_config() -> dict[str, Any]:
     """
     cfg = reference_config()
     cfg["cores"].append({"id": "core2", "namespace": "core-2", "node": "ka6g-dev-wk00"})
-    for node, pci in (
-        ("ka6g-dev-wk06", "0000:17:06.2"),
-        ("ka6g-dev-wk07", "0000:17:06.3"),
-    ):
-        cfg["nodes"][node] = {
-            "cni_iface": "eno1",
-            "dpdk_pci": pci,
-            "sriov_resource": "openshift.io/ocududpdkresource",
-        }
+    for node in ("ka6g-dev-wk06", "ka6g-dev-wk07"):
+        cfg["nodes"][node] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "gnb2",
             "namespace": "ran-2",
             "node": "ka6g-dev-wk06",
             "core": "core1",  # shares core1 with gnb1
-            "radio": {"plmn": "00101", "tac": 1, "gnb_id": 412, "pci": 2},
+            "radio": {
+                "plmn": "00101",
+                "tac": 1,
+                "gnb_id": 412,
+                "pci": 2,
+                **radio_hw(vf_pci="0000:17:06.2"),
+            },
         }
     )
     cfg["gnbs"].append(
@@ -132,7 +159,13 @@ def mixed_core_config() -> dict[str, Any]:
             "namespace": "ran-3",
             "node": "ka6g-dev-wk07",
             "core": "core2",  # its own core
-            "radio": {"plmn": "00102", "tac": 2, "gnb_id": 413, "pci": 3},
+            "radio": {
+                "plmn": "00102",
+                "tac": 2,
+                "gnb_id": 413,
+                "pci": 3,
+                **radio_hw(vf_pci="0000:17:06.3"),
+            },
         }
     )
     return cfg

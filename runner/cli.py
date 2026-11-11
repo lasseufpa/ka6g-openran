@@ -98,7 +98,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
-    outdir = Path(args.out) if args.out else outdir_default()
+    # Absolute, always: some steps run with a chart directory as cwd (the
+    # Mininet helm call does), so a relative --out would resolve against the
+    # wrong directory and helm would fail on a values file that does exist.
+    outdir = Path(args.out).expanduser().resolve() if args.out else outdir_default()
     sh = Runner(dry_run=getattr(args, "dry_run", False))
 
     try:

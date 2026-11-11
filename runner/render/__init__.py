@@ -32,7 +32,7 @@ def render_all(
     Artifacts are keyed by component, not by namespace, so the same tree layout
     works whether one pair or ten are deployed.
     """
-    from . import argo, core, gnb, mininet, nori, xapps
+    from . import argo, core, gnb, mininet, nic, nori, xapps
 
     testbed = plan.testbed
     out: dict[str, Any] = {}
@@ -50,6 +50,13 @@ def render_all(
             plan, pair, e2term_addr=e2term_addr
         )
         out[f"gnb/{pair.pair.gnb.id}/nads.yaml"] = gnb.render_nads(plan, pair)
+
+    # Host NIC preparation, for the nodes that ask for it.  Rendered next to the
+    # gNB because it is its precondition: the VF MAC and VLAN must be in place
+    # before the gNB binds the VF to DPDK.  One manifest per (node, PF): two
+    # radios on one machine may sit on two different NICs.
+    for target in nic.targets(plan):
+        out[target.artifact] = nic.render(plan, target)
 
     if testbed.xapps:
         out["xapps/descriptors.json"] = xapps.render(plan, influx=influx)

@@ -27,6 +27,7 @@ from typing import Any, Mapping
 
 from .addressing import AddressPlan
 from .errors import ConfigError, StepError
+from .render import nic
 from .render.gnb import profile as gnb_profile_for
 from .sh import Runner
 
@@ -125,6 +126,8 @@ def build_deploy(
         if core_plan.gnb_count == 0:
             continue  # unused core: nothing to deploy (config validation warns)
         steps.append(_core_step(core_plan, outdir))
+    # Before the radios: the VF MAC/VLAN must exist before the gNB binds the VF.
+    steps.extend(_nic_steps(plan, outdir))
     for pair in plan.pairs:
         steps.append(_gnb_step(pair, outdir, e2term_addr=e2term_addr))
     if testbed.nori.enabled:
@@ -231,6 +234,31 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
                         ),
                         ignore_failure=True,
                         note="NAD cleanup: a stale NAD makes a later pod attach to an old IP",
+                    ),
+                ),
+            )
+        )
+
+    # The NIC DaemonSets go last among the RAN objects: they are what the gNB
+    # needed to start, and nothing else depends on them.
+    for target in nic.targets(plan):
+        steps.append(
+            Step(
+                name=f"nic-{target.node}-{nic.slug(target.pf)}",
+                title=f"NIC {target.pf} on {target.node}: remove the DaemonSet",
+                commands=(
+                    Command(
+                        argv=(
+                            "kubectl",
+                            "-n",
+                            target.namespace,
+                            "delete",
+                            "daemonset,configmap",
+                            target.name,
+                            "--ignore-not-found",
+                        ),
+                        ignore_failure=True,
+                        note="the NIC keeps its current settings: no attempt is made to undo them",
                     ),
                 ),
             )
@@ -378,6 +406,51 @@ def _core_step(core_plan, outdir: Path) -> Step:
             ),
         ),
     )
+
+
+def _nic_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
+    """One step per (node, PF) whose NIC needs host-side preparation.
+
+    `rollout status` is the point of this step: the DaemonSet's readiness probe
+    only passes once the marker file says the NIC reached the requested state,
+    so a VF that never came back (operator policy not applied, wrong PF name)
+    fails here — before the gNB starts and fails with a vfio error nobody can
+    trace back to the NIC.
+    """
+    steps: list[Step] = []
+    for target in nic.targets(plan):
+        steps.append(
+            Step(
+                name=f"nic-{target.node}-{nic.slug(target.pf)}",
+                title=(
+                    f"NIC {target.pf} on {target.node}: ring buffers, "
+                    f"{len(target.nic.vfs)} VF(s) -> {target.namespace}"
+                ),
+                commands=(
+                    Command(
+                        argv=(
+                            "kubectl",
+                            "apply",
+                            "-f",
+                            str(outdir / target.artifact),
+                        ),
+                    ),
+                    Command(
+                        argv=(
+                            "kubectl",
+                            "-n",
+                            target.namespace,
+                            "rollout",
+                            "status",
+                            f"daemonset/{target.name}",
+                            "--timeout=300s",
+                        ),
+                        note="waits for the readiness marker: the NIC actually reached the state",
+                    ),
+                ),
+            )
+        )
+    return steps
 
 
 def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:

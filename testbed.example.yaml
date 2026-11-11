@@ -23,6 +23,8 @@ cluster:
   argo_node: ka6g-dev-wk01
 
 # Hardware facts, declared ONCE per node.  Instances reference a node by name.
+# Only what is genuinely per MACHINE is here.  A radio's fronthaul hardware
+# (which NIC, which VF, which O-RU MAC) lives on the gNB, further down.
 nodes:
   ka6g-dev-wk00:
     # Host NIC a Multus macvlan attaches to when this node runs a core.  The AMF
@@ -32,13 +34,45 @@ nodes:
 
   ka6g-dev-wk05:
     cni_iface: eno1
-    # SR-IOV VF passed to the gNB (DPDK).  Required for any node hosting a gNB.
-    dpdk_pci: "0000:17:06.1"
-    sriov_resource: openshift.io/ocududpdkresource
     # PTP-capable NIC (linuxptp).
     ptp_iface: enp23s0f1np1
-    # MAC presented to the O-RU.
-    ru_mac: e8:c7:4f:25:83:b5
+
+    # Host NIC preparation for commercial radio units.  Optional; when present
+    # the runner deploys one privileged DaemonSet PER NIC (before the gNB) that
+    # converges exactly what the SR-IOV operator cannot express:
+    #
+    #   ring   PF ring buffers — `ethtool -G`, no equivalent in
+    #          SriovNetworkNodePolicy.
+    #   vfs    per-VF MAC and the fronthaul VLAN.  The operator has no per-VF MAC
+    #          field, and the tag has to be on the VF *before* the gNB binds it
+    #          to DPDK.
+    #
+    # Keyed by PF name: a machine carrying two radios on two NICs declares one
+    # block per NIC, and each gNB names its own NIC in `radio.pf`.  What belongs
+    # to the RADIO (which VF, which O-RU MAC) is not here — see `gnbs[].radio`.
+    #
+    # The DaemonSet waits for the VFs (the operator creates them asynchronously),
+    # compares before writing so a restart on a correct node touches nothing, and
+    # re-checks every 30 s because a policy re-apply or a driver reload resets
+    # these.  Its readiness probe is a marker file written only after the NIC
+    # reached the state below, so `kubectl rollout status` — and the deploy step
+    # — fail when it did not.
+    #
+    # What the operator already sets, and must not be duplicated: `mtu` (the
+    # node policy has 9216), `spoofChk`/`trust` when the policy names them, and
+    # `SriovNetwork.vlan`.  A VF that a policy already configures with a VLAN
+    # must be left at `vlan: 0` here, or the two will fight.
+    #
+    # The VLAN rule for this testbed: a gNB that tags in software (OCUDU, via
+    # vlan_tag_cp/up in its own config) needs `vlan: 0`, a gNB that expects the
+    # NIC to tag (OAI) needs `vlan: 564` here.  Both on one interface is QinQ,
+    # which the radio drops.
+    nics:
+      enp23s0f1np1:
+        ring: { rx: 8160, tx: 8160 }
+        vfs:
+          - { index: 0, mac: "02:00:00:42:AC:11", vlan: 564, spoofchk: false, trust: true, mtu: 9216 }
+          - { index: 1, mac: "02:00:00:42:AC:11", vlan: 0,   spoofchk: false, trust: true, mtu: 9216 }
 
 # -----------------------------------------------------------------------------
 # Transport network (Mininet + ONOS).  SINGLETON and OPTIONAL.
@@ -137,6 +171,15 @@ gnbs:
       pci: 1
       slices: [1, 2, 3] # SSTs served; the first one is the default slice
 
+      # --- hardware this RADIO uses (not the machine's) --------------------
+      # `pf` is which NIC on the node carries this fronthaul.  It is per radio
+      # so a node can host two gNBs on two NICs (or two VFs of one NIC): they
+      # then differ here and in `vf_pci`, and nothing else changes.
+      pf: enp23s0f1np1
+      vf_pci: "0000:17:06.1"                       # VF bound to DPDK
+      sriov_resource: openshift.io/ocududpdkresource # extended resource of that VF
+      ru_mac: e8:c7:4f:25:83:b5                    # MAC presented to the O-RU
+
   # Adding radios: BOTH shapes are supported and can be mixed in one file.
   #
   # (a) a second radio on the SAME core -- point it at core1.  One core release
@@ -145,9 +188,17 @@ gnbs:
   #
   # - id: gnb2
   #   namespace: ran-2
-  #   node: ka6g-dev-wk06
+  #   node: ka6g-dev-wk05
   #   core: core1
-  #   radio: {plmn: "00101", tac: 1, gnb_id: 412, pci: 2}
+  #   radio:
+  #     plmn: "00101"
+  #     tac: 1
+  #     gnb_id: 412
+  #     pci: 2
+  #     pf: enp23s0f1np1          # same NIC as gnb1: then it needs its own VF
+  #     vf_pci: "0000:17:06.2"
+  #     sriov_resource: openshift.io/ocududpdkresource
+  #     ru_mac: e8:c7:4f:25:83:b6
   #
   # (b) a second radio with its OWN core -- add a `core2` under cores: and point
   #     the radio at it.  Only a core consumes blocks, so a second core starts at

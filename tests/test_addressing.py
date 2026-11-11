@@ -11,15 +11,19 @@ import pytest
 
 from runner import addressing, config
 
+#: Hardware one radio needs.  It is a property of the RADIO, not the machine:
+#: two gNBs on one node differ by `pf`/`vf_pci` and nothing else.
+HW = {
+    "pf": "enp23s0f1np1",
+    "vf_pci": "0000:17:06.1",
+    "sriov_resource": "openshift.io/ocududpdkresource",
+}
+
 MINIMAL = {
     "cluster": {"registry": "10.10.61.41:32000"},
     "nodes": {
         "wk00": {"cni_iface": "ens18"},
-        "wk05": {
-            "cni_iface": "eno1",
-            "dpdk_pci": "0000:17:06.1",
-            "sriov_resource": "openshift.io/ocududpdkresource",
-        },
+        "wk05": {"cni_iface": "eno1"},
     },
     "transport": {"enabled": True, "namespace": "tp-net", "node": "wk00"},
     "cores": [{"id": "core1", "namespace": "core", "node": "wk00"}],
@@ -29,7 +33,7 @@ MINIMAL = {
             "namespace": "ran",
             "node": "wk05",
             "core": "core1",
-            "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1},
+            "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1, **HW},
         }
     ],
 }
@@ -81,16 +85,8 @@ def _two_pair_config() -> dict:
         "cluster": {"registry": "10.10.61.41:32000"},
         "nodes": {
             "wk00": {"cni_iface": "ens18"},
-            "wk05": {
-                "cni_iface": "eno1",
-                "dpdk_pci": "0000:17:06.1",
-                "sriov_resource": "openshift.io/ocududpdkresource",
-            },
-            "wk06": {
-                "cni_iface": "eno1",
-                "dpdk_pci": "0000:17:06.2",
-                "sriov_resource": "openshift.io/ocududpdkresource",
-            },
+            "wk05": {"cni_iface": "eno1"},
+            "wk06": {"cni_iface": "eno1"},
         },
         "transport": {"enabled": True, "namespace": "tp-net", "node": "wk00"},
         "cores": [
@@ -103,14 +99,21 @@ def _two_pair_config() -> dict:
                 "namespace": "ran",
                 "node": "wk05",
                 "core": "core1",
-                "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1},
+                "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1, **HW},
             },
             {
                 "id": "gnb2",
                 "namespace": "ran-2",
                 "node": "wk06",
                 "core": "core2",
-                "radio": {"plmn": "00102", "tac": 2, "gnb_id": 412, "pci": 2},
+                "radio": {
+                    "plmn": "00102",
+                    "tac": 2,
+                    "gnb_id": 412,
+                    "pci": 2,
+                    **HW,
+                    "vf_pci": "0000:17:06.2",
+                },
             },
         ],
     }
@@ -177,10 +180,19 @@ def test_direct_mode_still_allocates_core_side_addresses() -> None:
     [
         (lambda c: c["gnbs"][0].update(core="core9"), "does not match any cores[].id"),
         (lambda c: c["gnbs"][0].update(node="nope"), "is not declared under `nodes:`"),
-        (lambda c: c["nodes"]["wk05"].pop("dpdk_pci"), "dpdk_pci: required"),
         (
+            lambda c: c["gnbs"][0]["radio"].pop("vf_pci"),
+            "radio.vf_pci: required",
+        ),
+        (
+            lambda c: c["gnbs"][0]["radio"].pop("pf"),
+            "radio.pf: required",
+        ),
+        (
+            # Two radios on one node are fine now, but not on the same VF: both
+            # would bind the same PCI address.
             lambda c: c["gnbs"].append(dict(c["gnbs"][0], id="gnb2", namespace="ran-2")),
-            "all point at 'wk05'",
+            "is already bound by 'gnb1' on wk05",
         ),
         (
             lambda c: c["cores"][0].update(transport=True) or c.update(transport={"enabled": False}),

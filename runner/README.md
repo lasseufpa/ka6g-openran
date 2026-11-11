@@ -49,12 +49,11 @@ Only what is genuinely site specific:
 | `cluster.registry` | Local registry the nodes pull from (`host:port`) |
 | `cluster.access_ip` | Address users reach NodePorts on. Defaults to the registry host |
 | `cluster.argo_node` | Node that runs the Argo step pods |
-| `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, and for a gNB node `dpdk_pci`, `sriov_resource`, optionally `ptp_iface`, `ru_mac` |
+| `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, optionally `ptp_iface`, and `nics` (host NIC prep, keyed by PF — below). Radio hardware is **not** here |
 | `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely |
 | `transport.namespace` / `.node` | Where it runs |
 | `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), optional `transport` (default: follow `transport.enabled`) |
-| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, and the selectors `kind` / `split` / `radio.frontend` (see below) |
-| `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
+| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, and the selectors `kind` / `split` / `radio.frontend` (see below) || `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
 | `nori` | Optional ns-3 radio: `enabled`, `namespace` (default `ran`), `node`, `command`/`args` (the scenario invocation) |
 | `argo.enabled` / `.cron` | Install the ops loop; enable the reconcile loop |
 | `argo.schedule` | How often the loop runs. Cron: `"*/10 * * * *"` (default), `"0 * * * *"`, or `@hourly` / `@every 10m` |
@@ -74,6 +73,17 @@ the current deployment:
 | `kind` | `ocudu`, `oai` | the gNB **software**: chart, image, config-file format, Deployment name |
 | `split` | `monolithic`, `cu-du` | where the CU/DU boundary is; `cu-du` needs F1 addressing and a second Deployment |
 | `radio.frontend` | `oran`, `usrp` | a 7.2 split to an external O-RU (SR-IOV VF + `ru_mac`) or an SDR on the host |
+| `radio.pf` / `radio.vf_pci` / `radio.sriov_resource` / `radio.ru_mac` | `oran` only, all required | which NIC on the node carries this fronthaul, the VF bound to DPDK, the extended resource it is exposed as, and the MAC presented to the O-RU |
+
+`radio.pf` is what makes **two gNBs on one node** possible: they name different
+PFs (or the same PF with different VFs) and nothing else has to change. The
+runner refuses two radios on the same `vf_pci` or the same `ru_mac` of one node,
+and warns when two of them share a PF (legal — one VF each — but worth saying).
+
+> These four used to live on the node (`nodes.<n>.dpdk_pci`, `.sriov_resource`,
+> `.ru_mac`), which is what forced one gNB per machine. The old spelling is
+> still read for a node that hosts a single gNB, with a warning; naming the
+> value in both places is an error.
 
 Only `ocudu` + `monolithic` + `oran` is implemented. The others are **recognised
 but refused**, with a message naming what this runner deploys:
@@ -201,6 +211,56 @@ simulator that cannot reach E2Term is a secondary symptom of a missing RIC) and
 A finite `--simTime` ends the ns-3 run, the container exits and restarts, which
 reads as `gate:nori-e2` while it settles — use `--simTime=0` for a deployment
 the loop is supposed to check.
+
+### Host NIC preparation (commercial radio unit)
+
+A gNB on an Open Fronthaul radio needs two NIC settings that a
+`SriovNetworkNodePolicy` cannot express: the **PF ring buffers** (`ethtool -G`)
+and a **per-VF MAC** with the VLAN the fronthaul is tagged with. They are
+applied on the node, so they live in the node block — keyed by PF, because one
+machine may carry two radios on two NICs:
+
+```yaml
+nodes:
+  ka6g-dev-wk05:
+    nics:
+      enp23s0f1np1:                     # the PF carrying gnb1's fronthaul
+        ring: { rx: 8160, tx: 8160 }
+        vfs:
+          - { index: 0, mac: "02:00:00:42:AC:11", vlan: 564, spoofchk: false, trust: true, mtu: 9216 }
+          - { index: 1, mac: "02:00:00:42:AC:11", vlan: 0,   spoofchk: false, trust: true, mtu: 9216 }
+```
+
+The runner renders one **DaemonSet per (node, PF)**
+(`nic-prep-<node>-<pf>`, in the namespace of the gNB using that NIC — or of the
+first gNB on the node if none names it) and applies it in a
+`nic-<node>-<pf>` step *before* the gNB. A machine with two radios on two NICs
+gets two of them, each with its own `PF=` constant, so one radio's ring sizes
+or VLAN can never be written onto another radio's NIC. What the pod does, and
+why each part matters:
+
+| behaviour | why |
+| --- | --- |
+| waits (bounded) for the PF and every declared VF | the SR-IOV operator creates the VFs asynchronously; they do not exist when the pod starts |
+| compares before writing | re-running `ip link set ... vf` on a live DPDK-bound VF is not something to do on a schedule |
+| re-checks every 30 s and re-applies on drift | a policy re-apply or a driver reload resets both the VF attributes and the ring sizes |
+| readiness = a marker file written after convergence | so `kubectl rollout status` — and the deploy step — fail when the NIC never reached the state, instead of the gNB failing later with an untraceable vfio error |
+| anything unreadable is treated as *unknown*, not as drift | a cosmetic `ip`/`ethtool` output change must not turn into a rewrite loop |
+
+Privileges: `hostNetwork: true` (to see the host's PF) and
+`privileged: true` (to write to it), nothing else — no `hostPID`, no host
+filesystem mount. That is deliberate: needing the host filesystem would mean
+podified `systemd`, which is worse than what this replaces.
+
+**Do not duplicate what the operator already does.** `SriovNetworkNodePolicy`
+sets `mtu`, and `spoofChk`/`trust` when it names them; `SriovNetwork` sets a
+VLAN. A VF the policy already tags must stay `vlan: 0` here, or the two fight.
+For the VLAN split in this testbed: OCUDU tags in software
+(`vlan_tag_cp/up`), so its VF is `vlan: 0`; a gNB that expects the NIC to tag
+needs `vlan: 564` here. Both on one interface is QinQ, which the radio drops.
+
+The image is the testbed's own tooling image (`ka6g-ops`, which carries bash,
+`iproute2` and `ethtool`), pulled from `cluster.registry`.
 
 ## Derived plan, per pair ordinal *i*
 

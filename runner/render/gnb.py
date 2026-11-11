@@ -112,11 +112,14 @@ def render(
     gnb = pair.pair.gnb
     radio = gnb.radio
 
-    facts = testbed.nodes[gnb.node]
-    if not facts.dpdk_pci:  # pragma: no cover - guarded by config validation
-        raise RenderError(f"nodes.{gnb.node}.dpdk_pci is required for gNBs")
-    if not facts.sriov_resource:  # pragma: no cover - guarded by config validation
-        raise RenderError(f"nodes.{gnb.node}.sriov_resource is required for gNBs")
+    # The fronthaul hardware is the radio's, not the machine's: a node can host
+    # several gNBs, each on its own VF.
+    if not radio.vf_pci:  # pragma: no cover - guarded by config validation
+        raise RenderError(f"gnbs[{gnb.id}].radio.vf_pci is required for gNBs")
+    if not radio.sriov_resource:  # pragma: no cover - guarded by config validation
+        raise RenderError(
+            f"gnbs[{gnb.id}].radio.sriov_resource is required for gNBs"
+        )
 
     log_path = (
         HOST_LOG_PATH if pair.ordinal == 1 else f"{HOST_LOG_PATH}/{gnb.id}"
@@ -131,7 +134,7 @@ def render(
         },
         "sriovConfig": {
             "enabled": True,
-            "extendedResourceName": facts.sriov_resource,
+            "extendedResourceName": radio.sriov_resource,
         },
         "o1": {
             "netconfServer": {
@@ -142,7 +145,7 @@ def render(
         # ignored while O1 is enabled, but it is what the gNB runs on in the
         # non-O1 path, so it is patched rather than replaced.
         "config": _patched_gnb_config(
-            pair, e2term_addr=e2term_addr, dpdk_pci=facts.dpdk_pci
+            pair, e2term_addr=e2term_addr, dpdk_pci=radio.vf_pci
         ),
     }
 

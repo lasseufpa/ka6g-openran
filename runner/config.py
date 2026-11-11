@@ -17,7 +17,7 @@ deployment and instance 2 gets a disjoint allocation automatically.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Mapping
@@ -56,6 +56,11 @@ _CRON_EVERY = re.compile(r"^@every\s+(\d+[smh])+$")
 _CRON_EVERY_PART = re.compile(r"(\d+)([smh])")
 _CRON_FIELD = re.compile(r"^[0-9A-Za-z*/,\-]+$")
 _CRON_STEP = re.compile(r"^\*/(\d+)$")
+
+#: A unicast-looking MAC.  `ip link set ... vf N mac` rejects malformed input at
+#: apply time, on the node, after the DaemonSet is already rolling -- so the
+#: shape is checked here instead.
+MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
 
 def cron_interval_seconds(schedule: str) -> int | None:
@@ -147,11 +152,50 @@ class Cluster:
 
 
 @dataclass(frozen=True)
+class VfSettings:
+    """Per-VF attributes the SR-IOV operator cannot express.
+
+    Only the keys present in the file are applied: ``None`` means "leave it to
+    the operator", which is why every field is optional rather than carrying a
+    guessed default.
+    """
+
+    index: int
+    mac: str | None = None
+    vlan: int | None = None
+    spoofchk: bool | None = None
+    trust: bool | None = None
+    mtu: int | None = None
+
+
+@dataclass(frozen=True)
+class NicTuning:
+    """Host-side preparation of ONE PF of a node.
+
+    Neither part is expressible in a ``SriovNetworkNodePolicy``: ring buffer
+    sizes are a PF-level ``ethtool`` setting, and a per-VF MAC (plus the VLAN a
+    fronthaul needs) has no field in the operator's API.  Tuning is keyed by PF
+    because that is the unit the settings apply to -- a node with two radios on
+    two NICs has two of these, and one DaemonSet converges each.
+    """
+
+    ring_rx: int | None = None
+    ring_tx: int | None = None
+    vfs: tuple[VfSettings, ...] = ()
+
+
+@dataclass(frozen=True)
 class NodeFacts:
     """Hardware/OS facts of one cluster node.
 
-    Declared once per node; instances reference a node by name.  ``dpdk_pci``
-    and ``sriov_resource`` are required only for nodes that host a gNB.
+    Declared once per node; instances reference a node by name.
+
+    Only what is genuinely per-NODE lives here.  The radio hardware moved to the
+    gNB entry (``gnbs[].radio``): a node can host several radios, each on its own
+    PF/VF, so "the VF this gNB binds" is not a property of the machine.
+
+    ``dpdk_pci``/``sriov_resource``/``ru_mac`` are the pre-``radio.pf`` spelling
+    and are still read for a node that hosts exactly one gNB, with a warning.
     """
 
     name: str
@@ -160,6 +204,8 @@ class NodeFacts:
     sriov_resource: str | None = None
     ptp_iface: str | None = None
     ru_mac: str | None = None
+    #: Host-side NIC preparation, keyed by PF interface name.
+    nics: Mapping[str, NicTuning] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -224,8 +270,8 @@ class RadioFrontend(StrEnum):
     """How the radio front end is attached to the gNB.
 
     ``oran`` is a radio unit on a 7.2 split: the gNB binds an SR-IOV VF to DPDK
-    and speaks OFH to an external O-RU, whose MAC is a *node* fact.  ``usrp`` is
-    an SDR on the host instead: no VF, no O-RU, different clock/gain handling.
+    and speaks OFH to an external O-RU.  ``usrp`` is an SDR on the host instead:
+    no VF, no O-RU, different clock/gain handling.
     """
 
     ORAN = "oran"
@@ -270,6 +316,13 @@ def _choice(
 
 @dataclass(frozen=True)
 class Radio:
+    """One cell, and the hardware its fronthaul runs on.
+
+    The hardware is per RADIO, not per node: a machine can host two gNBs on two
+    NICs (or two VFs of one NIC), so ``pf``/``vf_pci``/``sriov_resource``/``ru_mac``
+    belong here.  Keeping them at node level is what forced "one gNB per node".
+    """
+
     plmn: Plmn
     tac: int
     gnb_id: int
@@ -277,6 +330,15 @@ class Radio:
     slices: tuple[int, ...]
     #: How the radio front end is attached.  See :class:`RadioFrontend`.
     frontend: RadioFrontend = RadioFrontend.ORAN
+    #: The NIC (PF) on the node that carries this radio's fronthaul.  Two radios
+    #: on one node name different PFs -- or the same PF with different VFs.
+    pf: str | None = None
+    #: The SR-IOV VF this gNB binds to DPDK.
+    vf_pci: str | None = None
+    #: Extended resource the VF is exposed as (``SriovNetworkNodePolicy``).
+    sriov_resource: str | None = None
+    #: MAC presented to the O-RU.
+    ru_mac: str | None = None
 
 
 @dataclass(frozen=True)
@@ -484,9 +546,27 @@ def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
         facts = _require_mapping(facts_raw, where)
         _reject_unknown(
             facts,
-            {"cni_iface", "dpdk_pci", "sriov_resource", "ptp_iface", "ru_mac"},
+            {
+                "cni_iface",
+                "dpdk_pci",
+                "sriov_resource",
+                "ptp_iface",
+                "ru_mac",
+                "nics",
+            },
             where,
         )
+        raw_nics = facts.get("nics") or {}
+        _require_mapping(raw_nics, f"{where}.nics")
+        nics: dict[str, NicTuning] = {}
+        for pf_key, block in raw_nics.items():
+            pf_name = _as_str(pf_key, f"{where}.nics[]")
+            if not pf_name.strip():
+                raise ConfigError(
+                    f"{where}.nics: the key must be the PF interface name "
+                    f"(e.g. enp23s0f1np1), not an empty string"
+                )
+            nics[pf_name] = _parse_nic(block, f"{where}.nics.{pf_name}")
         nodes[name] = NodeFacts(
             name=name,
             cni_iface=_as_str(_require(facts, "cni_iface", where), f"{where}.cni_iface"),
@@ -494,8 +574,89 @@ def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
             sriov_resource=facts.get("sriov_resource"),
             ptp_iface=facts.get("ptp_iface"),
             ru_mac=facts.get("ru_mac"),
+            nics=nics,
         )
     return nodes
+
+
+#: `ethtool -G` accepts at most the driver's maximum, but anything above this is
+#: certainly a typo rather than a big buffer.
+MAX_RING = 16384
+
+
+def _parse_nic(raw: Any, where: str) -> NicTuning:
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, {"ring", "vfs"}, where)
+    ring = _require_mapping(data.get("ring") or {}, f"{where}.ring")
+    _reject_unknown(ring, {"rx", "tx"}, f"{where}.ring")
+
+    def _ring(key: str) -> int | None:
+        if key not in ring:
+            return None
+        value = _as_int(ring[key], f"{where}.ring.{key}")
+        if not 1 <= value <= MAX_RING:
+            raise ConfigError(
+                f"{where}.ring.{key}: {value} is out of range (1..{MAX_RING})"
+            )
+        return value
+
+    vfs: list[VfSettings] = []
+    raw_vfs = data.get("vfs") or []
+    if not isinstance(raw_vfs, list):
+        raise ConfigError(f"{where}.vfs: expected a list")
+    seen: set[int] = set()
+    for index, item in enumerate(raw_vfs):
+        item_where = f"{where}.vfs[{index}]"
+        entry = _require_mapping(item, item_where)
+        _reject_unknown(entry, {"index", "mac", "vlan", "spoofchk", "trust", "mtu"}, item_where)
+        vf_index = _as_int(_require(entry, "index", item_where), f"{item_where}.index")
+        if vf_index < 0:
+            raise ConfigError(f"{item_where}.index: must be >= 0, got {vf_index}")
+        if vf_index in seen:
+            raise ConfigError(f"{item_where}.index: VF {vf_index} is declared twice")
+        seen.add(vf_index)
+        mac = entry.get("mac")
+        if mac is not None:
+            mac = _as_str(mac, f"{item_where}.mac").lower()
+            if not MAC_RE.match(mac):
+                raise ConfigError(
+                    f"{item_where}.mac: {mac!r} is not a MAC address (aa:bb:cc:dd:ee:ff)"
+                )
+        vlan = entry.get("vlan")
+        if vlan is not None:
+            vlan = _as_int(vlan, f"{item_where}.vlan")
+            if not 0 <= vlan <= 4094:
+                raise ConfigError(
+                    f"{item_where}.vlan: {vlan} is out of range (0..4094, 0 = untagged)"
+                )
+        mtu = entry.get("mtu")
+        if mtu is not None:
+            mtu = _as_int(mtu, f"{item_where}.mtu")
+            if not 576 <= mtu <= 9216:
+                raise ConfigError(f"{item_where}.mtu: {mtu} is out of range (576..9216)")
+        vfs.append(
+            VfSettings(
+                index=vf_index,
+                mac=mac,
+                vlan=vlan,
+                spoofchk=(
+                    _as_bool(entry["spoofchk"], f"{item_where}.spoofchk")
+                    if "spoofchk" in entry
+                    else None
+                ),
+                trust=(
+                    _as_bool(entry["trust"], f"{item_where}.trust")
+                    if "trust" in entry
+                    else None
+                ),
+                mtu=mtu,
+            )
+        )
+    return NicTuning(
+        ring_rx=_ring("rx"),
+        ring_tx=_ring("tx"),
+        vfs=tuple(vfs),
+    )
 
 
 def _parse_transport(raw: Any) -> Transport:
@@ -556,7 +717,20 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
 def _parse_radio(raw: Any, where: str) -> Radio:
     data = _require_mapping(raw if raw is not None else {}, where)
     _reject_unknown(
-        data, {"frontend", "plmn", "tac", "gnb_id", "pci", "slices"}, where
+        data,
+        {
+            "frontend",
+            "pf",
+            "vf_pci",
+            "sriov_resource",
+            "ru_mac",
+            "plmn",
+            "tac",
+            "gnb_id",
+            "pci",
+            "slices",
+        },
+        where,
     )
     slices_raw = data.get("slices", list(DEFAULT_SLICES))
     if not isinstance(slices_raw, list) or not slices_raw:
@@ -564,6 +738,13 @@ def _parse_radio(raw: Any, where: str) -> Radio:
     slices = tuple(_as_int(sst, f"{where}.slices[]") for sst in slices_raw)
     if len(set(slices)) != len(slices):
         raise ConfigError(f"{where}.slices: duplicate SST values")
+    ru_mac = data.get("ru_mac")
+    if ru_mac is not None:
+        ru_mac = _as_str(ru_mac, f"{where}.ru_mac").lower()
+        if not MAC_RE.match(ru_mac):
+            raise ConfigError(
+                f"{where}.ru_mac: {ru_mac!r} is not a MAC address (aa:bb:cc:dd:ee:ff)"
+            )
     return Radio(
         plmn=parse_plmn(data.get("plmn", DEFAULT_PLMN), f"{where}.plmn"),
         tac=_as_int(data.get("tac", DEFAULT_TAC), f"{where}.tac"),
@@ -576,10 +757,57 @@ def _parse_radio(raw: Any, where: str) -> Radio:
             f"{where}.frontend",
             SUPPORTED_RADIO_FRONTENDS,
         ),
+        pf=_as_str(data["pf"], f"{where}.pf") if data.get("pf") else None,
+        vf_pci=(
+            _as_str(data["vf_pci"], f"{where}.vf_pci") if data.get("vf_pci") else None
+        ),
+        sriov_resource=(
+            _as_str(data["sriov_resource"], f"{where}.sriov_resource")
+            if data.get("sriov_resource")
+            else None
+        ),
+        ru_mac=ru_mac,
     )
 
 
-def _parse_gnbs(raw: Any) -> tuple[Gnb, ...]:
+def _resolve_radio(
+    radio: Radio, facts: NodeFacts | None, where: str
+) -> Radio:
+    """Fill a radio's hardware from the node block when the file still uses the
+    old, node-level spelling.
+
+    Before `radio.pf` existed the VF, its resource and the O-RU MAC were node
+    facts -- which is exactly what forced "one gNB per node". They are resolved
+    here, once, so everything downstream sees one shape.  A file that sets both
+    places is refused: two sources for one value is how the UPF placement went
+    wrong before.
+    """
+    if facts is None or radio.frontend is not RadioFrontend.ORAN:
+        return radio
+
+    def _pick(mine: str | None, legacy: str | None, field: str) -> str | None:
+        if mine and legacy and mine != legacy:
+            raise ConfigError(
+                f"{where}.radio.{field}: {mine!r} contradicts "
+                f"nodes.{facts.name}.{field} ({legacy!r}) -- state it in one place"
+            )
+        return mine or legacy
+
+    pf = radio.pf
+    if pf is None and len(facts.nics) == 1:
+        # The old spelling had no PF at all; with a single tuned NIC on the node
+        # there is nothing to guess.
+        pf = next(iter(facts.nics))
+    return replace(
+        radio,
+        pf=pf,
+        vf_pci=_pick(radio.vf_pci, facts.dpdk_pci, "vf_pci"),
+        sriov_resource=_pick(radio.sriov_resource, facts.sriov_resource, "sriov_resource"),
+        ru_mac=_pick(radio.ru_mac, facts.ru_mac, "ru_mac"),
+    )
+
+
+def _parse_gnbs(raw: Any, nodes: Mapping[str, NodeFacts]) -> tuple[Gnb, ...]:
     if raw is None:
         raise ConfigError("gnbs: required (at least one gNB must be declared)")
     if not isinstance(raw, list) or not raw:
@@ -591,15 +819,21 @@ def _parse_gnbs(raw: Any) -> tuple[Gnb, ...]:
         _reject_unknown(
             data, {"id", "namespace", "node", "core", "kind", "split", "radio"}, where
         )
+        node_name = _as_str(_require(data, "node", where), f"{where}.node")
+        radio = _resolve_radio(
+            _parse_radio(data.get("radio"), f"{where}.radio"),
+            nodes.get(node_name),
+            where,
+        )
         gnbs.append(
             Gnb(
                 id=_as_str(_require(data, "id", where), f"{where}.id"),
                 namespace=_as_str(
                     _require(data, "namespace", where), f"{where}.namespace"
                 ),
-                node=_as_str(_require(data, "node", where), f"{where}.node"),
+                node=node_name,
                 core=_as_str(_require(data, "core", where), f"{where}.core"),
-                radio=_parse_radio(data.get("radio"), f"{where}.radio"),
+                radio=radio,
                 kind=_choice(
                     data.get("kind", GnbKind.OCUDU.value),
                     GnbKind,
@@ -628,23 +862,87 @@ def _validate(testbed: Testbed) -> list[str]:
 
     # -- node references -------------------------------------------------- //
     for index, gnb in enumerate(testbed.gnbs):
+        where = f"gnbs[{index}].radio"
         if gnb.node not in testbed.nodes:
             errors.append(
                 f"gnbs[{index}].node: {gnb.node!r} is not declared under `nodes:`"
                 f" (declared: {', '.join(sorted(testbed.nodes)) or 'none'})"
             )
             continue
-        facts = testbed.nodes[gnb.node]
-        if not facts.dpdk_pci:
-            errors.append(
-                f"nodes.{gnb.node}.dpdk_pci: required because gNBs[{index}].node "
-                f"points at it (OCUDU needs the SR-IOV VF to bind DPDK)"
+        if gnb.radio.frontend is not RadioFrontend.ORAN:
+            continue
+        # An O-RAN fronthaul is one VF of one NIC on that node.  Which NIC is a
+        # property of the RADIO: two gNBs on one machine differ by `radio.pf`.
+        for field_name, value, why in (
+            ("pf", gnb.radio.pf, "the NIC that carries this radio's fronthaul"),
+            ("vf_pci", gnb.radio.vf_pci, "the SR-IOV VF OCUDU binds to DPDK"),
+            ("sriov_resource", gnb.radio.sriov_resource, "the extended resource the VF is exposed as"),
+        ):
+            if not value:
+                errors.append(f"{where}.{field_name}: required for frontend 'oran' ({why})")
+
+    # The host preparation block exists to feed a radio: it is applied to the
+    # host of a gNB, so a node that hosts none is almost certainly a copy/paste.
+    gnb_nodes = {gnb.node for gnb in testbed.gnbs}
+    for name, facts in testbed.nodes.items():
+        if facts.nics and name not in gnb_nodes:
+            warnings.append(
+                f"nodes.{name}.nics: declared but no gNB runs on {name}; the "
+                f"DaemonSet will still be deployed there"
             )
-        if not facts.sriov_resource:
-            errors.append(
-                f"nodes.{gnb.node}.sriov_resource: required because "
-                f"gNBs[{index}].node points at it"
+
+    # Radio hardware that two radios on one node would fight over.  A shared VF
+    # would have both gNBs bind the same PCI address, so that is refused; a
+    # shared PF is legal (one VF each) but worth saying out loud, and two O-RUs
+    # answering one MAC is not.
+    vf_owner: dict[tuple[str, str], str] = {}
+    mac_owner: dict[tuple[str, str], str] = {}
+    pf_users: dict[tuple[str, str], list[str]] = {}
+    for index, gnb in enumerate(testbed.gnbs):
+        radio = gnb.radio
+        if radio.vf_pci:
+            key = (gnb.node, radio.vf_pci)
+            if key in vf_owner:
+                errors.append(
+                    f"gnbs[{index}].radio.vf_pci: {radio.vf_pci!r} is already "
+                    f"bound by {vf_owner[key]!r} on {gnb.node}; give each gNB its"
+                    f" own VF"
+                )
+            else:
+                vf_owner[key] = gnb.id
+        if radio.ru_mac:
+            key = (gnb.node, radio.ru_mac)
+            if key in mac_owner:
+                errors.append(
+                    f"gnbs[{index}].radio.ru_mac: {radio.ru_mac!r} is already "
+                    f"used by {mac_owner[key]!r} on {gnb.node}; one O-RU answers "
+                    f"one gNB"
+                )
+            else:
+                mac_owner[key] = gnb.id
+        if radio.pf:
+            pf_users.setdefault((gnb.node, radio.pf), []).append(gnb.id)
+    for (node, pf), owners in pf_users.items():
+        if len(owners) > 1:
+            warnings.append(
+                f"gnbs[].radio.pf: {', '.join(owners)} share {pf} on {node}; "
+                f"they must use different VFs"
             )
+        facts = testbed.nodes.get(node)
+        if facts is not None and facts.nics and not facts.nics.get(pf):
+            warnings.append(
+                f"gnbs[].radio.pf: {pf} ({node}) has no `nodes.{node}.nics.{pf}` "
+                f"block; the host NIC will not be prepared for it"
+            )
+    # The pre-`radio.pf` spelling still parses, but a node block describing
+    # hardware now owned by the gNB should be moved to it.
+    for name, facts in testbed.nodes.items():
+        if facts.dpdk_pci or facts.sriov_resource or facts.ru_mac:
+            warnings.append(
+                f"nodes.{name}: dpdk_pci/sriov_resource/ru_mac are the old "
+                f"spelling; move them under the gNB's `radio:` block"
+            )
+
     for index, core in enumerate(testbed.cores):
         for label, value in (
             ("control_node", core.control_node),
@@ -712,17 +1010,6 @@ def _validate(testbed: Testbed) -> list[str]:
             errors.append(
                 f"gnbs[{index}].core: {gnb.core!r} does not match any cores[].id "
                 f"(declared: {', '.join(sorted(core_ids))})"
-            )
-
-    # Two radios on one node would fight over the same SR-IOV VF and O-RU.
-    by_node: dict[str, list[str]] = {}
-    for gnb in testbed.gnbs:
-        by_node.setdefault(gnb.node, []).append(gnb.id)
-    for node, gnb_ids in by_node.items():
-        if len(gnb_ids) > 1:
-            errors.append(
-                f"gnbs[].node: {', '.join(gnb_ids)} all point at {node!r}. One node "
-                f"provides one SR-IOV VF / one O-RU, so each gNB needs its own node."
             )
 
     # A core may serve several radios, but they must agree on the identity the
@@ -991,7 +1278,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     nodes = _parse_nodes(_require(data, "nodes", "testbed"))
     transport = _parse_transport(data.get("transport") or {"enabled": False})
     cores = _parse_cores(data.get("cores"), transport)
-    gnbs = _parse_gnbs(data.get("gnbs"))
+    gnbs = _parse_gnbs(data.get("gnbs"), nodes)
     nori = _parse_nori(data.get("nori"))
     xapps = _parse_xapps(data.get("xapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))

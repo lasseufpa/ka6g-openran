@@ -508,22 +508,24 @@ def test_argo_catalog_matches_the_reference_deployment(reference_plan) -> None:
 
 def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> None:
     """gnb2 is moved onto core1: two stacks, one core, two ran namespaces."""
-    from tests.conftest import reference_config
+    from tests.conftest import radio_hw, reference_config
     from runner import config as config_mod
 
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk06"] = {
-        "cni_iface": "eno1",
-        "dpdk_pci": "0000:17:06.2",
-        "sriov_resource": "openshift.io/ocududpdkresource",
-    }
+    raw["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
     raw["gnbs"].append(
         {
             "id": "gnb2",
             "namespace": "ran-2",
             "node": "ka6g-dev-wk06",
             "core": "core1",  # same core as gnb1
-            "radio": {"plmn": "00101", "tac": 1, "gnb_id": 412, "pci": 2},
+            "radio": {
+                "plmn": "00101",
+                "tac": 1,
+                "gnb_id": 412,
+                "pci": 2,
+                **radio_hw(vf_pci="0000:17:06.2"),
+            },
         }
     )
     plan = addressing.build(config_mod.parse(raw))

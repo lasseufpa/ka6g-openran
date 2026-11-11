@@ -18,6 +18,7 @@ from runner.render import core as core_render
 from runner.render import mininet as mininet_render
 from runner.render import topology as topology_render
 from runner.render import xapps as xapps_render
+from tests.conftest import radio_hw
 from runner.steps import build_deploy
 
 
@@ -57,18 +58,20 @@ def test_second_gnb_does_not_consume_more_core_blocks(shared_core_plan) -> None:
     """A second radio must not push the next core's blocks forward."""
     cfg = json.loads(json.dumps(__import__("tests.conftest", fromlist=["x"]).shared_core_config()))
     cfg["cores"].append({"id": "core2", "namespace": "core-2", "node": "ka6g-dev-wk00"})
-    cfg["nodes"]["ka6g-dev-wk07"] = {
-        "cni_iface": "eno1",
-        "dpdk_pci": "0000:17:06.3",
-        "sriov_resource": "openshift.io/ocududpdkresource",
-    }
+    cfg["nodes"]["ka6g-dev-wk07"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "gnb3",
             "namespace": "ran-3",
             "node": "ka6g-dev-wk07",
             "core": "core2",
-            "radio": {"plmn": "00102", "tac": 2, "gnb_id": 413, "pci": 3},
+            "radio": {
+                "plmn": "00102",
+                "tac": 2,
+                "gnb_id": 413,
+                "pci": 3,
+                **radio_hw(vf_pci="0000:17:06.3"),
+            },
         }
     )
     plan = addressing.build(config.parse(cfg))

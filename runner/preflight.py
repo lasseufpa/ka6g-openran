@@ -86,19 +86,29 @@ def run(plan: AddressPlan, sh: Runner) -> Preflight:
             ["kubectl", "get", "node", name, "-o", "jsonpath={.status.allocatable}"],
             check=False,
         )
-        facts = testbed.nodes[name]
-        if facts.sriov_resource:
+        # One node can host several radios, each on its own VF and therefore its
+        # own extended resource; check what each gNB actually asks for.
+        radios = [
+            g for g in testbed.gnbs if g.node == name and g.radio.sriov_resource
+        ]
+        if radios:
             try:
                 alloc = json.loads(allocatable or "{}")
             except json.JSONDecodeError:
                 alloc = {}
-            present = facts.sriov_resource in alloc
-            result.add(
-                f"sriov:{name}",
-                present,
-                f"{facts.sriov_resource} in node allocatable"
-                + ("" if present else " (is the SR-IOV operator configured for this node?)"),
-            )
+            for gnb in radios:
+                resource = str(gnb.radio.sriov_resource)
+                present = resource in alloc
+                result.add(
+                    f"sriov:{name}:{resource}",
+                    present,
+                    f"{resource} in node allocatable (gNB {gnb.id})"
+                    + (
+                        ""
+                        if present
+                        else " (is the SR-IOV operator configured for this node?)"
+                    ),
+                )
 
     # -- registry --------------------------------------------------------- //
     registry = testbed.cluster.registry
