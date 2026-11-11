@@ -1,0 +1,399 @@
+# Scenario runner
+
+Deploys a ka6g mobile network onto a Kubernetes cluster from a single
+site-specific file. It replaces the hand-run `helm`/`kubectl` sequences in the
+component READMEs with a declarative description of *what* should be running.
+
+```
+transport (optional, one) -> cores (1..n) -> gNBs (1..n) -> xApps (one set) -> Argo (one)
+```
+
+Only the **cores** and the **gNBs** can have multiple instances. The transport
+network, the RIC xApps and the Argo loop are singletons — each gNB/core pair is
+attached to its own node triad inside the one emulated fabric, so pairs take
+different paths.
+
+## Quick start
+
+```bash
+cp testbed.example.yaml testbed.yaml     # then edit it for your cluster
+python -m runner validate                # parse + cross-check the file
+python -m runner plan                    # read-only: address plan + every command
+python -m runner preflight               # read-only: is it valid for THIS cluster
+python -m runner apply                   # converge the cluster
+python -m runner status                  # what Argo says
+```
+
+`plan`, `preflight` and `status` never mutate the cluster. `apply` prints the
+plan first and asks for confirmation unless `--yes` is given.
+
+| Command | Writes? | Purpose |
+| --- | --- | --- |
+| `validate` | no | Config errors, with the offending key path |
+| `plan` | no (prints only) | Derived addresses, artifacts and the exact command list |
+| `render` | local files | Write the generated values/NADs/topology to `runner/generated/` |
+| `preflight` | no | Config-vs-cluster checks (see below) |
+| `apply` | **yes** | Preflight, render, then execute the steps |
+| `status` | no | Argo workflow history and CronWorkflow state |
+| `destroy` | **yes** | Reverse-order teardown (namespaces and PVCs are kept) |
+
+Useful flags: `--config PATH`, `--out DIR`, `--only STEP` (repeatable),
+`--dry-run`, `--yes`, `--skip-preflight`, `--offline` (no cluster queries).
+
+## `testbed.yaml`
+
+Only what is genuinely site specific:
+
+| Key | Meaning |
+| --- | --- |
+| `cluster.registry` | Local registry the nodes pull from (`host:port`) |
+| `cluster.access_ip` | Address users reach NodePorts on. Defaults to the registry host |
+| `cluster.argo_node` | Node that runs the Argo step pods |
+| `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, and for a gNB node `dpdk_pci`, `sriov_resource`, optionally `ptp_iface`, `ru_mac` |
+| `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely |
+| `transport.namespace` / `.node` | Where it runs |
+| `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), optional `transport` (default: follow `transport.enabled`) |
+| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio` |
+| `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
+| `nori` | Optional ns-3 radio: `enabled`, `namespace` (default `ran`), `node`, `command`/`args` (the scenario invocation) |
+| `argo.enabled` / `.cron` | Install the ops loop; enable the reconcile loop |
+| `argo.schedule` | How often the loop runs. Cron: `"*/10 * * * *"` (default), `"0 * * * *"`, or `@hourly` / `@every 10m` |
+| `argo.deadline_seconds` | Hard ceiling on ONE run (default 540). Rendered into both the WorkflowTemplate and the CronWorkflow; must stay below the tick |
+
+`gnbs[].core` is the only wiring you write. It decides the AMF address, the NAD
+set and the routes. A gNB never states its transport mode — it inherits its
+core's.
+
+### What is *not* in the file
+
+N2/N3 addresses, the `10.0.x` access subnets, VLANs, switch ports, `/30` link
+blocks, UE pools, NodePorts and namespaces' internal structure are all derived
+from the **order of the gNB entries**. `runner/addressing.py` owns them; `plan`
+prints the result so you can review it before anything is created.
+
+The InfluxDB endpoint is resolved from the cluster (env `KA6G_INFLUX_*` →
+`platform/ka6g-platform` ConfigMap → the running InfluxDB), never configured
+here. The xApps use the in-cluster Service URL, so no node IP leaks in.
+
+### Core placement is two fields, not one
+
+A core is not one pod. It is a control plane (AMF, SMF, NRF, NSSF, AUSF, UDM,
+UDR, PCF, MongoDB, webui) that anchors **N2**, and a UPF that anchors **N3** —
+and each half takes a Multus macvlan on its own node's `cni_iface`. So placement
+is stated explicitly:
+
+```yaml
+cores:
+  - id: core1
+    namespace: core
+    control_node: ka6g-dev-wk00   # N2 anchor, required when a gNB points here
+    upf_node: ka6g-dev-wk00       # N3 anchor; defaults to control_node
+```
+
+The UPF used to be pinned to the primary radio's node behind the scenes. That
+made the file describe one placement while the cluster ran another, and left a
+single `cni_iface` per node doing double duty. It is now a plain field, and
+omitting it means "with the control plane".
+
+With the transport network, N2 and N3 are routed through Mininet to the radio,
+so keeping both halves on the core node still puts the whole core behind the
+transport. Co-locating the UPF with the radio is a choice you now make (and
+`plan`/`apply` will show it), not one the runner makes for you. In **direct
+mode** there is no router, so a `upf_node` that is not one of the radio's nodes
+only works if those nodes share one L2 domain — the config warns about that
+case by name.
+
+## NORI (the simulated radio)
+
+`nori:` deploys the ns-3 simulator as a RAN that speaks E2 (KPM v3 / RC v3) to
+the same near-RT RIC as the real gNB. It is optional, and turning it off removes
+both the Deployment and the loop's steps for it.
+
+```yaml
+nori:
+  enabled: true
+  namespace: ran
+  node: ka6g-dev-wk00
+  command: ["/bin/bash"]
+  args:
+    - -c
+    - >-
+      cd /home/developer/ns-3-dev &&
+      ./ns3 run nori-testbed-scenario --
+      --simTime=0
+```
+
+The upstream manifest (`ran-helm-charts/nori/deployment.yaml`) is a plain
+Deployment, not a chart, and it hardcodes what the runner now decides:
+
+| Hardcoded upstream | Source of truth here |
+| --- | --- |
+| `--ipE2TermRic=10.233.x.y` | the RIC Service ClusterIP, resolved at render time (`ricplt/service-ricplt-e2term-sctp-alpha`) |
+| `nodeSelector: ka6g-dev-wk00` | `nori.node` |
+| `image: <registry>/nori` | `cluster.registry` |
+| `namespace: ran` | `nori.namespace` |
+| `--simTime` / which scenario | `nori.command` / `nori.args`, used verbatim |
+
+The invocation is yours: change the scenario, the duration or the log level by
+editing `args`, with no code change. The **only** thing the runner adds is the
+E2 target, because a stale one is invisible — the pod starts, ns-3 runs, and the
+simulator simply never attaches. Two consequences worth knowing:
+
+* `--ipE2TermRic` / `--ipE2TermRicPort` are **rejected** in `args`: their value
+  is the RIC Service ClusterIP, which is re-allocated on every RIC re-install.
+* the appended flags go **last**, so they override anything the scenario text
+  sets for them (ns-3's `CommandLine` keeps the last value).
+
+The flags are appended inside the shell script when the invocation is
+`["-c", "<script>"]` (otherwise they would become `$0`/`$1` of the script) and
+as extra argv elements when `args` is a plain argument list.
+
+When the E2 terminator cannot be resolved (`render` offline, before the RIC
+exists) the manifest is still produced, with `--enableE2=False` and the
+annotation `ka6g-testbed/e2-terminator: unresolved` — it never falls back to the
+address baked into the binary.
+
+**In the loop.** `runner apply` renders the `noriGate` argument of the
+WorkflowTemplate from `nori.enabled`, so the loop cannot check a component the
+config does not deploy. With it on, `verify-nori.sh` runs after the RIC (a
+simulator that cannot reach E2Term is a secondary symptom of a missing RIC) and
+`assert-healthy` includes it in the final verdict:
+
+| verdict | meaning | remediated? |
+| --- | --- | --- |
+| `healthy` | deployed, available, E2 traffic in the log | — |
+| `gate:nori-missing` | the Deployment is gone | **no** — nothing to restart; `apply` |
+| `gate:nori-pod` | no available replica / a container refusing to start | yes, restart |
+| `gate:nori-e2` | Running, but no E2AP traffic in the log tail | yes, restart |
+
+A finite `--simTime` ends the ns-3 run, the container exits and restarts, which
+reads as `gate:nori-e2` while it settles — use `--simTime=0` for a deployment
+the loop is supposed to check.
+
+## Derived plan, per pair ordinal *i*
+
+| What | Pair 1 (reference) | Pair 2 |
+| --- | --- | --- |
+| N2 block | `172.21.4.0/22` | `172.21.12.0/22` |
+| N3 block | `172.21.8.0/22` | `172.21.16.0/22` |
+| gNB access subnets | `10.0.2.0/24`, `10.0.3.0/24` | `10.0.4.0/24`, `10.0.5.0/24` |
+| Fabric VLAN | 10 | 30 |
+| Fabric link block | `192.168.1.0/24` | `192.168.2.0/24` |
+| UE pools | `10.45.0.0/16`, `10.46.0.0/16` | `10.47.0.0/16`, `10.48.0.0/16` |
+| NodePorts (webui/netconf) | 30002 / 30831 | 30012 / 30841 |
+
+A core has a single UPF, so a pair always consumes exactly two /22 blocks: pair 1
+takes 4 and 8, pair 2 takes 12 and 16, pair 3 takes 20 and 24. Every address,
+network, VLAN and port is asserted collision-free before a command runs.
+
+## Namespaces: one per instance
+
+`ran`/`core` for the first pair, then `ran-2`/`core-2`, ... (set explicitly in
+`testbed.yaml`). Consequences:
+
+* NAD **names** never need a suffix — only the namespace differs, which is what
+  the Open5GS chart requires anyway (`multus.*.namespace` == release namespace);
+* tearing one pair down is `helm uninstall` inside one namespace, so no orphan
+  NAD is left behind pointing at a stale IP;
+* the cost is RBAC: every extra namespace needs a Role/RoleBinding for the Argo
+  step ServiceAccount. The gates' least-privilege model is unchanged.
+
+The reference cluster keeps its historical names (`ran`, `core`, `tp-net`) so
+nothing needs migrating.
+
+## Ownership of checks
+
+| Check | Owner |
+| --- | --- |
+| Config validity, references, address collisions | `runner validate` / `preflight` |
+| Nodes exist, SR-IOV resource allocatable, registry reachable, RIC present | `runner preflight` (read-only) |
+| Step-to-step readiness (`helm --wait`, `kubectl rollout status`) | `runner apply` |
+| 5G health verdicts and remediation | **Argo** (`ops/scripts`, the reconcile loop) |
+| Reporting those verdicts | `runner status` (reads Argo; `--settle` submits one Workflow) |
+
+The runner deliberately does **not** re-implement any health gate: that would be
+a second source of truth that can drift from the one that actually remediates.
+
+## Guarantees the code enforces
+
+* A gNB's `core` must exist; two gNBs may not share a node (one VF / one O-RU).
+* gNBs sharing a core must agree on PLMN and TAC (the AMF advertises one).
+* `transport: true` on a core requires `transport.enabled`.
+* Every derived address/network/VLAN/NodePort is unique; the plan is validated
+  before the first command.
+* The O1 datastore is patched from the chart's own XML, and a substitution that
+  stops matching is an **error** — a gNB must never be deployed with the previous
+  instance's identity.
+* `preflight` scans all cluster NADs for duplicate static addresses, because one
+  namespace per instance makes identical NAD names the easy way to collide.
+
+## Argo with a variable number of cores and gNBs
+
+The ops loop (`ops/`) is a single WorkflowTemplate invoked by a CronWorkflow.
+Its *shape* is fixed; what varies is how many cores and radios exist. Two things
+must therefore be data, not code.
+
+### What the runner generates
+
+| Artefact | Consumed by |
+| --- | --- |
+| `argo/instances.json` | the fan-out: `cores[]`, `gnbs[]`, and `stacks[]` (one entry per radio, carrying `nsCore` + `nsRan`) |
+| `argo/rbac.generated.yaml` | applied by the `argo` step: Role + RoleBinding for every namespace beyond the reference set (`ran-2`, `core-2`, ...), cloned from `ops/argo/rbac.yaml` |
+
+`stacks` is the interesting one: two radios on one core produce two entries with
+the **same** `nsCore` and different `nsRan`, so a fan-out naturally runs the core
+gate for the shared core and the gNB gate per radio.
+
+RBAC is generated because it is the silent failure mode: a namespace without a
+Role makes the gate answer `unknown`/`forbidden`, not "missing permission".
+Cloning keeps the least-privilege rules in exactly one place.
+
+### The fan-out shape (recommended)
+
+Split the existing linear chain into one global chain and one per-radio chain:
+
+```
+reconcile (dag)
+  ├─ ric     → check/fix/settle RIC          (once: the RIC is shared)
+  ├─ stacks  → reconcile-one  × len(stacks)  (core + gNB + mininet per radio)
+  ├─ influx  → check/fix/settle InfluxDB     (once)
+  ├─ xapp    → check/fix/settle KPM          (once: one xApp for all radios)
+  └─ ccc     → check/fix/settle CCC          (once)
+```
+
+* `reconcile-one` is a `steps` template that takes `nsCore`/`nsRan` as inputs and
+  exports them as `NS_CORE`/`NS_RAN` for the gate containers. The scripts already
+  read those variables (`lib.sh` defaults to `core`/`ran`), so no gate changes.
+* The fan-out uses `withItems: {{workflow.parameters.stacks}}` and
+  `{{item.nsCore}}` / `{{item.nsRan}}`. Keeping the list in a **parameter** rather
+  than literal YAML means the same template serves every deployment; the runner
+  fills it from `testbed.yaml`.
+* Only the per-radio layers are fanned out. Duplicating the RIC/xApp/CCC checks
+  per radio would report the same singleton fault N times and multiply the step
+  pods.
+
+### Options considered
+
+| Option | Verdict |
+| --- | --- |
+| **Fan-out inside one Workflow** (`withItems` over `stacks`) | **Recommended.** One Workflow per tick whatever N is; per-radio attribution comes for free because each item is a separate node with its own verdicts |
+| One CronWorkflow per instance, rendered by the runner | Simple and guaranteed to work, but N cron objects per tick, N schedules to keep in sync, and the "one reconcile loop" property is lost |
+| Loop over instances in a shell step | No per-instance attribution, no per-instance retry, and re-implements Argo's fan-out in bash |
+
+### State to be aware of
+
+* The per-target restart budget is an annotation **on the resource**
+  (`ka6g-testbed/restart-budget`), so it is already per-instance: `core`'s AMF
+  and `core-2`'s AMF have independent budgets. Nothing to change.
+* `verify-mininet.sh` already derives its endpoints from the NADs of
+  `NS_RAN`/`NS_CORE`/`NS_TP`, so making it instance-aware is only a matter of the
+  env it receives.
+* A Workflow from a WorkflowTemplate does **not** inherit the template's
+  `activeDeadlineSeconds`; the CronWorkflow carries its own copy. Keep both in
+  sync (already documented in `ops/argo/`).
+
+### What is implemented
+
+`ops/argo/workflowtemplate-ops.yaml` now fans out. The entrypoint is
+`reconcile-all`, a `steps` loop (sequential, not a DAG, so two stacks never
+remediate the shared layers at the same time):
+
+```
+ric -> [stack]xN -> influx -> xapp -> ccc -> [assert]xN
+```
+
+| Template | Multiplicity | Content |
+| --- | --- | --- |
+| `chain-ric` | singleton | check/fix/settle RIC |
+| `reconcile-stack` | per stack | core -> gNB -> transport (check/fix/settle) |
+| `chain-influx` | singleton | check/fix/settle InfluxDB |
+| `chain-xapp` | singleton | check/fix/settle KPM |
+| `chain-ccc` | singleton | check/fix/settle CCC |
+| `assert-stack` | per stack | the decider, once per stack |
+
+`gate`, `wait`, `wait-short`, `remediate` and `assert-healthy` gained optional
+`nsCore`/`nsRan` inputs (defaults `core`/`ran`), exported to the scripts as
+`NS_CORE`/`NS_RAN`. Because the defaults are the reference values, every
+pre-fan-out behaviour is unchanged.
+
+The `stacks` argument is generated: `python -m runner render` rewrites it from
+`testbed.yaml`, and the `argo` step applies the rendered WorkflowTemplate after
+`install.sh`. The template keeps the reference stack as its own default, so a
+plain `install.sh` still works.
+
+Validated on the live cluster before being committed: `withParam` over a JSON
+array of objects expands one node per stack with `{{item.nsCore}}` /
+`{{item.nsRan}}` resolved, both as a DAG task and as a step (the sequential form
+used here). `kubectl apply --dry-run=server` passes on both the source template
+and the rendered one.
+
+### Enabling the loop
+
+`cron: true` in `testbed.yaml` applies the CronWorkflow, which carries
+`dryRun: "false"` — it restarts unhealthy resources on every tick. Enable it
+only after one manual Workflow has been run at `dryRun=true` and its per-stack
+verdicts match the gates run by hand for each namespace.
+
+`schedule` sets the tick. It is the ONLY part of `ops/argo/cronworkflow-reconcile.yaml`
+that the runner rewrites: the cadence is site data, everything else in that file
+(`concurrencyPolicy: Forbid`, the retained-history limits, `dryRun: "false"`) is
+rationale that must stay readable in the cluster. The rendered CronWorkflow is
+applied *after* `install.sh`, which also applies the reference file with its
+`*/10` default — so the configured value is the one that survives.
+
+Two rules, both checked (not just documented):
+
+* **The tick must be longer than one run.** The ceiling is `argo.deadline_seconds`
+  (default 540 s) and the CronWorkflow uses `concurrencyPolicy: Forbid`, so a
+  shorter tick does not make the loop faster — it makes the *next* tick be
+  skipped. `runner` warns at load time when the two stop being compatible, and
+  when the ceiling leaves less than a minute of slack before the next sample.
+* **The expression must parse.** `kubectl apply` accepts a malformed schedule
+  and the CronWorkflow then simply never fires, which looks like a loop that is
+  running but finds nothing. `argo.schedule` is validated at parse time (5 cron
+  fields, or a descriptor from robfig/cron's set).
+
+Measured on this cluster: a healthy pass costs **~5 minutes and up**, because it
+is seven gate pods in sequence, each paying 40-90 s of scheduling and start-up,
+plus `verify-gnb.sh` reading a very large OCUDU log. The NORI chain adds one
+more. With the old 540 s ceiling and a 10-minute tick, passes started ending
+`Step exceeded its deadline` while the testbed was healthy, so the shipped
+config uses a **15-minute tick with a 780 s ceiling**. If you want faster
+detection, shorten the pass (fewer sequential steps), not the margin.
+
+## Known limitations
+
+* **One Mininet pod serves all pairs.** Adding or removing a pair restarts it
+  and interrupts every pair's data path. `apply` warns before doing so.
+* Paths differ at the access edges (own hosts, ports, VLANs) but the fabric core
+  (`s3`/`s4`) is shared, so paths are not link-disjoint end to end. Radios
+  sharing a core also share its AMF/UPF fabric hosts; they keep one port and one
+  `/30` each.
+* The gNB chart ignores its `config:` block when O1 is enabled, so the DPDK VF
+  in `config.hal.eal_args` is only authoritative for the non-O1 path.
+* `destroy` leaves namespaces and PVCs (MongoDB data) in place.
+* The ops WorkflowTemplate fans out over `stacks`, but the singleton layers
+  (RIC, InfluxDB, KPM, CCC) are still checked **once**, so with several stacks
+  their verdicts are asserted once per stack at the end. That is deliberate
+  (one shared RIC must not be remediated twice) and costs one extra `assert`
+  pod per stack.
+
+## Layout
+
+```
+runner/
+  cli.py          command line
+  config.py       schema + cross-reference validation
+  addressing.py   the address/link/port allocator
+  render/         topology, mininet, core, gNB, xApps -> plain dicts
+  observability.py InfluxDB resolution
+  steps.py        ordered command plan (shared by plan/apply/destroy)
+  preflight.py    read-only cluster checks
+  status.py       Argo reporting
+  sh.py           subprocess wrapper (dry-run aware)
+tests/            pytest, including a topology regression against the reference
+```
+
+```bash
+.venv/bin/python -m pytest tests/ -q
+```

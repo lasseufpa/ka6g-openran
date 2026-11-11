@@ -1,0 +1,943 @@
+"""Load, validate and derive the testbed description.
+
+``testbed.yaml`` carries only what is *site specific*:
+
+* cluster endpoints (registry, the IP users reach NodePorts on),
+* one entry per node with its hardware facts (NIC names, DPDK PCI address,
+  SR-IOV resource, PTP interface),
+* the optional singleton transport network,
+* the list of cores and the list of gNBs, each gNB naming the core it serves.
+
+It deliberately does **not** carry N2/N3 addresses, subnets, VLANs or ports.
+Those come from :mod:`runner.addressing`, which derives them from the ordinal of
+each gNB/core pair so that instance 1 always reproduces the reference
+deployment and instance 2 gets a disjoint allocation automatically.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+import yaml
+
+from .errors import ConfigError
+
+#: What the ops WorkflowTemplate allows ONE run to take (activeDeadlineSeconds
+#: in ops/argo/workflowtemplate-ops.yaml).  Kept here so the cadence check below
+#: can compare the tick against it instead of hardcoding 540 in two places.
+ARGO_RUN_CEILING_SECONDS = 540
+
+#: How much of a tick a run may use.  A run that finishes 10 s before the next
+#: tick is already too close: with concurrencyPolicy: Forbid, an overlong run
+#: does not merely run late, it makes the NEXT tick be skipped.
+ARGO_TICK_MARGIN_SECONDS = 60
+
+#: The cadence used when `argo.schedule` is not given.  Same value as the
+#: hand-written ops/argo/cronworkflow-reconcile.yaml, so an omitted key cannot
+#: silently change the loop's rhythm.
+DEFAULT_ARGO_SCHEDULE = "*/10 * * * *"
+
+#: robfig/cron descriptors (Argo uses that parser) and their tick length.
+_CRON_DESCRIPTOR = {
+    "@hourly": 3600,
+    "@daily": 86400,
+    "@midnight": 86400,
+    "@weekly": 7 * 86400,
+    "@monthly": 30 * 86400,
+    "@yearly": 365 * 86400,
+    "@annually": 365 * 86400,
+}
+
+_CRON_EVERY = re.compile(r"^@every\s+(\d+[smh])+$")
+_CRON_EVERY_PART = re.compile(r"(\d+)([smh])")
+_CRON_FIELD = re.compile(r"^[0-9A-Za-z*/,\-]+$")
+_CRON_STEP = re.compile(r"^\*/(\d+)$")
+
+
+def cron_interval_seconds(schedule: str) -> int | None:
+    """Best-effort length of one tick, in seconds.
+
+    Only the shapes that can be read without a cron engine are handled --
+    ``*/N`` in the minute field, an explicit minute, a fixed-hour expression,
+    the ``@`` descriptors and ``@every <duration>``.  Anything else returns
+    ``None``, which *suppresses* the cadence check below instead of guessing:
+    a wrong warning about the loop's rhythm is worse than no warning.
+    """
+    schedule = schedule.strip()
+    if schedule in _CRON_DESCRIPTOR:
+        return _CRON_DESCRIPTOR[schedule]
+    if schedule.startswith("@every"):
+        parts = _CRON_EVERY_PART.findall(schedule)
+        if not parts:
+            return None
+        unit = {"s": 1, "m": 60, "h": 3600}
+        return sum(int(count) * unit[name] for count, name in parts)
+
+    fields = schedule.split()
+    if len(fields) != 5:
+        return None
+    minute, hour = fields[0], fields[1]
+    if minute == "*":
+        return 60
+    step = _CRON_STEP.match(minute)
+    if step:
+        return int(step.group(1)) * 60
+    if minute.isdigit():
+        return 3600 if hour == "*" else None
+    return None
+
+# --------------------------------------------------------------------------- //
+# Small typed values
+# --------------------------------------------------------------------------- //
+
+SUPPORTED_XAPPS = ("kpm", "ccc")
+
+#: Per-radio defaults.  They reproduce the reference deployment exactly.
+DEFAULT_PLMN = "00101"
+DEFAULT_TAC = 1
+DEFAULT_SLICES: tuple[int, ...] = (1, 2, 3)
+
+
+@dataclass(frozen=True)
+class Plmn:
+    """A 3GPP PLMN, kept in both spellings the charts ask for."""
+
+    mcc: str
+    mnc: str
+
+    @property
+    def digits(self) -> str:
+        """The 5- or 6-digit form used by the gNB ("00101")."""
+        return f"{self.mcc}{self.mnc}"
+
+
+def parse_plmn(value: Any, where: str) -> Plmn:
+    if not isinstance(value, (str, int)):
+        raise ConfigError(f"{where}: expected a string like '00101', got {value!r}")
+    text = str(value).strip()
+    if not text.isdigit():
+        raise ConfigError(f"{where}: PLMN must be digits only, got {text!r}")
+    if len(text) == 5:
+        return Plmn(mcc=text[:3], mnc=text[3:])
+    if len(text) == 6:
+        return Plmn(mcc=text[:3], mnc=text[3:])
+    raise ConfigError(
+        f"{where}: PLMN must have 5 or 6 digits (MCC 3 + MNC 2/3), got {text!r}"
+    )
+
+
+# --------------------------------------------------------------------------- //
+# Model
+# --------------------------------------------------------------------------- //
+
+
+@dataclass(frozen=True)
+class Cluster:
+    registry: str
+    access_ip: str
+    argo_node: str | None = None
+
+    @property
+    def registry_host(self) -> str:
+        return self.registry.rsplit(":", 1)[0]
+
+
+@dataclass(frozen=True)
+class NodeFacts:
+    """Hardware/OS facts of one cluster node.
+
+    Declared once per node; instances reference a node by name.  ``dpdk_pci``
+    and ``sriov_resource`` are required only for nodes that host a gNB.
+    """
+
+    name: str
+    cni_iface: str
+    dpdk_pci: str | None = None
+    sriov_resource: str | None = None
+    ptp_iface: str | None = None
+    ru_mac: str | None = None
+
+
+@dataclass(frozen=True)
+class Transport:
+    """The transport network.  Singleton: one ONOS + one Mininet pod."""
+
+    enabled: bool
+    namespace: str = "tp-net"
+    node: str | None = None
+
+
+@dataclass(frozen=True)
+class Core:
+    """A 5G core, and where its two halves run.
+
+    The core is not a single placement: it is a control plane (AMF, SMF, NRF,
+    NSSF, AUSF, UDM, UDR, PCF, MongoDB, webui) that anchors N2, and a UPF that
+    anchors N3.  Both are stated explicitly in the file -- the UPF is never
+    inferred from whichever node happens to host the radio, because that made
+    the config say one thing and the cluster do another.
+    """
+
+    id: str
+    namespace: str
+    #: Node running the control-plane NFs.  Its ``cni_iface`` carries the AMF's
+    #: N2 macvlan.
+    control_node: str | None
+    #: Node running the UPF.  Its ``cni_iface`` carries the UPF's N3 macvlan.
+    #: Defaults to ``control_node``, i.e. the whole core in one place.
+    upf_node: str | None
+    via_transport: bool
+
+
+@dataclass(frozen=True)
+class Radio:
+    plmn: Plmn
+    tac: int
+    gnb_id: int
+    pci: int
+    slices: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Gnb:
+    id: str
+    namespace: str
+    node: str
+    core: str
+    radio: Radio
+
+
+@dataclass(frozen=True)
+class Nori:
+    """The ns-3 based RAN emulator (NORI), an OPTIONAL alternative radio.
+
+    It speaks E2 to the same near-RT RIC as the real gNB, so the only cluster
+    facts it needs are where it runs and how it is started.
+
+    ``command``/``args`` are the container's, verbatim: which scenario to run,
+    how long for, at what log level -- that is the scenario author's business,
+    not this runner's.  The E2 target is the ONE exception: it is the RIC
+    Service's ClusterIP, re-allocated on every RIC re-install, so it is appended
+    at render time (see :func:`runner.render.nori.render`) and is rejected if it
+    appears in ``args``.
+    """
+
+    enabled: bool
+    namespace: str
+    node: str | None
+    command: tuple[str, ...]
+    args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Pair:
+    """A gNB and the core it serves — the unit the address plan works on."""
+
+    ordinal: int
+    gnb: Gnb
+    core: Core
+
+    @property
+    def id(self) -> str:
+        return f"{self.gnb.id}->{self.core.id}"
+
+
+@dataclass(frozen=True)
+class Testbed:
+    cluster: Cluster
+    nodes: Mapping[str, NodeFacts]
+    transport: Transport
+    cores: tuple[Core, ...]
+    gnbs: tuple[Gnb, ...]
+    nori: Nori
+    xapps: tuple[str, ...] = ()
+    argo_enabled: bool = True
+    argo_cron: bool = False
+    argo_schedule: str = DEFAULT_ARGO_SCHEDULE
+    argo_deadline_seconds: int = ARGO_RUN_CEILING_SECONDS
+    source: Path | None = None
+    warnings: tuple[str, ...] = field(default=())
+
+    # -- lookups ---------------------------------------------------------- //
+    def core(self, core_id: str) -> Core:
+        for core in self.cores:
+            if core.id == core_id:
+                return core
+        raise ConfigError(f"unknown core {core_id!r}")  # pragma: no cover
+
+    def gnb(self, gnb_id: str) -> Gnb:
+        for gnb in self.gnbs:
+            if gnb.id == gnb_id:
+                return gnb
+        raise ConfigError(f"unknown gNB {gnb_id!r}")  # pragma: no cover
+
+    def cni_iface(self, node: str) -> str:
+        try:
+            return self.nodes[node].cni_iface
+        except KeyError:  # pragma: no cover - guarded by validation
+            raise ConfigError(f"node {node!r} is not declared under `nodes:`") from None
+
+    def pairs(self) -> tuple[Pair, ...]:
+        """gNB/core pairs, in file order, numbered from 1.
+
+        The ordinal drives the whole address plan, so it must be stable: it is
+        the position of the gNB in ``gnbs:``, not a sorted or hashed value.
+        """
+        return tuple(
+            Pair(ordinal=i, gnb=gnb, core=self.core(gnb.core))
+            for i, gnb in enumerate(self.gnbs, start=1)
+        )
+
+
+# --------------------------------------------------------------------------- //
+# Parsing helpers
+# --------------------------------------------------------------------------- //
+
+
+def _require_mapping(value: Any, where: str) -> dict:
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: expected a mapping, got {type(value).__name__}")
+    return value
+
+
+def _reject_unknown(data: Mapping[str, Any], allowed: set[str], where: str) -> None:
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        raise ConfigError(
+            f"{where}: unknown key(s) {', '.join(repr(k) for k in unknown)}. "
+            f"Allowed: {', '.join(sorted(allowed))}."
+        )
+
+
+def _require(data: Mapping[str, Any], key: str, where: str) -> Any:
+    if key not in data or data[key] is None:
+        raise ConfigError(f"{where}.{key}: required key is missing")
+    return data[key]
+
+
+def _as_int(value: Any, where: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{where}: expected an integer, got {value!r}")
+    return value
+
+
+def _as_bool(value: Any, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise ConfigError(f"{where}: expected true/false, got {value!r}")
+    return value
+
+
+def _as_str(value: Any, where: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where}: expected a non-empty string, got {value!r}")
+    return value.strip()
+
+
+def _as_cron(value: Any, where: str) -> str:
+    """A cron expression Argo can schedule, checked before it reaches the CRD.
+
+    The controller validates lazily: a malformed expression is accepted by
+    ``kubectl apply`` and only fails when the CronWorkflow is evaluated — long
+    after the apply has printed "configured", and looking like a loop that
+    simply never fires.  So the shape is checked here instead.
+    """
+    schedule = _as_str(value, where).strip()
+    if schedule.startswith("@"):
+        if schedule in _CRON_DESCRIPTOR or _CRON_EVERY.match(schedule):
+            return schedule
+        raise ConfigError(
+            f"{where}: {value!r} is not a cron descriptor. Use "
+            f"{', '.join(sorted(_CRON_DESCRIPTOR))} or '@every 10m'."
+        )
+    fields = schedule.split()
+    if len(fields) != 5:
+        raise ConfigError(
+            f"{where}: {value!r} has {len(fields)} field(s); a cron expression "
+            f"needs exactly 5 (minute hour day-of-month month day-of-week), "
+            f"e.g. '*/10 * * * *' for every 10 minutes"
+        )
+    for field in fields:
+        if not _CRON_FIELD.match(field):
+            raise ConfigError(
+                f"{where}: {field!r} in {value!r} is not a valid cron field"
+            )
+    return schedule
+
+
+# --------------------------------------------------------------------------- //
+# Section parsers
+# --------------------------------------------------------------------------- //
+
+
+def _parse_cluster(raw: Any) -> Cluster:
+    data = _require_mapping(raw, "cluster")
+    _reject_unknown(data, {"registry", "access_ip", "argo_node"}, "cluster")
+    registry = _as_str(_require(data, "registry", "cluster"), "cluster.registry")
+    if ":" not in registry:
+        raise ConfigError(
+            "cluster.registry: expected host:port (e.g. 10.10.61.41:32000), "
+            f"got {registry!r}"
+        )
+    # Users reach NodePorts on one address; it is almost always the registry
+    # host, so do not make them repeat it.
+    access_ip = _as_str(
+        data.get("access_ip") or registry.rsplit(":", 1)[0], "cluster.access_ip"
+    )
+    argo_node = data.get("argo_node")
+    return Cluster(
+        registry=registry,
+        access_ip=access_ip,
+        argo_node=_as_str(argo_node, "cluster.argo_node") if argo_node else None,
+    )
+
+
+def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
+    data = _require_mapping(raw, "nodes")
+    nodes: dict[str, NodeFacts] = {}
+    for name, facts_raw in data.items():
+        where = f"nodes.{name}"
+        facts = _require_mapping(facts_raw, where)
+        _reject_unknown(
+            facts,
+            {"cni_iface", "dpdk_pci", "sriov_resource", "ptp_iface", "ru_mac"},
+            where,
+        )
+        nodes[name] = NodeFacts(
+            name=name,
+            cni_iface=_as_str(_require(facts, "cni_iface", where), f"{where}.cni_iface"),
+            dpdk_pci=facts.get("dpdk_pci"),
+            sriov_resource=facts.get("sriov_resource"),
+            ptp_iface=facts.get("ptp_iface"),
+            ru_mac=facts.get("ru_mac"),
+        )
+    return nodes
+
+
+def _parse_transport(raw: Any) -> Transport:
+    data = _require_mapping(raw, "transport")
+    _reject_unknown(data, {"enabled", "namespace", "node"}, "transport")
+    enabled = _as_bool(data.get("enabled", True), "transport.enabled")
+    node = data.get("node")
+    return Transport(
+        enabled=enabled,
+        namespace=_as_str(data.get("namespace", "tp-net"), "transport.namespace"),
+        node=_as_str(node, "transport.node") if node else None,
+    )
+
+
+def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
+    if raw is None:
+        raise ConfigError("cores: required (at least one core must be declared)")
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError("cores: expected a non-empty list")
+    cores: list[Core] = []
+    for index, item in enumerate(raw):
+        where = f"cores[{index}]"
+        data = _require_mapping(item, where)
+        _reject_unknown(
+            data,
+            {"id", "namespace", "node", "control_node", "upf_node", "transport"},
+            where,
+        )
+        core_id = _as_str(_require(data, "id", where), f"{where}.id")
+        namespace = _as_str(_require(data, "namespace", where), f"{where}.namespace")
+        if "node" in data and "control_node" in data:
+            raise ConfigError(
+                f"{where}: `node` is the old name of `control_node` -- set one of "
+                f"them, not both"
+            )
+        control = data.get("control_node", data.get("node"))
+        upf = data.get("upf_node")
+        via_transport = _as_bool(
+            data.get("transport", transport.enabled), f"{where}.transport"
+        )
+        control_node = _as_str(control, f"{where}.control_node") if control else None
+        cores.append(
+            Core(
+                id=core_id,
+                namespace=namespace,
+                control_node=control_node,
+                # A core with no explicit UPF node runs entirely where the
+                # control plane runs -- the config says it, so the cluster does it.
+                upf_node=(
+                    _as_str(upf, f"{where}.upf_node") if upf else control_node
+                ),
+                via_transport=via_transport,
+            )
+        )
+    return tuple(cores)
+
+
+def _parse_radio(raw: Any, where: str) -> Radio:
+    data = _require_mapping(raw if raw is not None else {}, where)
+    _reject_unknown(data, {"plmn", "tac", "gnb_id", "pci", "slices"}, where)
+    slices_raw = data.get("slices", list(DEFAULT_SLICES))
+    if not isinstance(slices_raw, list) or not slices_raw:
+        raise ConfigError(f"{where}.slices: expected a non-empty list of SSTs")
+    slices = tuple(_as_int(sst, f"{where}.slices[]") for sst in slices_raw)
+    if len(set(slices)) != len(slices):
+        raise ConfigError(f"{where}.slices: duplicate SST values")
+    return Radio(
+        plmn=parse_plmn(data.get("plmn", DEFAULT_PLMN), f"{where}.plmn"),
+        tac=_as_int(data.get("tac", DEFAULT_TAC), f"{where}.tac"),
+        gnb_id=_as_int(_require(data, "gnb_id", where), f"{where}.gnb_id"),
+        pci=_as_int(data.get("pci", 1), f"{where}.pci"),
+        slices=slices,
+    )
+
+
+def _parse_gnbs(raw: Any) -> tuple[Gnb, ...]:
+    if raw is None:
+        raise ConfigError("gnbs: required (at least one gNB must be declared)")
+    if not isinstance(raw, list) or not raw:
+        raise ConfigError("gnbs: expected a non-empty list")
+    gnbs: list[Gnb] = []
+    for index, item in enumerate(raw):
+        where = f"gnbs[{index}]"
+        data = _require_mapping(item, where)
+        _reject_unknown(
+            data, {"id", "namespace", "node", "core", "radio"}, where
+        )
+        gnbs.append(
+            Gnb(
+                id=_as_str(_require(data, "id", where), f"{where}.id"),
+                namespace=_as_str(
+                    _require(data, "namespace", where), f"{where}.namespace"
+                ),
+                node=_as_str(_require(data, "node", where), f"{where}.node"),
+                core=_as_str(_require(data, "core", where), f"{where}.core"),
+                radio=_parse_radio(data.get("radio"), f"{where}.radio"),
+            )
+        )
+    return tuple(gnbs)
+
+
+# --------------------------------------------------------------------------- //
+# Cross-section validation
+# --------------------------------------------------------------------------- //
+
+
+def _validate(testbed: Testbed) -> list[str]:
+    warnings: list[str] = []
+    errors: list[str] = []
+
+    # -- node references -------------------------------------------------- //
+    for index, gnb in enumerate(testbed.gnbs):
+        if gnb.node not in testbed.nodes:
+            errors.append(
+                f"gnbs[{index}].node: {gnb.node!r} is not declared under `nodes:`"
+                f" (declared: {', '.join(sorted(testbed.nodes)) or 'none'})"
+            )
+            continue
+        facts = testbed.nodes[gnb.node]
+        if not facts.dpdk_pci:
+            errors.append(
+                f"nodes.{gnb.node}.dpdk_pci: required because gNBs[{index}].node "
+                f"points at it (OCUDU needs the SR-IOV VF to bind DPDK)"
+            )
+        if not facts.sriov_resource:
+            errors.append(
+                f"nodes.{gnb.node}.sriov_resource: required because "
+                f"gNBs[{index}].node points at it"
+            )
+    for index, core in enumerate(testbed.cores):
+        for label, value in (
+            ("control_node", core.control_node),
+            ("upf_node", core.upf_node),
+        ):
+            if value and value not in testbed.nodes:
+                errors.append(
+                    f"cores[{index}].{label}: {value!r} is not declared under `nodes:` "
+                    f"(declared: {', '.join(sorted(testbed.nodes)) or 'none'})"
+                )
+        # A core that serves a radio must say where it runs: both macvlans are
+        # bound to a host NIC, so there is nothing to guess.
+        if core.control_node is None and any(g.core == core.id for g in testbed.gnbs):
+            errors.append(
+                f"cores[{index}].control_node: required because a gNB points at "
+                f"core {core.id!r} (the AMF's N2 macvlan attaches to that node's "
+                f"`cni_iface`)"
+            )
+    if testbed.transport.enabled:
+        if not testbed.transport.node:
+            errors.append(
+                "transport.node: required when transport.enabled is true "
+                "(the Mininet pod owns the macvlan gateways)"
+            )
+        elif testbed.transport.node not in testbed.nodes:
+            errors.append(
+                f"transport.node: {testbed.transport.node!r} is not declared under `nodes:`"
+            )
+
+    # -- uniqueness ------------------------------------------------------- //
+    for label, values in (
+        ("cores[].id", [c.id for c in testbed.cores]),
+        ("cores[].namespace", [c.namespace for c in testbed.cores]),
+        ("gnbs[].id", [g.id for g in testbed.gnbs]),
+        ("gnbs[].namespace", [g.namespace for g in testbed.gnbs]),
+    ):
+        seen: set[str] = set()
+        for value in values:
+            if value in seen:
+                errors.append(f"{label}: duplicate value {value!r}")
+            seen.add(value)
+
+    # A gNB namespace must not collide with the transport/RIC namespaces: those
+    # are singletons and mistyping one would silently deploy into the wrong place.
+    singleton_ns = {"ricplt", "ricxapp", "argo"}
+    if testbed.transport.enabled:
+        singleton_ns.add(testbed.transport.namespace)
+    for gnb in testbed.gnbs:
+        if gnb.namespace in singleton_ns:
+            errors.append(
+                f"gnbs[].namespace: {gnb.namespace!r} is reserved for a singleton "
+                f"component ({', '.join(sorted(singleton_ns))})"
+            )
+    for core in testbed.cores:
+        if core.namespace in singleton_ns:
+            errors.append(
+                f"cores[].namespace: {core.namespace!r} is reserved for a singleton "
+                f"component ({', '.join(sorted(singleton_ns))})"
+            )
+
+    # -- gNB -> core links ------------------------------------------------ //
+    core_ids = {c.id for c in testbed.cores}
+    for index, gnb in enumerate(testbed.gnbs):
+        if gnb.core not in core_ids:
+            errors.append(
+                f"gnbs[{index}].core: {gnb.core!r} does not match any cores[].id "
+                f"(declared: {', '.join(sorted(core_ids))})"
+            )
+
+    # Two radios on one node would fight over the same SR-IOV VF and O-RU.
+    by_node: dict[str, list[str]] = {}
+    for gnb in testbed.gnbs:
+        by_node.setdefault(gnb.node, []).append(gnb.id)
+    for node, gnb_ids in by_node.items():
+        if len(gnb_ids) > 1:
+            errors.append(
+                f"gnbs[].node: {', '.join(gnb_ids)} all point at {node!r}. One node "
+                f"provides one SR-IOV VF / one O-RU, so each gNB needs its own node."
+            )
+
+    # A core may serve several radios, but they must agree on the identity the
+    # core advertises (AMF plmnList / NSSF nsiList have a single entry).
+    by_core: dict[str, list[Gnb]] = {}
+    for gnb in testbed.gnbs:
+        by_core.setdefault(gnb.core, []).append(gnb)
+    for core_id, gnb_group in by_core.items():
+        first = gnb_group[0]
+        for other in gnb_group[1:]:
+            if other.radio.plmn.digits != first.radio.plmn.digits:
+                errors.append(
+                    f"gnbs[].core: {first.id!r} and {other.id!r} both serve "
+                    f"{core_id!r} but declare different PLMNs "
+                    f"({first.radio.plmn.digits} vs {other.radio.plmn.digits})"
+                )
+            if other.radio.tac != first.radio.tac:
+                errors.append(
+                    f"gnbs[].core: {first.id!r} and {other.id!r} both serve "
+                    f"{core_id!r} but declare different TACs "
+                    f"({first.radio.tac} vs {other.radio.tac})"
+                )
+
+    # -- transport consistency -------------------------------------------- //
+    users = [c.id for c in testbed.cores if c.via_transport]
+    if users and not testbed.transport.enabled:
+        errors.append(
+            f"cores[].transport: {', '.join(users)} request the transport network "
+            f"but transport.enabled is false (use transport: false, or enable it)"
+        )
+    if testbed.transport.enabled and not users:
+        warnings.append(
+            "transport.enabled is true but no core uses it; the transport network "
+            "will be deployed and stay unused"
+        )
+    unused_cores = core_ids - set(by_core)
+    for core_id in sorted(unused_cores):
+        warnings.append(f"core {core_id!r} has no gNB attached to it")
+
+    # -- where the user plane runs ------------------------------------------ //
+    # With the transport network the UPF's N3 is routed: the gNB hands packets
+    # to the Mininet gateway of its access subnet, which forwards them to the
+    # UPF wherever it is.  In DIRECT mode there is no router at all -- the gNB
+    # NAD sits on the core's own /22 and reaches the UPF over the node NICs, so
+    # a UPF on a different node only works if the underlay is one flat L2
+    # domain.  That is a property of the site, not of this tool, so it is
+    # reported rather than refused.
+    for core in testbed.cores:
+        radios = [g for g in testbed.gnbs if g.core == core.id]
+        if not radios or core.upf_node is None:
+            continue
+        routed = testbed.transport.enabled and core.via_transport
+        if routed:
+            continue
+        gnb_nodes = {g.node for g in radios}
+        if core.upf_node not in gnb_nodes:
+            warnings.append(
+                f"core {core.id!r} is in direct mode but its UPF runs on "
+                f"{core.upf_node!r} while its radio(s) run on "
+                f"{', '.join(sorted(gnb_nodes))}: N3 has no router in direct "
+                f"mode, so this only works if those nodes share one L2 domain. "
+                f"Co-locate them with `upf_node`, or enable the transport network."
+            )
+
+    # -- optional RAN emulator --------------------------------------------- //
+    if testbed.nori.enabled:
+        if not testbed.nori.node:
+            errors.append(
+                "nori.node: required when nori.enabled is true (the simulator is "
+                "CPU bound, so it is pinned to a named node)"
+            )
+        elif testbed.nori.node not in testbed.nodes:
+            errors.append(
+                f"nori.node: {testbed.nori.node!r} is not declared under `nodes:`"
+            )
+        if testbed.nori.namespace in singleton_ns:
+            errors.append(
+                f"nori.namespace: {testbed.nori.namespace!r} is reserved for a "
+                f"singleton component ({', '.join(sorted(singleton_ns))})"
+            )
+
+    # -- reconcile cadence ------------------------------------------------- //
+    # `argo.schedule` is the tick; the WorkflowTemplate caps ONE run at
+    # activeDeadlineSeconds.  If the tick is shorter than a run, the ceiling can
+    # never be reached: with concurrencyPolicy: Forbid the run that is still
+    # going simply makes the next tick be skipped, so the loop degrades to
+    # "one sample per completed run" while looking 2x faster on paper.  This is
+    # the mistake the template comments warn about; catching it at parse time
+    # costs nothing.
+    if testbed.argo_enabled and testbed.argo_cron:
+        interval = cron_interval_seconds(testbed.argo_schedule)
+        deadline = testbed.argo_deadline_seconds
+        if interval is not None and interval <= deadline:
+            warnings.append(
+                f"argo.schedule {testbed.argo_schedule!r} fires every {interval}s, "
+                f"but one run may take up to {deadline}s: the next tick would be "
+                f"skipped whenever a gate waits (concurrencyPolicy: Forbid). Use a "
+                f"tick of at least {deadline + ARGO_TICK_MARGIN_SECONDS}s or lower "
+                f"argo.deadline_seconds."
+            )
+        elif interval is not None and interval <= deadline + ARGO_TICK_MARGIN_SECONDS:
+            warnings.append(
+                f"argo.deadline_seconds={deadline} leaves only "
+                f"{interval - deadline}s before the next tick "
+                f"({testbed.argo_schedule!r}); a run that finishes just in time "
+                f"still delays the sample after it."
+            )
+
+    if errors:
+        raise ConfigError(
+            "invalid testbed description"
+            + (f" ({testbed.source})" if testbed.source else "")
+            + ":\n  - "
+            + "\n  - ".join(errors)
+        )
+    return warnings
+
+
+def _parse_xapps(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError("xapps: expected a list such as [kpm, ccc]")
+    out: list[str] = []
+    for index, item in enumerate(raw):
+        name = _as_str(item, f"xapps[{index}]")
+        if name not in SUPPORTED_XAPPS:
+            raise ConfigError(
+                f"xapps[{index}]: unsupported xApp {name!r}. "
+                f"Supported: {', '.join(SUPPORTED_XAPPS)}."
+            )
+        if name in out:
+            raise ConfigError(f"xapps[{index}]: {name!r} listed twice")
+        out.append(name)
+    # CCC consumes KPM metrics (dynamic mode), so it must come after KPM.
+    if "ccc" in out and "kpm" in out and out.index("ccc") < out.index("kpm"):
+        out.remove("kpm")
+        out.insert(out.index("ccc"), "kpm")
+    return tuple(out)
+
+
+def _parse_argo(raw: Any) -> tuple[bool, bool, str, int]:
+    if raw is None:
+        return True, False, DEFAULT_ARGO_SCHEDULE, ARGO_RUN_CEILING_SECONDS
+    data = _require_mapping(raw, "argo")
+    _reject_unknown(data, {"enabled", "cron", "schedule", "deadline_seconds"}, "argo")
+    deadline = data.get("deadline_seconds", ARGO_RUN_CEILING_SECONDS)
+    if isinstance(deadline, bool) or not isinstance(deadline, int):
+        raise ConfigError(
+            f"argo.deadline_seconds: expected a whole number of seconds, got {deadline!r}"
+        )
+    if deadline < 60:
+        raise ConfigError(
+            f"argo.deadline_seconds: {deadline} is too short to run a single gate; "
+            f"use at least 60"
+        )
+    return (
+        _as_bool(data.get("enabled", True), "argo.enabled"),
+        _as_bool(data.get("cron", False), "argo.cron"),
+        _as_cron(data.get("schedule", DEFAULT_ARGO_SCHEDULE), "argo.schedule"),
+        deadline,
+    )
+
+
+DEFAULT_NORI_NAMESPACE = "ran"
+
+#: Where the ns-3 build lives inside the image, and the scenario that build was
+#: made for.  Used ONLY to build the default invocation below: once
+#: `nori.command` / `nori.args` are in the file, those are used verbatim.
+NORI_WORKDIR = "/home/developer/ns-3-dev"
+NORI_DEFAULT_SCENARIO = "nori-testbed-scenario"
+
+#: The invocation the hand-maintained manifest had, minus the E2 flags (which
+#: the renderer appends).  Kept here as data so `runner plan` can show it.
+DEFAULT_NORI_COMMAND: tuple[str, ...] = ("/bin/bash",)
+DEFAULT_NORI_ARGS: tuple[str, ...] = (
+    "-c",
+    f"cd {NORI_WORKDIR} && ./ns3 run {NORI_DEFAULT_SCENARIO} -- --simTime=0",
+)
+
+#: Flags the renderer appends and the config must not repeat: their values are
+#: the resolved RIC endpoint, so a literal here would be stale after the next
+#: RIC re-install -- silently, because the pod would still start.
+NORI_RESERVED_FLAGS = ("--ipE2TermRic", "--ipE2TermRicPort")
+
+
+def _as_str_list(value: Any, where: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{where}: expected a non-empty list of strings")
+    out: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str) or not item:
+            raise ConfigError(
+                f"{where}[{index}]: expected a non-empty string, got {item!r}"
+            )
+        out.append(item)
+    return tuple(out)
+
+
+def _parse_nori(raw: Any) -> Nori:
+    data = _require_mapping(raw if raw is not None else {"enabled": False}, "nori")
+    _reject_unknown(
+        data,
+        {"enabled", "namespace", "node", "command", "args"},
+        "nori",
+    )
+    enabled = _as_bool(data.get("enabled", False), "nori.enabled")
+    namespace = data.get("namespace")
+    node = data.get("node")
+    command = (
+        _as_str_list(data["command"], "nori.command")
+        if "command" in data
+        else DEFAULT_NORI_COMMAND
+    )
+    args = (
+        _as_str_list(data["args"], "nori.args")
+        if "args" in data
+        else DEFAULT_NORI_ARGS
+    )
+    # The E2 endpoint is resolved from the RIC Service at render time; a literal
+    # in `args` would survive an apply and then point at a dead ClusterIP.
+    # Scanned per whitespace-separated token, because the shell form carries the
+    # whole invocation in ONE argument.
+    for arg in args:
+        for token in arg.split():
+            for flag in NORI_RESERVED_FLAGS:
+                if token == flag or token.startswith(f"{flag}="):
+                    raise ConfigError(
+                        f"nori.args: {flag} is not configurable -- it is appended "
+                        f"from the RIC Service ClusterIP at render time. Remove it "
+                        f"from `args`."
+                    )
+    return Nori(
+        enabled=enabled,
+        namespace=(
+            _as_str(namespace, "nori.namespace") if namespace else DEFAULT_NORI_NAMESPACE
+        ),
+        node=_as_str(node, "nori.node") if node else None,
+        command=command,
+        args=args,
+    )
+
+
+# --------------------------------------------------------------------------- //
+# Entry points
+# --------------------------------------------------------------------------- //
+
+TOP_LEVEL_KEYS = {
+    "cluster",
+    "nodes",
+    "transport",
+    "cores",
+    "gnbs",
+    "xapps",
+    "nori",
+    "argo",
+}
+
+
+def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
+    """Build a :class:`Testbed` from an already-loaded mapping."""
+    data = _require_mapping(raw, "testbed")
+    _reject_unknown(data, TOP_LEVEL_KEYS, "testbed")
+
+    cluster = _parse_cluster(_require(data, "cluster", "testbed"))
+    nodes = _parse_nodes(_require(data, "nodes", "testbed"))
+    transport = _parse_transport(data.get("transport") or {"enabled": False})
+    cores = _parse_cores(data.get("cores"), transport)
+    gnbs = _parse_gnbs(data.get("gnbs"))
+    nori = _parse_nori(data.get("nori"))
+    xapps = _parse_xapps(data.get("xapps"))
+    argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))
+
+    testbed = Testbed(
+        cluster=cluster,
+        nodes=nodes,
+        transport=transport,
+        cores=cores,
+        gnbs=gnbs,
+        nori=nori,
+        xapps=xapps,
+        argo_enabled=argo_enabled,
+        argo_cron=argo_cron,
+        argo_schedule=argo_schedule,
+        argo_deadline_seconds=argo_deadline,
+        source=source,
+    )
+    warnings = _validate(testbed)
+    return Testbed(
+        cluster=testbed.cluster,
+        nodes=testbed.nodes,
+        transport=testbed.transport,
+        cores=testbed.cores,
+        gnbs=testbed.gnbs,
+        nori=testbed.nori,
+        xapps=testbed.xapps,
+        argo_enabled=testbed.argo_enabled,
+        argo_cron=testbed.argo_cron,
+        argo_schedule=testbed.argo_schedule,
+        argo_deadline_seconds=testbed.argo_deadline_seconds,
+        source=testbed.source,
+        warnings=tuple(warnings),
+    )
+
+
+def load(path: str | Path) -> Testbed:
+    """Load and validate a ``testbed.yaml``."""
+    path = Path(path)
+    if not path.exists():
+        raise ConfigError(
+            f"{path}: not found. Copy testbed.example.yaml to {path.name} and "
+            f"fill in your cluster's details."
+        )
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:  # pragma: no cover - exercised by hand
+        raise ConfigError(f"{path}: not valid YAML: {exc}") from exc
+    if raw is None:
+        raise ConfigError(f"{path}: file is empty")
+    return parse(raw, source=path)

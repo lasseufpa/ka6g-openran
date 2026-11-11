@@ -1,0 +1,100 @@
+"""Renderers: config + address plan -> the files the charts and tools consume.
+
+Every renderer returns plain Python data (dicts/lists), never files, so the
+whole output can be asserted in tests and printed by ``plan`` without touching
+the disk.  ``runner.render.write()`` is the only place that writes.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ..addressing import AddressPlan
+from .topology import render_topology
+
+__all__ = ["render_all", "render_topology", "write"]
+
+
+def render_all(
+    plan: AddressPlan, *, e2term_addr: str | None = None, influx: Any = None
+) -> dict[str, Any]:
+    """Render every component.
+
+    Returns a mapping ``{"<relative path>": <content>}``.  ``content`` is a
+    dict for YAML/JSON artifacts.  ``e2term_addr`` is resolved at runtime from
+    the RIC Service (it lives in the service CIDR, so it cannot be a constant),
+    and ``influx`` from the cluster (see :mod:`runner.observability`).
+
+    Artifacts are keyed by component, not by namespace, so the same tree layout
+    works whether one pair or ten are deployed.
+    """
+    from . import argo, core, gnb, mininet, nori, xapps
+
+    testbed = plan.testbed
+    out: dict[str, Any] = {}
+
+    if plan.uses_transport:
+        out["mininet/topology.json"] = render_topology(plan)
+        out["mininet/values.yaml"] = mininet.render(plan)
+
+    for core_plan in plan.cores:
+        if core_plan.gnb_count == 0:
+            continue  # unused core: nothing to render (config validation warns)
+        out[f"core/{core_plan.core.id}/values.yaml"] = core.render(plan, core_plan)
+    for pair in plan.pairs:
+        out[f"gnb/{pair.pair.gnb.id}/values.yaml"] = gnb.render(
+            plan, pair, e2term_addr=e2term_addr
+        )
+        out[f"gnb/{pair.pair.gnb.id}/nads.yaml"] = gnb.render_nads(plan, pair)
+
+    if testbed.xapps:
+        out["xapps/descriptors.json"] = xapps.render(plan, influx=influx)
+
+    if testbed.nori.enabled:
+        # Plain manifest, not a chart: NORI ships as a Deployment and the E2
+        # target has to be the resolved RIC Service address, not the literal
+        # baked into the hand-maintained copy.
+        out["nori/deployment.yaml"] = nori.render(plan, e2term_addr=e2term_addr)
+
+    if testbed.argo_enabled:
+        out["argo/instances.json"] = argo.render_instances(plan)
+        out["argo/rbac.generated.yaml"] = argo.render_rbac(plan)
+        out["argo/workflowtemplate-ops.yaml"] = argo.render_workflow_template(plan)
+        # Only worth rendering when the loop is actually wanted: the file is
+        # what the argo step applies, and a generated CronWorkflow lying around
+        # for a `cron: false` config is an invitation to apply it by hand.
+        if testbed.argo_cron:
+            out["argo/cronworkflow-reconcile.yaml"] = argo.render_cronworkflow(plan)
+    return out
+
+
+def write(rendered: dict[str, Any], outdir: str | Path) -> list[Path]:
+    """Write the rendered artifacts under ``outdir``.  Returns the paths."""
+    outdir = Path(outdir)
+    written: list[Path] = []
+    for relpath, content in rendered.items():
+        target = outdir / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.suffix == ".json":
+            target.write_text(json.dumps(content, indent=2) + "\n", encoding="utf-8")
+        elif isinstance(content, str):
+            # Already-rendered text (e.g. the ops WorkflowTemplate, whose
+            # comments must survive a round-trip through this tool).
+            target.write_text(content, encoding="utf-8")
+        elif isinstance(content, list):
+            # Multi-document YAML (e.g. the two NADs of one gNB).
+            body = "".join(
+                "---\n" + yaml.safe_dump(doc, sort_keys=False) for doc in content
+            )
+            target.write_text(body, encoding="utf-8")
+        else:
+            target.write_text(
+                yaml.safe_dump(content, sort_keys=False, default_flow_style=False),
+                encoding="utf-8",
+            )
+        written.append(target)
+    return written

@@ -25,6 +25,59 @@ The RIC platform and the xApps run in `ricplt` / `ricxapp` (section 4).
 
 ---
 
+## Deploy a scenario — the primary path
+
+Everything below this section is the **manual reference**: it is what the
+`runner/` tool automates, and it stays here for anyone working inside a single
+submodule. For normal deployments use the runner instead of hand-running
+`helm`/`kubectl`.
+
+You describe the deployment once, in `testbed.yaml`, and the runner works out
+the addresses, NADs, routes, topology and ports:
+
+```bash
+cp testbed.example.yaml testbed.yaml        # edit the site-specific values
+python -m runner validate                   # check the file
+python -m runner plan                       # read-only: address plan + commands
+python -m runner preflight                  # read-only: valid for THIS cluster?
+python -m runner apply                      # deploy
+python -m runner status                     # what Argo says
+```
+
+What goes in the file: the registry, one entry per node with its hardware facts
+(NIC, DPDK PCI address, SR-IOV resource), and then the **cores** and **gNBs**.
+Each gNB names the core it serves:
+
+```yaml
+gnbs:
+  - id: gnb1
+    namespace: ran
+    node: ka6g-dev-wk05
+    core: core1        # <- the only wiring you write
+```
+
+That one link decides the AMF address, the NAD set and the routes. Multi-core
+and multi-radio are just more entries: only the cores and the gNBs can have
+multiple instances (the transport network, the xApps and Argo are singletons),
+and the address plan is derived from the order of the entries, so pair 2 can
+never collide with pair 1. The transport network is **optional**: with
+`transport.enabled: false` no core uses it, the Mininet/ONOS step is not created
+at all, and each gNB talks to its core directly.
+
+See [`runner/README.md`](runner/README.md) for the config reference, the address
+plan, the namespace layout and the known limitations.
+
+---
+
+## Manual deployment (reference)
+
+> These are the commands the runner issues. Use them when you need to touch one
+> component in isolation, or to understand exactly what `apply` does.
+
+## 1. Transport network with Mininet *(optional)*
+
+---
+
 ## Prerequisites
 
 A **Kubernetes cluster must be created first**, before deploying any of the

@@ -1,2 +1,14 @@
 .venv
 .vscode
+
+# Local testbed description: site specific, never committed.
+testbed.yaml
+
+# Generated helm values, NADs and topology.  Regenerate with:
+#   python -m runner render
+runner/generated/
+
+# Tool caches
+__pycache__/
+.pytest_cache/
+*.pyc

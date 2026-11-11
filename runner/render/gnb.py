@@ -1,0 +1,365 @@
+"""OCUDU gNB values + NADs (sparse overrides) for one gNB.
+
+Two things here are not obvious:
+
+* **The NADs are rendered here, not by the chart.**  ``ocudu-nads*.yaml`` are
+  static files with the reference deployment's addresses baked in.  The runner
+  generates them from the address plan so that switching between ``direct`` and
+  ``mininet`` is a consequence of the config, not a manual file swap.
+
+* **The O1 datastore is patched, not duplicated.**  With
+  ``o1.enable_ocudu_o1: true`` the chart ignores its ``config:`` block and takes
+  the gNB identity from the ``o1Config`` NRM XML.  Rather than copying that
+  ~250-line fragment into the runner, we read the chart's own copy and rewrite
+  only the identity leaves (PLMN, TAC, gNB id, PCI, AMF address), verifying that
+  each substitution actually matched.  A silent non-match would deploy the
+  wrong identity, so it is an error.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from ..addressing import AddressPlan, PairPlan
+from ..errors import RenderError
+
+#: Image path inside the registry.  The tag is left to the chart (OCUDU
+#: publishes dated nightly tags that are pruned upstream, so pinning it here
+#: would rot).
+OCUDU_IMAGE = "ocudu/ocudu/ocudu_nightly_avx512"
+
+#: Historical log directory of the reference deployment; later gNBs get a
+#: per-instance subdirectory so two gNBs can never share one log file.
+HOST_LOG_PATH = "/mnt/debugging-logs"
+
+#: OCUDU's built-in defaults, repeated in the O1 datastore for consistency.
+GNB_ID_BIT_LENGTH = 22
+
+NAD_N2 = "ocudu-gnb-n2"
+NAD_N3 = "ocudu-gnb-n3"
+
+#: Route to the whole 172.21.0.0/16 in mininet mode (the reference NADs do
+#: this; the specific /22 blocks are inside it).
+WIDE_ROUTE = "172.21.0.0/16"
+
+
+def chart_values_path() -> Path:
+    """``ran-helm-charts/ocudu-gnb/values.yaml`` next to the ``runner`` package."""
+    root = Path(__file__).resolve().parents[2]
+    return root / "ran-helm-charts" / "ocudu-gnb" / "values.yaml"
+
+
+def render(
+    plan: AddressPlan, pair: PairPlan, *, e2term_addr: str | None = None
+) -> dict[str, Any]:
+    testbed = plan.testbed
+    gnb = pair.pair.gnb
+    radio = gnb.radio
+
+    facts = testbed.nodes[gnb.node]
+    if not facts.dpdk_pci:  # pragma: no cover - guarded by config validation
+        raise RenderError(f"nodes.{gnb.node}.dpdk_pci is required for gNBs")
+    if not facts.sriov_resource:  # pragma: no cover - guarded by config validation
+        raise RenderError(f"nodes.{gnb.node}.sriov_resource is required for gNBs")
+
+    log_path = (
+        HOST_LOG_PATH if pair.ordinal == 1 else f"{HOST_LOG_PATH}/{gnb.id}"
+    )
+
+    values: dict[str, Any] = {
+        "image": {"repository": f"{testbed.cluster.registry}/{OCUDU_IMAGE}"},
+        "nodeSelector": {"kubernetes.io/hostname": gnb.node},
+        "persistence": {"hostPath": {"path": log_path}},
+        "podAnnotations": {
+            "k8s.v1.cni.cncf.io/networks": _networks_annotation(gnb.namespace)
+        },
+        "sriovConfig": {
+            "enabled": True,
+            "extendedResourceName": facts.sriov_resource,
+        },
+        "o1": {
+            "netconfServer": {
+                "service": {"nodePort": pair.netconf_nodeport},
+            }
+        },
+        # Same shape as the chart: a mapping of filename -> file contents.  It is
+        # ignored while O1 is enabled, but it is what the gNB runs on in the
+        # non-O1 path, so it is patched rather than replaced.
+        "config": _patched_gnb_config(
+            pair, e2term_addr=e2term_addr, dpdk_pci=facts.dpdk_pci
+        ),
+    }
+
+    values["o1Config"] = _patched_o1_config(pair)
+    return values
+
+
+def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
+    """The two N2/N3 NetworkAttachmentDefinitions for this gNB."""
+    testbed = plan.testbed
+    gnb = pair.pair.gnb
+    master = testbed.cni_iface(gnb.node)
+
+    if pair.uses_transport:
+        n2 = _nad(
+            name=NAD_N2,
+            namespace=gnb.namespace,
+            master=master,
+            address=pair.gnb_access_n2_ip,
+            routes=[
+                {"dst": pair.n2_block, "gw": pair.gnb_access_n2_gw},
+                {"dst": WIDE_ROUTE, "gw": pair.gnb_access_n2_gw},
+            ],
+        )
+        n3_routes = [
+            {"dst": pair.n3_block, "gw": pair.gnb_access_n3_gw},
+        ]
+        n3 = _nad(
+            name=NAD_N3,
+            namespace=gnb.namespace,
+            master=master,
+            address=pair.gnb_access_n3_ip,
+            routes=n3_routes,
+        )
+    else:
+        # Direct mode: the gNB sits on the core's own subnets, no gateways.
+        n2 = _nad(
+            name=NAD_N2,
+            namespace=gnb.namespace,
+            master=master,
+            address=pair.gnb_direct_n2_ip,
+        )
+        n3 = _nad(
+            name=NAD_N3,
+            namespace=gnb.namespace,
+            master=master,
+            address=pair.gnb_direct_n3_ip,
+        )
+
+    return [n2, n3]
+
+
+# --------------------------------------------------------------------------- //
+# helpers
+# --------------------------------------------------------------------------- //
+
+
+def _nad(
+    *,
+    name: str,
+    namespace: str,
+    master: str,
+    address: str,
+    routes: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    ipam: dict[str, Any] = {
+        "type": "static",
+        "addresses": [{"address": address}],
+    }
+    if routes:
+        ipam["routes"] = routes
+    config = {
+        "cniVersion": "0.3.1",
+        "type": "macvlan",
+        "master": master,
+        "mode": "bridge",
+        "ipam": ipam,
+    }
+    return {
+        "apiVersion": "k8s.cni.cncf.io/v1",
+        "kind": "NetworkAttachmentDefinition",
+        "metadata": {"name": name, "namespace": namespace},
+        # The chart/CNI expects the CNI config as a JSON *string*.
+        "spec": {"config": _json_string(config)},
+    }
+
+
+def _json_string(value: Any) -> str:
+    import json
+
+    return json.dumps(value, indent=2)
+
+
+def _networks_annotation(namespace: str) -> str:
+    """Multus pod annotation.
+
+    Kept byte-identical to the reference ``values.yaml`` (two-space indent) so
+    that rendering the reference config produces a manifest that diffs clean
+    against the hand-maintained one -- an empty diff is the cheapest possible
+    regression check.
+    """
+    return (
+        "[\n"
+        f'  {{"name": "{NAD_N2}", "namespace": "{namespace}", "interface": "n2"}},\n'
+        f'  {{"name": "{NAD_N3}", "namespace": "{namespace}", "interface": "n3"}}\n'
+        "]"
+    )
+
+
+def _eal_args(pci: str) -> str:
+    """DPDK EAL arguments with the node's VF.  CPU map kept from the chart."""
+    return f"--lcores (0-15)@(4-19) --socket-mem=2048 -a {pci}"
+
+
+def _addr_only(cidr: str) -> str:
+    return cidr.split("/", 1)[0]
+
+
+def _chart_values() -> dict[str, Any]:
+    path = chart_values_path()
+    if not path.exists():  # pragma: no cover - repo layout guard
+        raise RenderError(f"{path}: OCUDU chart values not found")
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def _patched_gnb_config(
+    pair: PairPlan, *, e2term_addr: str | None, dpdk_pci: str
+) -> dict[str, str]:
+    """Patch the non-O1 ``config`` block (``{filename: contents}``).
+
+    Only used when ``o1.enable_ocudu_o1`` is false, but it must still be right:
+    the chart renders one ConfigMap per entry of this map, so emitting a
+    differently shaped override (e.g. ``gnb_id`` as a direct key) would produce
+    a config file the gNB cannot parse.
+
+    Patches are applied as literal replacements of the value read from the
+    chart's own copy, which keeps every comment and the file's formatting while
+    still failing loudly if the layout changes.
+    """
+    path = chart_values_path()
+    template = _chart_values().get("config")
+    if not isinstance(template, dict) or not template:
+        raise RenderError(
+            f"{path}: `config` is missing or is not a mapping of filename -> content"
+        )
+
+    out: dict[str, str] = {}
+    for filename, content in template.items():
+        if not isinstance(content, str):
+            raise RenderError(f"{path}: config[{filename!r}] is not text")
+        out[filename] = _patch_gnb_text(
+            content,
+            pair,
+            e2term_addr=e2term_addr,
+            dpdk_pci=dpdk_pci,
+            where=f"{path}: config[{filename!r}]",
+        )
+    return out
+
+
+def _patch_gnb_text(
+    content: str,
+    pair: PairPlan,
+    *,
+    e2term_addr: str | None,
+    dpdk_pci: str,
+    where: str,
+) -> str:
+    """Replace identity/AMF/E2/EAL leaves inside the rendered gNB config."""
+    radio = pair.pair.gnb.radio
+    parsed = yaml.safe_load(content)
+    if not isinstance(parsed, dict):  # pragma: no cover - defensive
+        return content
+
+    replacements: list[tuple[str, str, str]] = []
+
+    old_gnb_id = parsed.get("gnb_id")
+    if old_gnb_id is not None:
+        replacements.append(
+            (f"gnb_id: {old_gnb_id}", f"gnb_id: {radio.gnb_id}", "gnb_id")
+        )
+
+    amf = ((parsed.get("cu_cp") or {}).get("amf") or {})
+    old_amf = amf.get("addr")
+    new_amf = _addr_only(pair.amf_n2_ip)
+    if old_amf and old_amf != new_amf:
+        replacements.append((f"addr: {old_amf}", f"addr: {new_amf}", "AMF address"))
+
+    old_e2 = (parsed.get("e2") or {}).get("addr")
+    if e2term_addr and old_e2 and old_e2 != e2term_addr:
+        replacements.append(
+            (f"addr: {old_e2}", f"addr: {e2term_addr}", "E2 address")
+        )
+
+    eal = (parsed.get("hal") or {}).get("eal_args")
+    if eal:
+        replacements.append((str(eal), _eal_args(dpdk_pci), "EAL args"))
+
+    patched = content
+    for old, new, label in replacements:
+        if old not in patched:
+            raise RenderError(
+                f"{where}: could not patch the non-O1 config ({label}): "
+                f"{old!r} not found. The chart's layout changed - update "
+                f"runner/render/gnb.py rather than deploying a wrong config."
+            )
+        patched = patched.replace(old, new, 1)
+    return patched
+
+
+def _patched_o1_config(pair: PairPlan) -> dict[str, str]:
+    """Rewrite the identity leaves of the chart's O1 datastore.
+    values are patched.  Every substitution is counted and a zero count is an
+    error: deploying a gNB with the reference identity because a regex stopped
+    matching is exactly the failure mode this indirection must not have.
+    """
+    path = chart_values_path()
+    if not path.exists():  # pragma: no cover - repo layout guard
+        raise RenderError(f"{path}: OCUDU chart values not found")
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    template = raw.get("o1Config")
+    if not isinstance(template, dict) or not template:
+        raise RenderError(
+            f"{path}: `o1Config` is missing or is not a mapping of "
+            f"filename -> content"
+        )
+
+    radio = pair.pair.gnb.radio
+    # (pattern, replacement, human description)
+    substitutions: list[tuple[str, str, str]] = [
+        (r"<gNBId>\d+</gNBId>", f"<gNBId>{radio.gnb_id}</gNBId>", "gNBId"),
+        (r"<mcc>\d{3}</mcc>", f"<mcc>{radio.plmn.mcc}</mcc>", "MCC"),
+        (r"<mnc>\d{2,3}</mnc>", f"<mnc>{radio.plmn.mnc}</mnc>", "MNC"),
+        (r"<nRPCI>\d+</nRPCI>", f"<nRPCI>{radio.pci}</nRPCI>", "NR PCI"),
+        (r"<nRTAC>\d+</nRTAC>", f"<nRTAC>{radio.tac}</nRTAC>", "NR TAC"),
+        (
+            r"<nTNTAClist>\d+</nTNTAClist>",
+            f"<nTNTAClist>{radio.tac}</nTNTAClist>",
+            "TAC list",
+        ),
+        (r"<tac>\d{4}</tac>", f"<tac>{radio.tac:04x}</tac>", "TAI TAC"),
+        (
+            r"<remoteAddress>[\d.]+</remoteAddress>",
+            f"<remoteAddress>{_addr_only(pair.amf_n2_ip)}</remoteAddress>",
+            "AMF address",
+        ),
+    ]
+
+    counts = {label: 0 for _, _, label in substitutions}
+    patched_files: dict[str, str] = {}
+    for filename, content in template.items():
+        if not isinstance(content, str):
+            raise RenderError(f"{path}: o1Config[{filename!r}] is not text")
+        original = content
+        for pattern, replacement, label in substitutions:
+            content, count = re.subn(pattern, replacement, content)
+            counts[label] += count
+        if content.count("<") != original.count("<"):
+            raise RenderError(
+                f"{path}: patching o1Config[{filename!r}] changed the XML "
+                f"structure; refusing to deploy a malformed datastore"
+            )
+        patched_files[filename] = content
+
+    missing = [label for label, count in counts.items() if count == 0]
+    if missing:
+        raise RenderError(
+            f"{path}: could not patch the O1 datastore ({', '.join(missing)}): no "
+            f"match in any o1Config file. The chart's NRM layout changed - update "
+            f"runner/render/gnb.py so the gNB is not deployed with the wrong identity."
+        )
+    return patched_files

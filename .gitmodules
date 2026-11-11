@@ -25,3 +25,6 @@
 [submodule "rics/near-rt-ric/ric-dep"]
 	path = rics/near-rt-ric/ric-dep
 	url = https://gerrit.o-ran-sc.org/r/ric-plt/ric-dep
+[submodule "rics/non-rt-ric/it-dep"]
+	path = rics/non-rt-ric/it-dep
+	url = https://github.com/o-ran-sc/it-dep.git

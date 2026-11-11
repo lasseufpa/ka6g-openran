@@ -1,0 +1,222 @@
+# =============================================================================
+# ka6g-testbed — the only file you edit to deploy a scenario.
+#
+# Everything site specific lives here.  Everything internal (N2/N3 addresses,
+# subnets, VLANs, ports, namespaces) is derived from the order of the entries
+# below by `runner/addressing.py`, so you never type an IP for the 5G core.
+#
+#   cp testbed.example.yaml testbed.yaml
+#   python -m runner plan        # read-only: prints the derived address plan
+#   python -m runner apply       # converges the cluster to this file
+#
+# The values below reproduce the reference (ka6g) deployment.
+# =============================================================================
+
+cluster:
+  # Local container registry the nodes pull images from (host:port).
+  registry: 10.10.61.41:32000
+  # Address users reach NodePorts on (InfluxDB UI, Argo UI, ONOS, WebUI).
+  # Defaults to the registry host when omitted.
+  access_ip: 10.10.61.41
+  # Node that runs the Argo step pods (they pull images; pin one to avoid
+  # every node pulling the same image).
+  argo_node: ka6g-dev-wk01
+
+# Hardware facts, declared ONCE per node.  Instances reference a node by name.
+nodes:
+  ka6g-dev-wk00:
+    # Host NIC a Multus macvlan attaches to when this node runs a core.  The AMF
+    # (N2) and the UPF (N3) each take one, on the node they are placed on — see
+    # `cores[].control_node` / `cores[].upf_node` below.
+    cni_iface: ens18
+
+  ka6g-dev-wk05:
+    cni_iface: eno1
+    # SR-IOV VF passed to the gNB (DPDK).  Required for any node hosting a gNB.
+    dpdk_pci: "0000:17:06.1"
+    sriov_resource: openshift.io/ocududpdkresource
+    # PTP-capable NIC (linuxptp).
+    ptp_iface: enp23s0f1np1
+    # MAC presented to the O-RU.
+    ru_mac: e8:c7:4f:25:83:b5
+
+# -----------------------------------------------------------------------------
+# Transport network (Mininet + ONOS).  SINGLETON and OPTIONAL.
+#
+# When disabled, every core talks to its gNB directly and the transport step is
+# not created at all.  When enabled, each gNB/core pair is attached to its own
+# node triad in the emulated fabric, so each pair takes a different path.
+#
+# WARNING: all pairs share this one Mininet pod.  Adding or removing a pair
+# re-renders the topology and restarts the pod, which interrupts the data path
+# of every existing pair.
+# -----------------------------------------------------------------------------
+transport:
+  enabled: true
+  namespace: tp-net
+  node: ka6g-dev-wk00
+
+# -----------------------------------------------------------------------------
+# 5G cores.  One namespace per core (so NAD names never need a suffix).
+#
+# A core may serve SEVERAL radios: gNBs that name the same `core` share its AMF
+# and UPF, its UE pools and its webui port, and the core is deployed once.  A
+# core consumes one pair of /22 blocks regardless of how many radios attach.
+#
+# A core is placed in TWO halves, and both nodes are stated here rather than
+# guessed from the gNB:
+#
+#   control_node  AMF, SMF, NRF, NSSF, AUSF, UDM, UDR, PCF, MongoDB, webui.
+#                 This is the N2 anchor.  Required whenever a gNB points here.
+#   upf_node      the UPF only.  This is the N3 anchor.  Defaults to
+#                 control_node, i.e. the whole core in one place.
+#
+# Each half takes a macvlan on its node's `cni_iface`, so the node you name is
+# the node the pod actually runs on.  With the transport network enabled, N2 and
+# N3 are routed through it to the gNB, wherever the two halves sit; keeping them
+# together on the core node therefore still puts the whole core behind the
+# transport.  Splitting them is only useful to pin the user plane next to a
+# radio, and in direct mode (no transport, no router) that only works if both
+# nodes share one L2 domain — `runner` warns when you do it.
+#
+# `transport: false` puts this core in direct mode even when the transport
+# network is enabled.  Default: follow `transport.enabled`.
+# -----------------------------------------------------------------------------
+cores:
+  - id: core1
+    namespace: core
+    control_node: ka6g-dev-wk00
+    upf_node: ka6g-dev-wk00
+
+# -----------------------------------------------------------------------------
+# gNBs.  Each entry names the core it serves: that single link decides the AMF
+# target, the NAD set and the routes.  A gNB inherits its core's transport mode.
+#
+# One gNB per node (one SR-IOV VF / one O-RU per node).
+# -----------------------------------------------------------------------------
+gnbs:
+  - id: gnb1
+    namespace: ran
+    node: ka6g-dev-wk05
+    core: core1
+    radio:
+      plmn: "00101"     # MCC+MNC, 5 or 6 digits
+      tac: 1
+      gnb_id: 411
+      pci: 1
+      slices: [1, 2, 3] # SSTs served; the first one is the default slice
+
+  # Adding radios: BOTH shapes are supported and can be mixed in one file.
+  #
+  # (a) a second radio on the SAME core -- point it at core1.  One core release
+  #     serves both; they share the AMF/UPF addresses, UE pools and webui port,
+  #     while each keeps its own namespaces, access subnets, VLAN and path.
+  #
+  # - id: gnb2
+  #   namespace: ran-2
+  #   node: ka6g-dev-wk06
+  #   core: core1
+  #   radio: {plmn: "00101", tac: 1, gnb_id: 412, pci: 2}
+  #
+  # (b) a second radio with its OWN core -- add a `core2` under cores: and point
+  #     the radio at it.  Only a core consumes blocks, so a second core starts at
+  #     172.21.12.0/22 (N2) and 172.21.16.0/22 (N3), whatever the radios sharing
+  #     core1 do.
+  #
+  # - id: gnb3
+  #   namespace: ran-3
+  #   node: ka6g-dev-wk07
+  #   core: core2
+  #   radio: {plmn: "00102", tac: 2, gnb_id: 413, pci: 3}
+  #
+  # Radios sharing a core are ONE core release; radios with their own core are
+  # one release each.
+
+# -----------------------------------------------------------------------------
+# RIC xApps.  SINGLETON, deployed in order.  `ccc` needs `kpm` (it consumes the
+# KPM metrics), so the order is normalised automatically.
+# -----------------------------------------------------------------------------
+xapps: [kpm, ccc]
+
+# -----------------------------------------------------------------------------
+# NORI — the ns-3 simulator acting as a RAN.  OPTIONAL and SINGLETON.
+#
+# It runs a scenario in ns-3 and speaks E2 (KPM v3, RC v3) to the same near-RT
+# RIC as the real gNB, so it needs nothing from the core and no N2/N3
+# addressing — only a node to run on and the E2 terminator, which is resolved
+# from the RIC Service at deploy time.
+#
+# `enabled: false` removes the component AND the Argo steps that check it: the
+# loop's `noriGate` is rendered from this flag, so a scenario without a
+# simulator never gets a permanent red row for one.
+#
+#   namespace     where the Deployment lives (default: ran)
+#   node          required. ns-3 is single-threaded and CPU bound, so it is
+#                 pinned to a named node rather than left to the scheduler.
+#   command/args  the container invocation, verbatim: which scenario, how long,
+#                 at what log level. Change the scenario here — nothing about it
+#                 is baked into the runner.
+#
+# What you must NOT put in `args`: --ipE2TermRic / --ipE2TermRicPort. They are
+# the RIC Service's ClusterIP and SCTP port, re-allocated on every RIC
+# re-install, so the runner appends them at render time (and rejects them here
+# if you try). They are appended LAST, so they also override anything the
+# scenario text sets for them.
+#
+# A finite --simTime ends the simulation, the container exits and restarts, and
+# the loop's gate reports `gate:nori-e2` while it settles. Use --simTime=0 for a
+# deployment the loop is expected to check.
+# -----------------------------------------------------------------------------
+nori:
+  enabled: true
+  namespace: ran
+  node: ka6g-dev-wk00
+  command: ["/bin/bash"]
+  args:
+    - -c
+    - >-
+      cd /home/developer/ns-3-dev &&
+      ./ns3 run nori-testbed-scenario --
+      --simTime=0
+
+# -----------------------------------------------------------------------------
+# Argo Workflows ops loop.  SINGLETON.
+#
+# `enabled: true` installs the engine, the step image, the RBAC, the
+# WorkflowTemplate and the UI token.
+#
+# `cron: true` additionally applies the CronWorkflow: a Workflow runs the gates
+# every `schedule` tick AND (because the CronWorkflow carries
+# `dryRun: "false"`) RESTARTS whatever is unhealthy.  That is a write to the
+# running testbed on every tick, so enable it only once the gates have been
+# validated on a known-good deployment:
+#   * `apply` on a fresh cluster would otherwise start remediating a stack that
+#     is still being deployed (everything reads `gate:deps` at that point);
+#   * with more than one stack, one shared RIC/InfluxDB/xApp layer is checked
+#     once, so its verdict applies to all of them.
+#
+# `schedule` is the tick, in cron syntax (Argo also accepts `@hourly`,
+# `@daily`, `@every 10m`):
+#   "*/15 * * * *"   every 15 minutes   (default here)
+#   "*/10 * * * *"   every 10 minutes
+#   "0 * * * *"      once an hour
+#
+# `deadline_seconds` is the hard ceiling on ONE run (activeDeadlineSeconds,
+# written into both the WorkflowTemplate and the CronWorkflow). It must stay
+# SHORTER than the tick: the CronWorkflow uses `concurrencyPolicy: Forbid`, so
+# a run that outlives its tick does not run late — it makes the next tick be
+# skipped. `runner` warns at load time when the two stop being compatible.
+#
+# Both numbers are measured, not guessed. A healthy pass costs ~5 min on this
+# cluster: seven gate pods, each paying ~40-90 s of scheduling and start-up, and
+# `verify-gnb.sh` reading a very large OCUDU log. Adding the NORI chain pushed a
+# few passes past the old 540 s ceiling and they ended "Step exceeded its
+# deadline while the testbed was healthy, so the ceiling is now 780 s with a
+# 15-minute tick: still a monitor, but one that finishes what it starts, and with
+# two minutes of slack before the next sample is due.
+# -----------------------------------------------------------------------------
+argo:
+  enabled: true
+  cron: true
+  schedule: "*/15 * * * *"
+  deadline_seconds: 780

@@ -1,0 +1,259 @@
+"""Open5GS chart values (sparse override) for one core.
+
+Only the keys the runner owns are emitted -- the chart's own ``values.yaml``
+stays the reference for everything else (tuning, images, probes).  That keeps
+the charts independently usable and makes this file readable as "what the
+scenario changes".
+
+Placement rules that are *not* arbitrary:
+
+* the AMF's N2 macvlan attaches to a NIC on the node the control plane runs on,
+  so that half of the core is pinned to ``cores[].control_node`` and the NAD
+  ``master`` comes from that node's facts;
+* the UPF's N3 macvlan likewise attaches to a NIC on ``cores[].upf_node``.  That
+  defaults to ``control_node`` -- co-locating the UPF with the radio is a choice
+  the site makes, not something this renderer infers from the radio.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from ..addressing import AddressPlan, CorePlan, PairPlan
+from ..errors import RenderError
+
+#: DNNs of the UE pools.  These are part of the 5G payload config, not of the
+#: cluster, so they are constants here rather than user knobs.
+DNN_DATA = "oai-1"
+DNN_IMS = "ims"
+
+#: Interfaces created inside the NFs by the Open5GS entrypoint.
+UPF_DEV_DATA = "ogstun"
+UPF_DEV_IMS = "ogstun2"
+
+
+def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
+    """Values for one core release.
+
+    The core is rendered from *all* the radios attached to it: the AMF and the
+    UPF need a route to every radio's access subnet, and the served/announced
+    S-NSSAI list is the union of what those radios announce.  This is what makes
+    "two gNBs, one core" work -- the core is deployed once, not once per radio.
+    """
+    testbed = plan.testbed
+    core = core_plan.core
+    attached = plan.pairs_for_core(core.id)
+    if not attached:
+        raise RenderError(
+            f"cores[{core.id}] has no gNB attached; attach one or remove the core"
+        )
+
+    primary = attached[0].pair.gnb
+    radio = primary.radio
+    slices = _union_slices(attached)
+    uses_transport = attached[0].uses_transport
+
+    if core.control_node is None:  # pragma: no cover - guarded by validation
+        raise ValueError(
+            f"cores[{core.id}].control_node is required to place the N2 macvlan"
+        )
+    if core.upf_node is None:  # pragma: no cover - defaults to control_node
+        raise ValueError(f"cores[{core.id}].upf_node is required to place the N3 macvlan")
+
+    core_ns = core.namespace
+    amf_ip, amf_mask = _split(core_plan.amf_n2_ip)
+    upf_ip, upf_mask = _split(core_plan.upf_n3_ip)
+
+    # Placement comes from the config, never from the radio: the AMF's N2
+    # macvlan must name a NIC of `control_node`, the UPF's N3 macvlan a NIC of
+    # `upf_node`.  Both default to the same node, so a core that says nothing
+    # but `control_node` is simply deployed in one place.
+    node_selector_core = {"kubernetes.io/hostname": core.control_node}
+    node_selector_upf = {"kubernetes.io/hostname": core.upf_node}
+
+    multus: dict[str, Any] = {
+        "mode": "mininet" if uses_transport else "direct",
+        "amf": {
+            "enabled": True,
+            "name": "open5gs-amf-n2",
+            "namespace": core_ns,
+            "type": "macvlan",
+            "master": testbed.cni_iface(core.control_node),
+            "mode": "bridge",
+            "ipamType": "static",
+            "ipAdd": amf_ip,
+            "netmask": amf_mask,
+        },
+        "upf": {
+            "enabled": True,
+            "name": "open5gs-upf-n3",
+            "namespace": core_ns,
+            "type": "macvlan",
+            "master": testbed.cni_iface(core.upf_node),
+            "mode": "bridge",
+            "ipamType": "static",
+            "ipAdd": upf_ip,
+            "netmask": upf_mask,
+        },
+    }
+    if uses_transport:
+        # One route per attached radio: all of them reach the core through the
+        # same pair of Mininet gateways.
+        multus["mininetRoutes"] = {
+            "amf": [
+                {
+                    "dst": pair.n2_access_net,
+                    "gw": _addr_only(core_plan.mininet_n2_gw_ip),
+                }
+                for pair in attached
+            ],
+            "upf": [
+                {
+                    "dst": pair.n3_access_net,
+                    "gw": _addr_only(core_plan.mininet_n3_gw_ip),
+                }
+                for pair in attached
+            ],
+        }
+
+    return {
+        "multus": multus,
+        # One entry per S-NSSAI the core serves; exactly one is the default.
+        "subscriberJob": {
+            "slices": [
+                {"sst": sst, "default_indicator": index == 0}
+                for index, sst in enumerate(slices)
+            ]
+        },
+        "open5gs": {
+            "mongodb": {"nodeSelector": dict(node_selector_core)},
+            "amf": {
+                "nodeSelector": dict(node_selector_core),
+                "config": _amf_config(radio, slices),
+            },
+            "nrf": {
+                "nodeSelector": dict(node_selector_core),
+                "config": {
+                    "servingList": [
+                        {"plmn_id": {"mcc": radio.plmn.mcc, "mnc": radio.plmn.mnc}}
+                    ]
+                },
+            },
+            "nssf": {
+                "nodeSelector": dict(node_selector_core),
+                "config": {
+                    "nsiList": [
+                        {
+                            "nrf": {"hostname": "", "port": 7777},
+                            "sst": sst,
+                            "sd": "0xffffff",
+                        }
+                        for sst in slices
+                    ]
+                },
+            },
+            "smf": {
+                "nodeSelector": dict(node_selector_core),
+                "config": {"subnetList": _smf_subnets(core_plan)},
+            },
+            "upf": {
+                # Co-located with the primary radio: the N3 macvlan hangs off
+                # its NIC.  Additional radios reach it over the underlay.
+                "nodeSelector": dict(node_selector_upf),
+                "config": {
+                    "upf": {"gtpu": {"dev": "n3"}},
+                    # NOTE: `config.subnetList`, not `upf.subnetList` -- the
+                    # chart reads the pools from inside `config`, so a top-level
+                    # key is silently ignored.
+                    "subnetList": _upf_subnets(core_plan),
+                },
+            },
+            "webui": {
+                "nodeSelector": dict(node_selector_core),
+                "service": {"nodePort": core_plan.webui_nodeport},
+            },
+            # Every other NF is pinned with the AMF so a single node holds the
+            # control plane (no cross-node service churn on a small cluster).
+            "ausf": {"nodeSelector": dict(node_selector_core)},
+            "bsf": {"nodeSelector": dict(node_selector_core)},
+            "pcf": {"nodeSelector": dict(node_selector_core)},
+            "udm": {"nodeSelector": dict(node_selector_core)},
+            "udr": {"nodeSelector": dict(node_selector_core)},
+            "scp": {"nodeSelector": dict(node_selector_core)},
+        },
+    }
+
+
+def _union_slices(pairs: tuple[PairPlan, ...]) -> tuple[int, ...]:
+    """Every S-NSSAI announced by the radios attached to this core, ordered."""
+    out: list[int] = []
+    for pair in pairs:
+        for sst in pair.pair.gnb.radio.slices:
+            if sst not in out:
+                out.append(sst)
+    return tuple(out)
+
+
+def _amf_config(radio, slices: tuple[int, ...]) -> dict[str, Any]:
+    plmn_id = {"mcc": radio.plmn.mcc, "mnc": radio.plmn.mnc}
+    return {
+        "guamiList": [
+            {"plmn_id": dict(plmn_id), "amf_id": {"region": 2, "set": 1}}
+        ],
+        "taiList": [{"plmn_id": dict(plmn_id), "tac": [radio.tac]}],
+        "plmnList": [
+            {
+                "plmn_id": dict(plmn_id),
+                "s_nssai": [
+                    {"sst": sst, "sd": "0xffffff"} for sst in slices
+                ],
+            }
+        ],
+    }
+
+
+def _subnet(pool: str, dnn: str) -> dict[str, Any]:
+    """Pool network -> the ``addr`` form the charts expect.
+
+    The key is **addr**, not ``subnet``: the vendored charts render ``subnetList``
+    entries verbatim into the SMF/UPF session pools (the reference values file
+    even keeps a commented-out ``#- subnet:`` line as a reminder). Emitting
+    ``subnet:`` yields a pool with no address, and the SMF then aborts in
+    ``ogs_pfcp_ue_ip_free`` (assertion `subnet') the first time a UE releases a
+    session -- a crash that looks like a core fault rather than a config typo.
+    """
+    network, prefix = pool.split("/")
+    gateway = f"{network.rsplit('.', 1)[0]}.1/{prefix}"
+    return {"addr": gateway, "dnn": dnn}
+
+
+def _smf_subnets(core_plan: CorePlan) -> list[dict[str, Any]]:
+    return [
+        _subnet(core_plan.ue_pool_data, DNN_DATA),
+        _subnet(core_plan.ue_pool_ims, DNN_IMS),
+    ]
+
+
+def _upf_subnets(core_plan: CorePlan) -> list[dict[str, Any]]:
+    # One device per pool: the rendered UPF entrypoint emits a createDev block
+    # per entry and exits if the device already exists, so entries must not
+    # share a `dev`.
+    out: list[dict[str, Any]] = []
+    for pool, dnn, dev in (
+        (core_plan.ue_pool_data, DNN_DATA, UPF_DEV_DATA),
+        (core_plan.ue_pool_ims, DNN_IMS, UPF_DEV_IMS),
+    ):
+        entry = _subnet(pool, dnn)
+        entry.update({"dev": dev, "createDev": True, "enableNAT": True})
+        out.append(entry)
+    return out
+
+
+def _split(cidr: str) -> tuple[str, int]:
+    """``172.21.6.94/22`` -> ``("172.21.6.94", 22)``."""
+    address, prefix = cidr.split("/", 1)
+    return address, int(prefix)
+
+
+def _addr_only(cidr: str) -> str:
+    return cidr.split("/", 1)[0]

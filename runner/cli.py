@@ -1,0 +1,345 @@
+"""Command line entry point.
+
+    python -m runner plan        # read-only: what would be deployed, and where
+    python -m runner render      # write the generated values/NADs/topology
+    python -m runner preflight   # read-only: is the config valid for THIS cluster
+    python -m runner apply       # converge the cluster to testbed.yaml
+    python -m runner status      # what Argo says about the deployment
+    python -m runner destroy     # tear the deployment down (reverse order)
+
+Exit codes: 0 success, 1 a step failed, 2 invalid config, 3 preflight failed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shlex
+import sys
+import tempfile
+from pathlib import Path
+
+from . import addressing, config, preflight, status
+from .errors import ConfigError, RenderError, StepError
+from .render import render_all, write
+from .sh import Runner
+from .steps import build_deploy, build_destroy, execute, outdir_default
+
+DEFAULT_CONFIG = "testbed.yaml"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m runner",
+        description="Deploy the ka6g mobile network described by testbed.yaml.",
+    )
+    parser.add_argument(
+        "--config",
+        default=DEFAULT_CONFIG,
+        help=f"testbed description (default: {DEFAULT_CONFIG})",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="where to write generated values (default: runner/generated)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("validate", help="parse and validate the config, print the plan summary")
+
+    p_plan = sub.add_parser("plan", help="print the deployment plan (read-only)")
+    p_plan.add_argument(
+        "--offline",
+        action="store_true",
+        help="do not query the cluster (E2 terminator address / InfluxDB endpoint)",
+    )
+
+    sub.add_parser("render", help="write the generated artifacts and exit")
+
+    p_pre = sub.add_parser("preflight", help="read-only checks against the cluster")
+    p_pre.add_argument("--offline", action="store_true", help="skip cluster queries")
+
+    p_apply = sub.add_parser("apply", help="converge the cluster to the config")
+    p_apply.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    p_apply.add_argument(
+        "--only", action="append", metavar="STEP", help="run only these steps (repeatable)"
+    )
+    p_apply.add_argument("--skip-preflight", action="store_true")
+    p_apply.add_argument(
+        "--dry-run", action="store_true", help="print commands without running them"
+    )
+
+    p_destroy = sub.add_parser("destroy", help="tear the deployment down")
+    p_destroy.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    p_destroy.add_argument(
+        "--only", action="append", metavar="STEP", help="run only these steps (repeatable)"
+    )
+    p_destroy.add_argument(
+        "--dry-run", action="store_true", help="print commands without running them"
+    )
+
+    p_status = sub.add_parser("status", help="report the Argo verdicts")
+    p_status.add_argument(
+        "--settle",
+        action="store_true",
+        help="submit one extra Workflow to get a fresh verdict",
+    )
+    p_status.add_argument("--write", action="store_true", help="submit with dryRun=false")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+
+    try:
+        testbed = config.load(args.config)
+        plan = addressing.build(testbed)
+    except ConfigError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    outdir = Path(args.out) if args.out else outdir_default()
+    sh = Runner(dry_run=getattr(args, "dry_run", False))
+
+    try:
+        if args.command == "validate":
+            return _validate(plan)
+        if args.command == "plan":
+            return _plan(plan, sh, offline=args.offline)
+        if args.command == "render":
+            return _render(plan, sh, outdir)
+        if args.command == "preflight":
+            return _preflight(plan, sh)
+        if args.command == "apply":
+            return _apply(plan, sh, outdir, args)
+        if args.command == "destroy":
+            return _destroy(plan, sh, args)
+        if args.command == "status":
+            return _status(sh, args)
+    except (ConfigError, RenderError, StepError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    return 0  # pragma: no cover - argparse rejects unknown commands
+
+
+# --------------------------------------------------------------------------- //
+# commands
+# --------------------------------------------------------------------------- #
+
+
+def _validate(plan) -> int:
+    testbed = plan.testbed
+    print(f"config OK: {testbed.source or '<memory>'}")
+    print(f"  pairs: {len(plan.pairs)}")
+    for pair in plan.pairs:
+        gnb, core = pair.pair.gnb, pair.pair.core
+        mode = "via transport" if pair.uses_transport else "direct"
+        print(
+            f"    {gnb.id} -> {core.id}: {gnb.namespace}/{core.namespace} "
+            f"({mode}), node {gnb.node}"
+        )
+    for warning in testbed.warnings:
+        print(f"  warning: {warning}")
+    return 0
+
+
+def _plan(plan, sh: Runner, *, offline: bool) -> int:
+    testbed = plan.testbed
+    _print_header(plan)
+
+    print("\nAddress plan")
+    rows = [["unit", "role", "address", "namespace"]] + addressing.describe(plan)
+    _print_table(rows)
+
+    tmp = Path(tempfile.mkdtemp(prefix="ka6g-plan-"))
+    e2term, influx = (None, None) if offline else _resolve_runtime(plan, sh)
+    rendered = render_all(plan, e2term_addr=e2term, influx=influx)
+    write(rendered, tmp)
+
+    print(f"\nArtifacts that would be written to {outdir_default()}")
+    for path in sorted(rendered):
+        print(f"  {path}")
+
+    deploy = build_deploy(
+        plan,
+        tmp,
+        e2term_addr=e2term,
+        descriptors=rendered.get("xapps/descriptors.json"),
+    )
+    print("\nSteps")
+    _print_steps(deploy)
+    for warning in deploy.warnings:
+        print(f"  warning: {warning}")
+    for warning in testbed.warnings:
+        print(f"  warning: {warning}")
+    print(f"\n(generated files for this preview: {tmp})")
+    return 0
+
+
+def _render(plan, sh: Runner, outdir: Path) -> int:
+    e2term, influx = _resolve_runtime(plan, sh)
+    rendered = render_all(plan, e2term_addr=e2term, influx=influx)
+    written = write(rendered, outdir)
+    print(f"rendered {len(written)} file(s) under {outdir}")
+    for path in written:
+        print(f"  {path.relative_to(outdir)}")
+    return 0
+
+
+def _preflight(plan, sh: Runner) -> int:
+    result = preflight.run(plan, sh)
+    print("Preflight (read-only)")
+    rc = preflight.report(result)
+    if result.e2term_addr:
+        print(f"\n  E2 terminator address (derived): {result.e2term_addr}")
+    return 0 if rc == 0 else 3
+
+
+def _apply(plan, sh: Runner, outdir: Path, args) -> int:
+    if not args.skip_preflight:
+        result = preflight.run(plan, sh)
+        print("Preflight (read-only)")
+        preflight.report(result)
+        if result.failures:
+            print(
+                "\npreflight failed: refusing to touch the cluster. "
+                "Fix the items marked FAIL, or use --skip-preflight.",
+                file=sys.stderr,
+            )
+            return 3
+        e2term = result.e2term_addr
+        influx = _try_influx(sh)
+    else:
+        e2term, influx = _resolve_runtime(plan, sh)
+
+    rendered = render_all(plan, e2term_addr=e2term, influx=influx)
+    write(rendered, outdir)
+    print(f"\nrendered {len(rendered)} file(s) under {outdir}")
+
+    deploy = build_deploy(
+        plan,
+        outdir,
+        e2term_addr=e2term,
+        descriptors=rendered.get("xapps/descriptors.json"),
+    )
+    for warning in deploy.warnings:
+        print(f"warning: {warning}")
+    execute(deploy, sh, only=args.only, confirm=not args.yes)
+    print("\ndone")
+    return 0
+
+
+def _destroy(plan, sh: Runner, args) -> int:
+    deploy = build_destroy(plan)
+    print("Teardown plan (reverse order; namespaces and PVCs that hold data are kept)")
+    _print_steps(deploy)
+    execute(deploy, sh, only=args.only, confirm=not args.yes)
+    print("\ndone")
+    return 0
+
+
+def _status(sh: Runner, args) -> int:
+    if args.settle:
+        status.submit_once(sh, dry_run=not args.write)
+    rows = [["workflow", "phase", "started", "finished"]]
+    for workflow in status.workflows(sh):
+        rows.append([workflow.name, workflow.phase, workflow.started, workflow.finished])
+    if len(rows) == 1:
+        print("No workflows found in the argo namespace.")
+    else:
+        _print_table(rows)
+    cron = status.cron_state(sh)
+    if cron is None:
+        print("\nreconcile CronWorkflow: not installed")
+    else:
+        state = "suspended" if cron.suspended else "active"
+        last = f", last tick {cron.last_schedule}" if cron.last_schedule else ""
+        print(f"\nreconcile CronWorkflow: {state} every '{cron.schedule}'{last}")
+    return 0
+
+
+# --------------------------------------------------------------------------- //
+# helpers
+# --------------------------------------------------------------------------- #
+
+
+def _resolve_runtime(plan, sh: Runner):
+    """E2 terminator address and InfluxDB endpoint, or (None, None) + a warning."""
+    from .observability import resolve as resolve_influx
+
+    e2term = sh.capture(
+        [
+            "kubectl",
+            "-n",
+            preflight.RIC_NAMESPACE,
+            "get",
+            "service",
+            preflight.E2TERM_SERVICE,
+            "-o",
+            "jsonpath={.spec.clusterIP}",
+        ],
+        check=False,
+    ) or None
+    if not e2term:
+        print(
+            "warning: RIC E2 terminator Service not found; the gNB values will not "
+            "carry the E2 address (post-render can be given OCUDU_O1_E2_ADDR)",
+            file=sys.stderr,
+        )
+    influx = _try_influx(sh)
+    return e2term, influx
+
+
+def _try_influx(sh: Runner):
+    from .observability import resolve as resolve_influx
+
+    try:
+        return resolve_influx(sh)
+    except ConfigError as exc:
+        print(f"warning: {exc}", file=sys.stderr)
+        return None
+
+
+def _print_header(plan) -> None:
+    testbed = plan.testbed
+    cluster = testbed.cluster
+    print(f"Testbed: {testbed.source or '<memory>'}")
+    print(f"  registry      : {cluster.registry}")
+    print(f"  access IP     : {cluster.access_ip}")
+    mode = f"mininet ({testbed.transport.namespace})" if plan.uses_transport else "direct"
+    print(f"  transport     : {mode}")
+    print(f"  xApps         : {', '.join(testbed.xapps) or 'none'}")
+    print(f"  Argo          : {'enabled' if testbed.argo_enabled else 'disabled'}")
+
+
+def _print_steps(deploy) -> None:
+    for index, step in enumerate(deploy.steps, start=1):
+        print(f"\n  {index}. {step.name}: {step.title}")
+        if step.warning:
+            print(f"     WARNING: {step.warning}")
+        for command in step.commands:
+            prefix = ""
+            if command.cwd:
+                prefix += f"(cd {command.cwd}) "
+            if command.env:
+                prefix += " ".join(f"{k}={v}" for k, v in command.env.items()) + " "
+            line = prefix + " ".join(shlex.quote(a) for a in command.printable_argv())
+            print(f"     - {line}")
+            if command.note:
+                print(f"       # {command.note}")
+            if command.ignore_failure:
+                print("       # failure ignored")
+
+
+def _print_table(rows: list[list[str]]) -> None:
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for index, row in enumerate(rows):
+        line = "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row))
+        print("  " + line.rstrip())
+        if index == 0:
+            print("  " + "  ".join("-" * width for width in widths))
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -1,0 +1,674 @@
+"""The deployment plan: an ordered list of commands, built but not run.
+
+``plan`` prints it, ``apply`` executes it and ``destroy`` walks the teardown
+variant.  Keeping the commands in data (rather than inline in an imperative
+script) is what makes ``plan`` trustworthy: it is literally the same list.
+
+Ordering rules that come from the charts, not from taste:
+
+* transport -> cores -> gNBs: a NAD must exist before the pod that references
+  it, and a gNB must reach its AMF;
+* NADs before the gNB pod: the CNI assigns the interface addresses at pod
+  creation and never retries;
+* KPM before CCC: CCC consumes the KPM metrics.
+
+Readiness is ``helm --wait`` / ``kubectl rollout status`` only.  The runner does
+**not** re-implement the health verdicts -- those belong to the Argo gates
+(``ops/scripts``), which run continuously and are the single source of truth.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+
+from .addressing import AddressPlan
+from .errors import ConfigError, StepError
+from .sh import Runner
+
+#: Repository root (the parent of the ``runner`` package).
+REPO = Path(__file__).resolve().parents[1]
+
+TRANSPORT_DIR = REPO / "tn-mininet-charts"
+CORE_DIR = REPO / "core-helm-charts" / "open5gs"
+GNB_DIR = REPO / "ran-helm-charts" / "ocudu-gnb"
+XAPPS_DIR = REPO / "xapps"
+OPS_DIR = REPO / "ops"
+
+#: Fixed release names.  Releases are namespace scoped, so one core per
+#: namespace can always be called ``open5gs`` -- which keeps the reference
+#: deployment's release names intact.
+CORE_RELEASE = "open5gs"
+GNB_RELEASE = "ocudu-gnb"
+#: The NORI Deployment name, shared with the renderer and the gate script.
+NORI_DEPLOY = "nori"
+ONOS_RELEASE = "onos"
+MININET_RELEASE = "mininet"
+
+GNB_SECRET = "ocudu-netconf-auth"
+RICXAPP_NAMESPACE = "ricxapp"
+
+HELM_TIMEOUT = "15m"
+ONOS_TIMEOUT = "10m"
+
+
+@dataclass(frozen=True)
+class Command:
+    argv: tuple[str, ...]
+    note: str = ""
+    cwd: Path | None = None
+    env: Mapping[str, str] = field(default_factory=dict)
+    ignore_failure: bool = False
+    #: True when an argument holds a freshly generated credential: it is real
+    #: when executed but redacted when printed.
+    secret: bool = False
+
+    def printable_argv(self) -> tuple[str, ...]:
+        if not self.secret:
+            return self.argv
+        return tuple(
+            "password=<random>" if arg.startswith("--from-literal=password=") else arg
+            for arg in self.argv
+        )
+
+
+@dataclass(frozen=True)
+class Step:
+    name: str
+    title: str
+    commands: tuple[Command, ...]
+    warning: str | None = None
+
+    def __str__(self) -> str:
+        return self.title
+
+
+@dataclass(frozen=True)
+class DeployPlan:
+    steps: tuple[Step, ...]
+    warnings: tuple[str, ...] = ()
+
+    def step_names(self) -> list[str]:
+        return [s.name for s in self.steps]
+
+
+def outdir_default() -> Path:
+    return REPO / "runner" / "generated"
+
+
+def build_deploy(
+    plan: AddressPlan,
+    outdir: Path,
+    *,
+    e2term_addr: str | None = None,
+    descriptors: dict[str, Any] | None = None,
+) -> DeployPlan:
+    testbed = plan.testbed
+    steps: list[Step] = []
+    warnings: list[str] = []
+
+    if plan.uses_transport:
+        steps.append(_transport_step(plan, outdir))
+    elif testbed.transport.enabled:
+        warnings.append(
+            "transport.enabled is true but no core is using it; the transport "
+            "step was not created"
+        )
+
+    # One core release per CORE, not per radio: two gNBs may point at one core.
+    for core_plan in plan.cores:
+        if core_plan.gnb_count == 0:
+            continue  # unused core: nothing to deploy (config validation warns)
+        steps.append(_core_step(core_plan, outdir))
+    for pair in plan.pairs:
+        steps.append(_gnb_step(pair, outdir, e2term_addr=e2term_addr))
+    if testbed.nori.enabled:
+        steps.append(_nori_step(plan, outdir, e2term_addr=e2term_addr))
+    if testbed.xapps:
+        steps.append(_xapps_step(plan, outdir, descriptors=descriptors))
+    if testbed.argo_enabled:
+        steps.append(_argo_step(testbed.argo_cron, testbed.argo_schedule, outdir))
+
+    return DeployPlan(steps=tuple(steps), warnings=tuple(warnings))
+
+
+def build_destroy(plan: AddressPlan) -> DeployPlan:
+    """Teardown, in reverse order.  Namespaces are kept (PVCs hold data)."""
+    testbed = plan.testbed
+    steps: list[Step] = []
+
+    if testbed.argo_enabled:
+        steps.append(
+            Step(
+                name="argo",
+                title="Argo: remove the ka6g objects (engine kept)",
+                commands=(
+                    Command(
+                        argv=("./argo/install.sh",),
+                        cwd=OPS_DIR,
+                        env={"UNINSTALL": "true"},
+                        note="removes the WorkflowTemplate, CronWorkflow and RBAC",
+                    ),
+                ),
+            )
+        )
+
+    if testbed.xapps:
+        # dms_cli takes the *xApp* name from the descriptor ("hw-python"), not
+        # the id used in testbed.yaml ("kpm"). Using the id silently uninstalls
+        # nothing and leaves the old pod running.
+        from .render import xapps as xapps_render
+
+        names = {
+            key: entry["name"] for key, entry in xapps_render.render(plan).items()
+        }
+        for name in reversed(testbed.xapps):
+            steps.append(
+                Step(
+                    name=f"xapp-{name}",
+                    title=f"xApp {name}: uninstall ({names[name]})",
+                    commands=(
+                        Command(
+                            argv=("dms_cli", "uninstall", names[name], RICXAPP_NAMESPACE),
+                            ignore_failure=True,
+                        ),
+                    ),
+                )
+            )
+
+    # NORI joins the radio namespace, so it is removed before the gNB release
+    # that may own that namespace's move (teardown runs in reverse order).
+    if testbed.nori.enabled:
+        steps.append(
+            Step(
+                name="nori",
+                title=f"NORI: delete the ns-3 simulator in {testbed.nori.namespace}",
+                commands=(
+                    Command(
+                        argv=(
+                            "kubectl",
+                            "-n",
+                            testbed.nori.namespace,
+                            "delete",
+                            "deployment",
+                            NORI_DEPLOY,
+                            "--ignore-not-found",
+                        ),
+                    ),
+                ),
+            )
+        )
+
+    for pair in reversed(plan.pairs):
+        gnb_ns = pair.pair.gnb.namespace
+        steps.append(
+            Step(
+                name=f"gnb-{pair.pair.gnb.id}",
+                title=f"gNB {pair.pair.gnb.id}: uninstall + delete NADs",
+                commands=(
+                    Command(
+                        argv=("helm", "uninstall", GNB_RELEASE, "-n", gnb_ns),
+                        ignore_failure=True,
+                    ),
+                    # Deleted by name rather than from the rendered file, so a
+                    # teardown cannot depend on a previous `render`.
+                    Command(
+                        argv=(
+                            "kubectl",
+                            "-n",
+                            gnb_ns,
+                            "delete",
+                            "network-attachment-definitions",
+                            "ocudu-gnb-n2",
+                            "ocudu-gnb-n3",
+                            "--ignore-not-found",
+                        ),
+                        ignore_failure=True,
+                        note="NAD cleanup: a stale NAD makes a later pod attach to an old IP",
+                    ),
+                ),
+            )
+        )
+
+    for pair in reversed(plan.pairs):
+        core_ns = pair.pair.core.namespace
+        steps.append(
+            Step(
+                name=f"core-{pair.pair.core.id}",
+                title=f"core {pair.pair.core.id}: uninstall (NADs and PVC removed with the release)",
+                commands=(
+                    Command(
+                        argv=("helm", "uninstall", CORE_RELEASE, "-n", core_ns),
+                        ignore_failure=True,
+                    ),
+                ),
+            )
+        )
+
+    if plan.uses_transport:
+        ns = testbed.transport.namespace
+        steps.append(
+            Step(
+                name="transport",
+                title="transport: uninstall Mininet then ONOS",
+                commands=(
+                    Command(
+                        argv=("helm", "uninstall", MININET_RELEASE, "-n", ns),
+                        ignore_failure=True,
+                    ),
+                    Command(
+                        argv=("helm", "uninstall", ONOS_RELEASE, "-n", ns),
+                        ignore_failure=True,
+                    ),
+                ),
+            )
+        )
+
+    return DeployPlan(steps=tuple(steps))
+
+
+# --------------------------------------------------------------------------- //
+# steps
+# --------------------------------------------------------------------------- //
+
+
+def _transport_step(plan: AddressPlan, outdir: Path) -> Step:
+    ns = plan.testbed.transport.namespace
+    return Step(
+        name="transport",
+        title="transport network: ONOS then Mininet",
+        warning=(
+            "all gNB/core pairs share this one Mininet pod. Re-rendering the "
+            "topology restarts it and interrupts the data path of EVERY pair."
+        ),
+        commands=(
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    ONOS_RELEASE,
+                    "./onos",
+                    "-n",
+                    ns,
+                    "--create-namespace",
+                    "--wait",
+                    "--timeout",
+                    ONOS_TIMEOUT,
+                ),
+                cwd=TRANSPORT_DIR,
+            ),
+            Command(
+                argv=("kubectl", "-n", ns, "rollout", "status", "deployment/onos-onos"),
+            ),
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    MININET_RELEASE,
+                    "./mininet",
+                    "-n",
+                    ns,
+                    "-f",
+                    str(outdir / "mininet" / "values.yaml"),
+                    # The chart reads files/topology.json by default; the
+                    # generated topology is supplied as a value so the chart
+                    # itself stays generic.
+                    "--set-file",
+                    f"topology={outdir / 'mininet' / 'topology.json'}",
+                    "--wait",
+                    "--timeout",
+                    HELM_TIMEOUT,
+                ),
+                cwd=TRANSPORT_DIR,
+                note="values carry the topology-derived interface list",
+            ),
+            Command(
+                argv=("kubectl", "-n", ns, "rollout", "status", "deployment/mininet"),
+            ),
+        ),
+    )
+
+
+def _core_step(core_plan, outdir: Path) -> Step:
+    core = core_plan.core
+    values = outdir / "core" / core.id / "values.yaml"
+    return Step(
+        name=f"core-{core.id}",
+        title=f"core {core.id}: Open5GS in {core.namespace}",
+        commands=(
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    CORE_RELEASE,
+                    "./open5gs",
+                    "-n",
+                    core.namespace,
+                    "--create-namespace",
+                    "--post-renderer",
+                    "./post-render.sh",
+                    "-f",
+                    str(values),
+                    "--wait",
+                    "--wait-for-jobs",
+                    "--timeout",
+                    HELM_TIMEOUT,
+                ),
+                cwd=CORE_DIR,
+                note="--wait-for-jobs covers the subscriber provisioning Job",
+            ),
+            Command(
+                argv=(
+                    "kubectl",
+                    "-n",
+                    core.namespace,
+                    "rollout",
+                    "status",
+                    "deployment/open5gs-amf",
+                ),
+            ),
+        ),
+    )
+
+
+def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:
+    gnb = pair.pair.gnb
+    values = outdir / "gnb" / gnb.id / "values.yaml"
+    nads = outdir / "gnb" / gnb.id / "nads.yaml"
+
+    env: dict[str, str] = {}
+    if e2term_addr:
+        env["OCUDU_O1_E2_ADDR"] = e2term_addr
+
+    return Step(
+        name=f"gnb-{gnb.id}",
+        title=f"gNB {gnb.id}: NADs + OCUDU in {gnb.namespace} (core {pair.pair.core.id})",
+        commands=(
+            Command(
+                argv=("kubectl", "apply", "-f", str(nads)),
+                note="NADs must exist before the pod: the CNI never retries",
+            ),
+            Command(
+                argv=(
+                    "kubectl",
+                    "-n",
+                    gnb.namespace,
+                    "create",
+                    "secret",
+                    "generic",
+                    GNB_SECRET,
+                    f"--from-literal=password={secrets.token_urlsafe(32)}",
+                ),
+                ignore_failure=True,
+                secret=True,
+                note="ignored when the Secret already exists (it is never rotated)",
+            ),
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    GNB_RELEASE,
+                    "./ocudu_helm/charts/ocudu-gnb",
+                    "-n",
+                    gnb.namespace,
+                    # The chart's own defaults are NOT the reference deployment:
+                    # O1, the radio parameters and the CPU map live in this
+                    # sibling values file.  It must be the base layer, with the
+                    # generated per-site values on top of it.
+                    "-f",
+                    "values.yaml",
+                    "-f",
+                    str(values),
+                    "--post-renderer",
+                    "./post-render.py",
+                ),
+                cwd=GNB_DIR,
+                env=env,
+                note="the post-renderer injects the E2 block and the O1 call-home",
+            ),
+            Command(
+                argv=(
+                    "kubectl",
+                    "-n",
+                    gnb.namespace,
+                    "rollout",
+                    "status",
+                    "deployment/ocudu-gnb",
+                ),
+            ),
+        ),
+    )
+
+
+def _xapps_step(
+    plan: AddressPlan, outdir: Path, *, descriptors: dict[str, Any] | None = None
+) -> Step:
+    commands: list[Command] = []
+    if descriptors is None:
+        descriptors = json.loads(
+            (outdir / "xapps" / "descriptors.json").read_text(encoding="utf-8")
+        )
+    payload = descriptors
+    for name in plan.testbed.xapps:
+        entry = payload[name]
+        xapp_dir = XAPPS_DIR / {
+            "kpm": "kpm-python-xapp",
+            "ccc": "ccc-python-x-app",
+        }[name]
+        generated = outdir / "xapps" / f"{name}-config-file.json"
+        generated.parent.mkdir(parents=True, exist_ok=True)
+        generated.write_text(json.dumps(entry["document"], indent=2) + "\n", encoding="utf-8")
+
+        commands += [
+            Command(
+                argv=(
+                    "dms_cli",
+                    "onboard",
+                    str(generated),
+                    "init/schema.json",
+                ),
+                cwd=xapp_dir,
+                note=f"{name}: onboard the descriptor (registry + InfluxDB patched)",
+            ),
+            Command(
+                argv=("dms_cli", "uninstall", entry["name"], RICXAPP_NAMESPACE),
+                cwd=xapp_dir,
+                ignore_failure=True,
+            ),
+            Command(
+                argv=(
+                    "dms_cli",
+                    "install",
+                    entry["name"],
+                    entry["version"],
+                    RICXAPP_NAMESPACE,
+                    "--overridefile",
+                    "override-values.yaml",
+                ),
+                cwd=xapp_dir,
+                note=f"image {entry['image']} must already be in the registry",
+            ),
+            Command(
+                argv=(
+                    "kubectl",
+                    "-n",
+                    RICXAPP_NAMESPACE,
+                    "rollout",
+                    "status",
+                    f"deployment/ricxapp-{entry['name']}",
+                ),
+            ),
+        ]
+    return Step(
+        name="xapps",
+        title=f"xApps: {', '.join(plan.testbed.xapps)} in {RICXAPP_NAMESPACE}",
+        commands=tuple(commands),
+    )
+
+
+def _nori_step(plan: AddressPlan, outdir: Path, *, e2term_addr: str | None) -> Step:
+    """Apply the generated NORI Deployment.
+
+    Unlike the charts there is no `helm --wait` to lean on: the manifest is a
+    plain object, so the step applies it and then waits for the rollout.  Readiness
+    here means the container started, not that ns-3 finished coming up -- the
+    simulator takes minutes before it speaks E2, which is the gate's job to
+    confirm, not the deploy step's.
+    """
+    nori = plan.testbed.nori
+    manifest = outdir / "nori" / "deployment.yaml"
+    commands = [
+        Command(
+            argv=("kubectl", "apply", "-f", str(manifest)),
+            note=(
+                f"E2 terminator {e2term_addr}"
+                if e2term_addr
+                else "E2 target UNRESOLVED — rendered with --enableE2=False"
+            ),
+        ),
+        Command(
+            argv=(
+                "kubectl",
+                "-n",
+                nori.namespace,
+                "rollout",
+                "status",
+                f"deployment/{NORI_DEPLOY}",
+                "--timeout=300s",
+            ),
+        ),
+    ]
+    return Step(
+        name="nori",
+        title=f"NORI: ns-3 simulator in {nori.namespace} on {nori.node}",
+        commands=tuple(commands),
+        warning=(
+            None
+            if e2term_addr
+            else "the RIC E2 terminator could not be resolved; NORI is rendered "
+            "with E2 disabled and will not appear in the RIC"
+        ),
+    )
+
+
+def _argo_step(cron: bool, schedule: str, outdir: Path) -> Step:
+    commands = [
+        Command(
+            argv=("./argo/install.sh",),
+            cwd=OPS_DIR,
+            env={"INSTALL_CRON": "true" if cron else "false"},
+        )
+    ]
+    # The gates run as ka6g-ops inside the cluster, so every namespace they read
+    # needs a Role.  ops/argo/rbac.yaml only knows the reference namespaces; the
+    # runner generates the rest from the testbed description.
+    generated_rbac = outdir / "argo" / "rbac.generated.yaml"
+    if generated_rbac.exists() and generated_rbac.stat().st_size > 0:
+        commands.append(
+            Command(
+                argv=("kubectl", "apply", "-f", str(generated_rbac)),
+                note="Roles/RoleBindings for namespaces beyond the reference set",
+            )
+        )
+    # install.sh applied the reference template; this one carries the real
+    # gNB/core stack list rendered from testbed.yaml.
+    rendered_template = outdir / "argo" / "workflowtemplate-ops.yaml"
+    if rendered_template.exists():
+        commands.append(
+            Command(
+                argv=("kubectl", "apply", "-f", str(rendered_template)),
+                note="WorkflowTemplate with the stacks rendered from the config",
+            )
+        )
+    # And the CronWorkflow with the cadence from `argo.schedule`.  install.sh
+    # already applied the reference one (schedules: */10) when cron is on, so
+    # this apply runs AFTER it on purpose: ours is the one that survives.
+    if cron:
+        rendered_cron = outdir / "argo" / "cronworkflow-reconcile.yaml"
+        if rendered_cron.exists():
+            commands.append(
+                Command(
+                    argv=(
+                        "kubectl",
+                        "apply",
+                        "--dry-run=server",
+                        "-f",
+                        str(rendered_cron),
+                    ),
+                    note="validate the CronWorkflow against the installed CRDs",
+                )
+            )
+            commands.append(
+                Command(
+                    argv=("kubectl", "apply", "-f", str(rendered_cron)),
+                    note=f"CronWorkflow: reconcile every '{schedule}'",
+                )
+            )
+    return Step(
+        name="argo",
+        title=(
+            f"Argo: install/upgrade the ops loop "
+            f"(cron={'on, ' + schedule if cron else 'off'})"
+        ),
+        commands=tuple(commands),
+    )
+
+
+# --------------------------------------------------------------------------- //
+# execution
+# --------------------------------------------------------------------------- //
+
+
+def execute(
+    deploy: DeployPlan,
+    sh: Runner,
+    *,
+    only: list[str] | None = None,
+    confirm: bool = False,
+) -> None:
+    selected = _select(deploy, only)
+
+    for step in selected:
+        if step.warning:
+            print(f"  WARNING: {step.warning}")
+    if confirm and not sh.dry_run:
+        names = ", ".join(s.name for s in selected)
+        answer = input(f"\nAbout to execute: {names}\nContinue? [y/N] ")
+        if answer.strip().lower() not in {"y", "yes"}:
+            raise StepError("aborted by the user")
+
+    for step in selected:
+        print(f"\n=== {step.name}: {step.title} ===")
+        if step.warning:
+            print(f"  WARNING: {step.warning}")
+        for command in step.commands:
+            try:
+                sh.run(
+                    command.argv,
+                    note=command.note or None,
+                    check=not command.ignore_failure,
+                    env=command.env or None,
+                    cwd=command.cwd,
+                )
+            except StepError as exc:
+                raise StepError(f"[{step.name}] {exc}") from exc
+
+
+def _select(deploy: DeployPlan, only: list[str] | None) -> list[Step]:
+    if not only:
+        return list(deploy.steps)
+    known = deploy.step_names()
+    unknown = [name for name in only if name not in known]
+    if unknown:
+        raise ConfigError(
+            f"--only: unknown step(s) {', '.join(unknown)}. "
+            f"Available: {', '.join(known)}"
+        )
+    return [step for step in deploy.steps if step.name in only]
