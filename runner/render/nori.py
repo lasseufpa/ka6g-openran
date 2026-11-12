@@ -43,14 +43,14 @@ NORI_IMAGE_TAG = "latest"
 ANNOTATION_E2 = "ka6g-testbed/e2-terminator"
 
 
-def _e2_flags(e2term_addr: str | None) -> list[str]:
+def _e2_flags(e2term_addr: str | None, e2term_port: str = E2TERM_PORT) -> list[str]:
     """The flags that make the simulator attach to the RIC -- or say why not."""
     if not e2term_addr:
         return ["--enableE2=False"]
     return [
         "--enableE2=True",
         f"--ipE2TermRic={e2term_addr}",
-        f"--ipE2TermRicPort={E2TERM_PORT}",
+        f"--ipE2TermRicPort={e2term_port}",
     ]
 
 
@@ -81,14 +81,17 @@ def _invocation(
     return list(command), argv
 
 
-def render(plan: AddressPlan, *, e2term_addr: str | None = None) -> dict[str, Any]:
+def render(
+    plan: AddressPlan, *, e2term_addr: str | None = None, e2term_port: str = E2TERM_PORT
+) -> dict[str, Any]:
     """The NORI Deployment for this scenario.
 
-    ``e2term_addr`` is resolved at runtime from the RIC Service (it is a
-    ClusterIP, so it cannot be a constant).  When it is unknown -- ``render``
-    offline, before the RIC exists -- the manifest is still produced, with E2
-    disabled and an annotation saying so, rather than falling back to whatever
-    address happens to be baked into the binary's default.
+    ``e2term_addr``/``e2term_port`` are resolved at runtime from the RIC Service
+    (a ClusterIP and an SCTP port, so neither can be a constant -- a RIC
+    reinstall moves both).  When the address is unknown -- ``render`` offline,
+    before the RIC exists -- the manifest is still produced, with E2 disabled and
+    an annotation saying so, rather than falling back to whatever address happens
+    to be baked into the binary's default.
     """
     nori = plan.testbed.nori
     if not nori.enabled:  # pragma: no cover - guarded by the caller
@@ -96,10 +99,14 @@ def render(plan: AddressPlan, *, e2term_addr: str | None = None) -> dict[str, An
     if not nori.node:  # pragma: no cover - guarded by config validation
         raise RenderError("nori.node is required to place the simulator")
 
-    command, args = _invocation(nori.command, nori.args, _e2_flags(e2term_addr))
+    command, args = _invocation(
+        nori.command, nori.args, _e2_flags(e2term_addr, e2term_port)
+    )
 
     annotations = {
-        ANNOTATION_E2: e2term_addr or "unresolved",
+        # Address AND port: the annotation marks what this object was rendered
+        # for, and a re-install of the RIC can change either one.
+        ANNOTATION_E2: f"{e2term_addr}:{e2term_port}" if e2term_addr else "unresolved",
         "app.kubernetes.io/part-of": "ka6g-testbed",
     }
 

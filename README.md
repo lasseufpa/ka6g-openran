@@ -299,8 +299,15 @@ cd xapps/kpm-python-xapp
 
 ### Viewing the collected metrics
 
-The xApp writes the KPM metrics to the **InfluxDB `ran_metrics` bucket** (org
-`lasse`). Open the InfluxDB UI and browse that bucket:
+The xApp writes the KPM metrics to the **InfluxDB `ran_metrics` bucket** and
+the ONOS Telegraf collector writes port statistics to **`devices_ports`** (org
+`lasse`). The InfluxDB Helm values create both buckets with 48-hour retention
+on first-time database initialization; the `default` bucket has the same
+retention. For an existing persistent database, changing Helm values alone does
+not rerun initialization scripts, so update its buckets explicitly with the
+Influx CLI.
+
+Open the InfluxDB UI and browse the KPM bucket:
 
 <http://10.10.61.41:32086>
 

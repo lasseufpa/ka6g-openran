@@ -12,6 +12,7 @@ from __future__ import annotations
 import yaml
 
 from runner import addressing, config
+from runner.preflight import E2TERM_PORT
 from runner.render import argo as argo_render
 from runner.render import render_all
 from runner.render.nori import ANNOTATION_E2, NORI_DEPLOY, render
@@ -54,7 +55,20 @@ def test_e2_target_is_the_resolved_service_not_a_literal() -> None:
     # The value baked into the binary/source must not leak into the manifest.
     assert "10.233.21.173" in args and args.count("10.233.21.173") == 1
     annotation = manifest["spec"]["template"]["metadata"]["annotations"]
-    assert annotation[ANNOTATION_E2] == E2TERM
+    # Address AND port: a RIC reinstall can move either, and the annotation is
+    # what makes a stale object visible.
+    assert annotation[ANNOTATION_E2] == f"{E2TERM}:{E2TERM_PORT}"
+
+
+def test_e2_port_follows_the_ric_service() -> None:
+    """A RIC reinstalled from another ric-dep release serves 36422, not 36421."""
+    manifest = render(_plan(), e2term_addr=E2TERM, e2term_port="36422")
+    args = _args(manifest)
+
+    assert "--ipE2TermRicPort=36422" in args
+    assert "--ipE2TermRicPort=36421" not in args
+    annotation = manifest["spec"]["template"]["metadata"]["annotations"]
+    assert annotation[ANNOTATION_E2] == f"{E2TERM}:36422"
 
 
 def test_unresolved_e2_disables_the_interface_and_says_so() -> None:

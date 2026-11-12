@@ -28,6 +28,7 @@ import yaml
 from ..addressing import AddressPlan, PairPlan
 from ..config import GnbKind
 from ..errors import RenderError
+from ..preflight import E2TERM_PORT
 
 #: Image path inside the registry.  The tag is left to the chart (OCUDU
 #: publishes dated nightly tags that are pruned upstream, so pinning it here
@@ -106,7 +107,11 @@ def chart_values_path() -> Path:
 
 
 def render(
-    plan: AddressPlan, pair: PairPlan, *, e2term_addr: str | None = None
+    plan: AddressPlan,
+    pair: PairPlan,
+    *,
+    e2term_addr: str | None = None,
+    e2term_port: str = E2TERM_PORT,
 ) -> dict[str, Any]:
     testbed = plan.testbed
     gnb = pair.pair.gnb
@@ -145,7 +150,10 @@ def render(
         # ignored while O1 is enabled, but it is what the gNB runs on in the
         # non-O1 path, so it is patched rather than replaced.
         "config": _patched_gnb_config(
-            pair, e2term_addr=e2term_addr, dpdk_pci=radio.vf_pci
+            pair,
+            e2term_addr=e2term_addr,
+            e2term_port=e2term_port,
+            dpdk_pci=radio.vf_pci,
         ),
     }
 
@@ -273,7 +281,7 @@ def _chart_values() -> dict[str, Any]:
 
 
 def _patched_gnb_config(
-    pair: PairPlan, *, e2term_addr: str | None, dpdk_pci: str
+    pair: PairPlan, *, e2term_addr: str | None, e2term_port: str, dpdk_pci: str
 ) -> dict[str, str]:
     """Patch the non-O1 ``config`` block (``{filename: contents}``).
 
@@ -301,6 +309,7 @@ def _patched_gnb_config(
             content,
             pair,
             e2term_addr=e2term_addr,
+            e2term_port=e2term_port,
             dpdk_pci=dpdk_pci,
             where=f"{path}: config[{filename!r}]",
         )
@@ -312,6 +321,7 @@ def _patch_gnb_text(
     pair: PairPlan,
     *,
     e2term_addr: str | None,
+    e2term_port: str,
     dpdk_pci: str,
     where: str,
 ) -> str:
@@ -339,6 +349,15 @@ def _patch_gnb_text(
     if e2term_addr and old_e2 and old_e2 != e2term_addr:
         replacements.append(
             (f"addr: {old_e2}", f"addr: {e2term_addr}", "E2 address")
+        )
+
+    # The port moves when the RIC is reinstalled from a different ric-dep
+    # release (36421 -> 36422); a stale one leaves the gNB with an E2 agent that
+    # never connects and logs nothing an operator would search for.
+    old_e2_port = (parsed.get("e2") or {}).get("port")
+    if old_e2_port is not None and str(old_e2_port) != str(e2term_port):
+        replacements.append(
+            (f"port: {old_e2_port}", f"port: {e2term_port}", "E2 port")
         )
 
     eal = (parsed.get("hal") or {}).get("eal_args")

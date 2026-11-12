@@ -27,6 +27,7 @@ from typing import Any, Mapping
 
 from .addressing import AddressPlan
 from .errors import ConfigError, StepError
+from .preflight import E2TERM_PORT
 from .render import nic
 from .render.gnb import profile as gnb_profile_for
 from .sh import Runner
@@ -56,6 +57,9 @@ RICXAPP_NAMESPACE = "ricxapp"
 
 HELM_TIMEOUT = "15m"
 ONOS_TIMEOUT = "10m"
+#: `kubectl rollout status` for an xApp.  Short on purpose: a pod that cannot
+#: pull its image is not going to recover by waiting.
+XAPP_ROLLOUT_TIMEOUT = "300s"
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,7 @@ def build_deploy(
     outdir: Path,
     *,
     e2term_addr: str | None = None,
+    e2term_port: str = E2TERM_PORT,
     descriptors: dict[str, Any] | None = None,
 ) -> DeployPlan:
     testbed = plan.testbed
@@ -129,9 +134,15 @@ def build_deploy(
     # Before the radios: the VF MAC/VLAN must exist before the gNB binds the VF.
     steps.extend(_nic_steps(plan, outdir))
     for pair in plan.pairs:
-        steps.append(_gnb_step(pair, outdir, e2term_addr=e2term_addr))
+        steps.append(
+            _gnb_step(pair, outdir, e2term_addr=e2term_addr, e2term_port=e2term_port)
+        )
     if testbed.nori.enabled:
-        steps.append(_nori_step(plan, outdir, e2term_addr=e2term_addr))
+        steps.append(
+            _nori_step(
+                plan, outdir, e2term_addr=e2term_addr, e2term_port=e2term_port
+            )
+        )
     if testbed.xapps:
         steps.append(_xapps_step(plan, outdir, descriptors=descriptors))
     if testbed.argo_enabled:
@@ -453,7 +464,9 @@ def _nic_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
     return steps
 
 
-def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:
+def _gnb_step(
+    pair, outdir: Path, *, e2term_addr: str | None, e2term_port: str = E2TERM_PORT
+) -> Step:
     gnb = pair.pair.gnb
     values = outdir / "gnb" / gnb.id / "values.yaml"
     nads = outdir / "gnb" / gnb.id / "nads.yaml"
@@ -464,6 +477,9 @@ def _gnb_step(pair, outdir: Path, *, e2term_addr: str | None) -> Step:
     env: dict[str, str] = {}
     if e2term_addr:
         env["OCUDU_O1_E2_ADDR"] = e2term_addr
+        # The post-renderer injects the E2 block; the port is the RIC Service's
+        # SCTP port, which a reinstall can move.
+        env["OCUDU_O1_E2_PORT"] = e2term_port
 
     return Step(
         name=f"gnb-{gnb.id}",
@@ -585,6 +601,10 @@ def _xapps_step(
                     "rollout",
                     "status",
                     f"deployment/ricxapp-{entry['name']}",
+                    # Bounded like every other wait: an image the nodes cannot
+                    # pull (e.g. a registry they only reach over plain HTTP)
+                    # must fail the step, not hang the whole apply forever.
+                    f"--timeout={XAPP_ROLLOUT_TIMEOUT}",
                 ),
             ),
         ]
@@ -595,7 +615,13 @@ def _xapps_step(
     )
 
 
-def _nori_step(plan: AddressPlan, outdir: Path, *, e2term_addr: str | None) -> Step:
+def _nori_step(
+    plan: AddressPlan,
+    outdir: Path,
+    *,
+    e2term_addr: str | None,
+    e2term_port: str = E2TERM_PORT,
+) -> Step:
     """Apply the generated NORI Deployment.
 
     Unlike the charts there is no `helm --wait` to lean on: the manifest is a
@@ -610,7 +636,7 @@ def _nori_step(plan: AddressPlan, outdir: Path, *, e2term_addr: str | None) -> S
         Command(
             argv=("kubectl", "apply", "-f", str(manifest)),
             note=(
-                f"E2 terminator {e2term_addr}"
+                f"E2 terminator {e2term_addr}:{e2term_port}"
                 if e2term_addr
                 else "E2 target UNRESOLVED — rendered with --enableE2=False"
             ),

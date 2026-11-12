@@ -101,6 +101,10 @@ def cron_interval_seconds(schedule: str) -> int | None:
 
 SUPPORTED_XAPPS = ("kpm", "ccc")
 
+#: Bucket the xApps write to when ``cluster.influx_bucket`` is not stated.
+#: Must match the bucket the InfluxDB initScripts create (48h retention).
+DEFAULT_INFLUX_BUCKET = "ran_metrics"
+
 #: Per-radio defaults.  They reproduce the reference deployment exactly.
 DEFAULT_PLMN = "00101"
 DEFAULT_TAC = 1
@@ -145,6 +149,10 @@ class Cluster:
     registry: str
     access_ip: str
     argo_node: str | None = None
+    #: Bucket the xApps write to.  Stated, not discovered: the InfluxDB install's
+    #: ``adminUser.bucket`` is the admin account's default bucket (``default``),
+    #: not the metrics bucket, and mirroring it silently sent every KPI there.
+    influx_bucket: str = "ran_metrics"
 
     @property
     def registry_host(self) -> str:
@@ -518,7 +526,9 @@ def _as_cron(value: Any, where: str) -> str:
 
 def _parse_cluster(raw: Any) -> Cluster:
     data = _require_mapping(raw, "cluster")
-    _reject_unknown(data, {"registry", "access_ip", "argo_node"}, "cluster")
+    _reject_unknown(
+        data, {"registry", "access_ip", "argo_node", "influx_bucket"}, "cluster"
+    )
     registry = _as_str(_require(data, "registry", "cluster"), "cluster.registry")
     if ":" not in registry:
         raise ConfigError(
@@ -531,10 +541,20 @@ def _parse_cluster(raw: Any) -> Cluster:
         data.get("access_ip") or registry.rsplit(":", 1)[0], "cluster.access_ip"
     )
     argo_node = data.get("argo_node")
+    # Only an ABSENT key falls back to the documented default: an explicitly
+    # empty value is a typo, and silently writing KPI to a different bucket is
+    # exactly the failure this key exists to prevent.
+    bucket_raw = data.get("influx_bucket")
+    influx_bucket = (
+        DEFAULT_INFLUX_BUCKET
+        if bucket_raw is None
+        else _as_str(bucket_raw, "cluster.influx_bucket")
+    )
     return Cluster(
         registry=registry,
         access_ip=access_ip,
         argo_node=_as_str(argo_node, "cluster.argo_node") if argo_node else None,
+        influx_bucket=influx_bucket,
     )
 
 

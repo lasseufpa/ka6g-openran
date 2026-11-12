@@ -55,3 +55,56 @@ def test_the_default_out_dir_is_already_absolute(monkeypatch, tmp_path) -> None:
     assert rc == 0
     assert seen["outdir"] == outdir_default()
     assert seen["outdir"].is_absolute()
+
+
+# --------------------------------------------------------------------------- #
+# helpers the xApp repos' own scripts call
+# --------------------------------------------------------------------------- #
+
+
+def test_registry_prints_the_configured_value(monkeypatch, capsys, tmp_path) -> None:
+    rc = cli.main(["--config", str(_write_config(tmp_path)), "registry"])
+
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "10.10.61.41:32000"
+
+
+def test_descriptor_accepts_the_image_name_and_carries_the_registry(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    """`hw-python` (the repo's own name) as well as `kpm` (the config id)."""
+    import json
+
+    monkeypatch.setattr(cli, "_try_influx", lambda sh, bucket=None: None)
+    rc = cli.main(
+        ["--config", str(_write_config(tmp_path)), "descriptor", "hw-python"]
+    )
+
+    assert rc == 0
+    document = json.loads(capsys.readouterr().out)
+    assert document["name"] == "hw-python"
+    assert document["containers"][0]["image"]["registry"] == "10.10.61.41:32000"
+
+
+def test_descriptor_names_the_enabled_xapps_when_asked_for_an_unknown_one(
+    monkeypatch, capsys, tmp_path
+) -> None:
+    monkeypatch.setattr(cli, "_try_influx", lambda sh, bucket=None: None)
+    rc = cli.main(["--config", str(_write_config(tmp_path)), "descriptor", "nope"])
+
+    assert rc == 2
+    assert "kpm (hw-python)" in capsys.readouterr().err
+
+
+def test_the_xapp_scripts_do_not_hardcode_the_registry() -> None:
+    """A site-specific IP in an xApp repo breaks every other testbed."""
+    root = Path(__file__).resolve().parents[1]
+    scripts = [
+        root / "xapps" / "kpm-python-xapp" / "update.sh",
+        root / "xapps" / "ccc-python-x-app" / "update.sh",
+    ]
+    for script in scripts:
+        text = script.read_text(encoding="utf-8")
+        assert "10.10.61.41" not in text, f"{script}: registry is hardcoded"
+        assert "testbed-env.sh" in text, f"{script}: does not source the helper"
+        assert "testbed_registry" in text, f"{script}: does not ask for the registry"

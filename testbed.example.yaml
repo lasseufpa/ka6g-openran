@@ -21,6 +21,11 @@ cluster:
   # Node that runs the Argo step pods (they pull images; pin one to avoid
   # every node pulling the same image).
   argo_node: ka6g-dev-wk01
+  # InfluxDB bucket the xApps write their metrics to (default: ran_metrics).
+  # Stated, not discovered: the influxdb2 chart's "adminUser.bucket" is the
+  # admin account's default bucket, not the metrics bucket, and mirroring it
+  # sends every KPI somewhere nothing reads.
+  influx_bucket: ran_metrics
 
 # Hardware facts, declared ONCE per node.  Instances reference a node by name.
 # Only what is genuinely per MACHINE is here.  A radio's fronthaul hardware

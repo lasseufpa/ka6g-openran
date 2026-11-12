@@ -13,6 +13,7 @@ Exit codes: 0 success, 1 a step failed, 2 invalid config, 3 preflight failed.
 from __future__ import annotations
 
 import argparse
+import json
 import shlex
 import sys
 import tempfile
@@ -85,6 +86,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="submit one extra Workflow to get a fresh verdict",
     )
     p_status.add_argument("--write", action="store_true", help="submit with dryRun=false")
+
+    # Two read-only helpers for the xApp repos' own scripts (update.sh).  They
+    # exist so a repository that builds an image does not have to hardcode this
+    # testbed's registry and InfluxDB: both are properties of the config.
+    sub.add_parser(
+        "registry", help="print cluster.registry from the config (for docker tag/push)"
+    )
+    p_desc = sub.add_parser(
+        "descriptor",
+        help="print one xApp descriptor with the registry and platform endpoints patched",
+    )
+    p_desc.add_argument("xapp", help="xApp id as written in the config (e.g. kpm, ccc)")
     return parser
 
 
@@ -119,6 +132,11 @@ def main(argv: list[str] | None = None) -> int:
             return _destroy(plan, sh, args)
         if args.command == "status":
             return _status(sh, args)
+        if args.command == "registry":
+            print(plan.testbed.cluster.registry)
+            return 0
+        if args.command == "descriptor":
+            return _descriptor(plan, sh, args.xapp)
     except (ConfigError, RenderError, StepError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -162,8 +180,10 @@ def _plan(plan, sh: Runner, *, offline: bool) -> int:
     _print_table(rows)
 
     tmp = Path(tempfile.mkdtemp(prefix="ka6g-plan-"))
-    e2term, influx = (None, None) if offline else _resolve_runtime(plan, sh)
-    rendered = render_all(plan, e2term_addr=e2term, influx=influx)
+    e2term, e2port, influx = (None, preflight.E2TERM_PORT, None) if offline else _resolve_runtime(plan, sh)
+    rendered = render_all(
+        plan, e2term_addr=e2term, e2term_port=e2port, influx=influx
+    )
     write(rendered, tmp)
 
     print(f"\nArtifacts that would be written to {outdir_default()}")
@@ -174,6 +194,7 @@ def _plan(plan, sh: Runner, *, offline: bool) -> int:
         plan,
         tmp,
         e2term_addr=e2term,
+        e2term_port=e2port,
         descriptors=rendered.get("xapps/descriptors.json"),
     )
     print("\nSteps")
@@ -187,12 +208,44 @@ def _plan(plan, sh: Runner, *, offline: bool) -> int:
 
 
 def _render(plan, sh: Runner, outdir: Path) -> int:
-    e2term, influx = _resolve_runtime(plan, sh)
-    rendered = render_all(plan, e2term_addr=e2term, influx=influx)
+    e2term, e2port, influx = _resolve_runtime(plan, sh)
+    rendered = render_all(
+        plan, e2term_addr=e2term, e2term_port=e2port, influx=influx
+    )
     written = write(rendered, outdir)
     print(f"rendered {len(written)} file(s) under {outdir}")
     for path in written:
         print(f"  {path.relative_to(outdir)}")
+    return 0
+
+
+def _descriptor(plan, sh: Runner, xapp: str) -> int:
+    """Print one xApp descriptor, patched like the deploy path patches it.
+
+    Same renderer the `xapps` step uses, so an image built and installed by hand
+    from the xApp repo lands on the same registry and reports the same InfluxDB
+    as the one the runner installs.  The alternative -- patching the JSON in
+    each repo with sed -- drifts the first time a field is renamed.
+    """
+    from .render import xapps as xapps_render
+
+    influx = _try_influx(sh, plan.testbed.cluster.influx_bucket)
+    rendered = xapps_render.render(plan, influx=influx)
+    entry = rendered.get(xapp)
+    if entry is None:
+        # The xApp repositories' own scripts know their image name
+        # ("hw-python"), not this config's shorthand id ("kpm").
+        by_name = [item for item in rendered.values() if item["name"] == xapp]
+        if len(by_name) == 1:
+            entry = by_name[0]
+    if entry is None:
+        pairs = ", ".join(f"{key} ({item['name']})" for key, item in rendered.items())
+        print(
+            f"error: no xApp {xapp!r} in this config; enabled: {pairs or 'none'}",
+            file=sys.stderr,
+        )
+        return 2
+    print(json.dumps(entry["document"], indent=2))
     return 0
 
 
@@ -201,7 +254,10 @@ def _preflight(plan, sh: Runner) -> int:
     print("Preflight (read-only)")
     rc = preflight.report(result)
     if result.e2term_addr:
-        print(f"\n  E2 terminator address (derived): {result.e2term_addr}")
+        print(
+            f"\n  E2 terminator (derived): "
+            f"{result.e2term_addr}:{result.e2term_port}"
+        )
     return 0 if rc == 0 else 3
 
 
@@ -218,11 +274,14 @@ def _apply(plan, sh: Runner, outdir: Path, args) -> int:
             )
             return 3
         e2term = result.e2term_addr
-        influx = _try_influx(sh)
+        e2port = result.e2term_port
+        influx = _try_influx(sh, plan.testbed.cluster.influx_bucket)
     else:
-        e2term, influx = _resolve_runtime(plan, sh)
+        e2term, e2port, influx = _resolve_runtime(plan, sh)
 
-    rendered = render_all(plan, e2term_addr=e2term, influx=influx)
+    rendered = render_all(
+        plan, e2term_addr=e2term, e2term_port=e2port, influx=influx
+    )
     write(rendered, outdir)
     print(f"\nrendered {len(rendered)} file(s) under {outdir}")
 
@@ -230,6 +289,7 @@ def _apply(plan, sh: Runner, outdir: Path, args) -> int:
         plan,
         outdir,
         e2term_addr=e2term,
+        e2term_port=e2port,
         descriptors=rendered.get("xapps/descriptors.json"),
     )
     for warning in deploy.warnings:
@@ -274,37 +334,30 @@ def _status(sh: Runner, args) -> int:
 
 
 def _resolve_runtime(plan, sh: Runner):
-    """E2 terminator address and InfluxDB endpoint, or (None, None) + a warning."""
+    """E2 terminator (address and port) and InfluxDB endpoint, or Nones.
+
+    Both E2 values come from the RIC Service: a reinstall moved the SCTP port
+    from 36421 to 36422 on this testbed, and the gNB would have dialled the old
+    one and never connected.
+    """
     from .observability import resolve as resolve_influx
 
-    e2term = sh.capture(
-        [
-            "kubectl",
-            "-n",
-            preflight.RIC_NAMESPACE,
-            "get",
-            "service",
-            preflight.E2TERM_SERVICE,
-            "-o",
-            "jsonpath={.spec.clusterIP}",
-        ],
-        check=False,
-    ) or None
+    e2term, e2port = preflight.resolve_e2term(sh)
     if not e2term:
         print(
             "warning: RIC E2 terminator Service not found; the gNB values will not "
             "carry the E2 address (post-render can be given OCUDU_O1_E2_ADDR)",
             file=sys.stderr,
         )
-    influx = _try_influx(sh)
-    return e2term, influx
+    influx = _try_influx(sh, plan.testbed.cluster.influx_bucket)
+    return e2term, e2port, influx
 
 
-def _try_influx(sh: Runner):
+def _try_influx(sh: Runner, bucket: str | None = None):
     from .observability import resolve as resolve_influx
 
     try:
-        return resolve_influx(sh)
+        return resolve_influx(sh, bucket=bucket)
     except ConfigError as exc:
         print(f"warning: {exc}", file=sys.stderr)
         return None

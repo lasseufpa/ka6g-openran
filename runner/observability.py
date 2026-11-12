@@ -8,10 +8,14 @@ Resolution order, first hit wins:
 
 1. ``KA6G_INFLUX_URL`` / ``_ORG`` / ``_BUCKET`` / ``_TOKEN`` environment
    variables -- explicit override for CI or a one-off experiment;
-2. the platform contract ConfigMap ``ka6g-platform`` (see :data:`PLATFORM_CM`),
+2. ``cluster.influx_bucket`` from ``testbed.yaml`` -- the bucket this scenario's
+   xApps write to.  It is stated rather than discovered on purpose: see
+   :data:`DEFAULT_BUCKET` for what happens when it is guessed;
+3. the platform contract ConfigMap ``ka6g-platform`` (see :data:`PLATFORM_CM`),
    which the installer should publish once it exists;
-3. direct inspection of the InfluxDB already running in the cluster;
-4. hard failure naming all three sources.
+4. direct inspection of the InfluxDB already running in the cluster (url, org,
+   token -- NOT the bucket);
+5. hard failure naming all of the above.
 
 The xApps consume the **in-cluster Service** URL rather than a NodePort
 hairpin: it needs no knowledge of any node IP and it is what the ONOS chart
@@ -40,6 +44,15 @@ DEFAULT_PORT = 8086
 DEFAULT_SECRET = "influxdb2-auth"
 DEFAULT_TOKEN_KEY = "admin-token"
 
+#: The bucket the xApps write to, and the one every consumer reads (descriptor
+#: templates, the xApp charts, the initScripts that create it with a 48h
+#: retention).  It is NOT discoverable from the InfluxDB install: the
+#: influxdb2 Helm chart's ``adminUser.bucket`` is the admin account's *default*
+#: bucket (``default`` on this testbed), which is a different thing.  Mirroring
+#: that value silently pointed every KPM indication at the wrong bucket while
+#: the write still succeeded, so nothing reported an error.
+DEFAULT_BUCKET = "ran_metrics"
+
 ENV = {
     "url": "KA6G_INFLUX_URL",
     "org": "KA6G_INFLUX_ORG",
@@ -65,8 +78,13 @@ class InfluxEndpoint:
         }
 
 
-def resolve(sh: Runner) -> InfluxEndpoint:
-    """Find the InfluxDB endpoint, or explain why it could not."""
+def resolve(sh: Runner, *, bucket: str | None = None) -> InfluxEndpoint:
+    """Find the InfluxDB endpoint, or explain why it could not.
+
+    ``bucket`` is the value from ``cluster.influx_bucket``.  It beats the
+    platform ConfigMap because it is this testbed's explicit statement, and it
+    is never taken from the cluster: the install only knows its admin default.
+    """
     env_hit = {key: os.environ.get(var) for key, var in ENV.items()}
     if all(env_hit.values()):
         return InfluxEndpoint(
@@ -78,21 +96,27 @@ def resolve(sh: Runner) -> InfluxEndpoint:
         )
 
     endpoint = _from_platform_configmap(sh)
-    if endpoint:
+    if endpoint and not bucket:
         return endpoint
 
-    endpoint = _from_cluster(sh)
+    endpoint = _from_cluster(sh, bucket=bucket or _cm_bucket(endpoint))
     if endpoint:
         return endpoint
 
     raise ConfigError(
         "cannot resolve the InfluxDB endpoint. Tried, in order:\n"
         f"  1. environment variables {', '.join(ENV.values())}\n"
-        f"  2. ConfigMap {PLATFORM_NAMESPACE}/{PLATFORM_CM} (platform installer contract)\n"
-        f"  3. the InfluxDB in namespace {DEFAULT_NAMESPACE!r} "
+        "  2. cluster.influx_bucket in the testbed config\n"
+        f"  3. ConfigMap {PLATFORM_NAMESPACE}/{PLATFORM_CM} (platform installer contract)\n"
+        f"  4. the InfluxDB in namespace {DEFAULT_NAMESPACE!r} "
         f"(StatefulSet {DEFAULT_STATEFULSET!r}, Secret {DEFAULT_SECRET!r})\n"
         "Deploy InfluxDB first, or set the four KA6G_INFLUX_* variables."
     )
+
+
+def _cm_bucket(endpoint: InfluxEndpoint | None) -> str | None:
+    """The platform ConfigMap's bucket, when the config did not state one."""
+    return endpoint.bucket if endpoint else None
 
 
 def _from_platform_configmap(sh: Runner) -> InfluxEndpoint | None:
@@ -119,7 +143,7 @@ def _from_platform_configmap(sh: Runner) -> InfluxEndpoint | None:
         return None
 
 
-def _from_cluster(sh: Runner) -> InfluxEndpoint | None:
+def _from_cluster(sh: Runner, *, bucket: str | None = None) -> InfluxEndpoint | None:
     service = sh.capture(
         [
             "kubectl",
@@ -156,34 +180,40 @@ def _from_cluster(sh: Runner) -> InfluxEndpoint | None:
     except Exception:  # pragma: no cover - defensive
         return None
 
-    org, bucket = _from_values(sh)
+    org = _org_from_values(sh)
     return InfluxEndpoint(
         url=f"http://{service}:{DEFAULT_PORT}",
         org=org,
-        bucket=bucket,
+        bucket=bucket or DEFAULT_BUCKET,
         token=token,
         source=f"cluster {DEFAULT_NAMESPACE}/{DEFAULT_SERVICE}",
     )
 
 
-def _from_values(sh: Runner) -> tuple[str, str]:
-    """org/bucket from the release values, with sane fallbacks."""
+def _org_from_values(sh: Runner) -> str:
+    """The organisation from the release values, with a sane fallback.
+
+    Only the org is read.  The bucket is deliberately NOT taken from
+    ``adminUser.bucket``: that is the admin account's default bucket (a bucket
+    called ``default`` on this testbed), while the xApps write to
+    :data:`DEFAULT_BUCKET`.  Reading it pointed every KPM indication at the
+    wrong bucket, and because that bucket exists the writes still succeeded, so
+    nothing reported an error.
+    """
     import yaml
 
     raw = sh.capture(
         ["helm", "-n", DEFAULT_NAMESPACE, "get", "values", DEFAULT_STATEFULSET, "-o", "yaml"],
         check=False,
     )
-    org, bucket = "lasse", "ran_metrics"
+    org = "lasse"
     if not raw:
-        return org, bucket
+        return org
     try:
         values = yaml.safe_load(raw) or {}
     except yaml.YAMLError:  # pragma: no cover - defensive
-        return org, bucket
-    org = (values.get("adminUser") or {}).get("organization") or org
-    bucket = values.get("defaultBucket") or (values.get("adminUser") or {}).get("bucket") or bucket
-    return org, bucket
+        return org
+    return (values.get("adminUser") or {}).get("organization") or org
 
 
 def _kubectl_get(sh: Runner, kind: str, name: str, namespace: str, *, output: str) -> str:

@@ -30,10 +30,46 @@ from .sh import Runner
 RIC_NAMESPACE = "ricplt"
 E2TERM_SERVICE = "service-ricplt-e2term-sctp-alpha"
 
-#: Ports the gNB dials on the E2 terminator (the Service port, not the pod's).
+#: The SCTP service port used when the Service cannot be read.  It is a
+#: FALLBACK, not the truth: a RIC reinstall can move this port (36421 -> 36422
+#: between ric-dep releases) and a gNB dialling the old one comes up with an E2
+#: agent that silently never connects.  :func:`resolve_e2term` reads the real
+#: value from the Service.
 E2TERM_PORT = "36421"
 
 IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+
+def resolve_e2term(sh: Runner) -> tuple[str | None, str]:
+    """The E2 terminator as the gNB must dial it: ClusterIP and Service port.
+
+    Both come from the Service object, for the same reason every other address
+    in this runner is derived instead of typed: the RIC is redeployed from a
+    different chart than the one this scenario was written against, and the
+    failure mode of a stale port is a gNB that starts, logs nothing useful and
+    never sends E2.
+    """
+
+    def _field(jsonpath: str) -> str | None:
+        out = sh.capture(
+            [
+                "kubectl",
+                "-n",
+                RIC_NAMESPACE,
+                "get",
+                "service",
+                E2TERM_SERVICE,
+                "-o",
+                f"jsonpath={jsonpath}",
+            ],
+            check=False,
+        )
+        out = (out or "").strip()
+        return out or None
+
+    addr = _field("{.spec.clusterIP}")
+    port = _field("{.spec.ports[0].port}") or E2TERM_PORT
+    return addr, port
 
 
 @dataclass
@@ -48,6 +84,8 @@ class Check:
 class Preflight:
     checks: list[Check] = field(default_factory=list)
     e2term_addr: str | None = None
+    #: The SCTP Service port the gNB and NORI must dial (derived, not typed).
+    e2term_port: str = E2TERM_PORT
 
     def add(self, name: str, ok: bool, detail: str = "", *, fatal: bool = True) -> None:
         self.checks.append(Check(name=name, ok=ok, detail=detail, fatal=fatal))
@@ -123,29 +161,17 @@ def run(plan: AddressPlan, sh: Runner) -> Preflight:
             f"the near-RT RIC is a prerequisite, not deployed by this runner",
         )
 
-    result.e2term_addr = sh.capture(
-        [
-            "kubectl",
-            "-n",
-            RIC_NAMESPACE,
-            "get",
-            "service",
-            E2TERM_SERVICE,
-            "-o",
-            "jsonpath={.spec.clusterIP}",
-        ],
-        check=False,
-    ) or None
+    result.e2term_addr, result.e2term_port = resolve_e2term(sh)
     result.add(
         "ric:e2term-address",
         result.e2term_addr is not None,
-        f"{RIC_NAMESPACE}/{E2TERM_SERVICE} -> {result.e2term_addr or 'not found'} "
-        f"(port {E2TERM_PORT})",
+        f"{RIC_NAMESPACE}/{E2TERM_SERVICE} -> "
+        f"{result.e2term_addr or 'not found'}:{result.e2term_port}",
     )
 
     # -- observability ---------------------------------------------------- //
     try:
-        influx = resolve_influx(sh)
+        influx = resolve_influx(sh, bucket=plan.testbed.cluster.influx_bucket)
     except Exception as exc:  # noqa: BLE001 - reported, not raised
         result.add("influx", False, str(exc).splitlines()[0])
     else:

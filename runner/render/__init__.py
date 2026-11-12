@@ -14,13 +14,18 @@ from typing import Any
 import yaml
 
 from ..addressing import AddressPlan
+from ..preflight import E2TERM_PORT
 from .topology import render_topology
 
 __all__ = ["render_all", "render_topology", "write"]
 
 
 def render_all(
-    plan: AddressPlan, *, e2term_addr: str | None = None, influx: Any = None
+    plan: AddressPlan,
+    *,
+    e2term_addr: str | None = None,
+    e2term_port: str = E2TERM_PORT,
+    influx: Any = None,
 ) -> dict[str, Any]:
     """Render every component.
 
@@ -47,7 +52,7 @@ def render_all(
         out[f"core/{core_plan.core.id}/values.yaml"] = core.render(plan, core_plan)
     for pair in plan.pairs:
         out[f"gnb/{pair.pair.gnb.id}/values.yaml"] = gnb.render(
-            plan, pair, e2term_addr=e2term_addr
+            plan, pair, e2term_addr=e2term_addr, e2term_port=e2term_port
         )
         out[f"gnb/{pair.pair.gnb.id}/nads.yaml"] = gnb.render_nads(plan, pair)
 
@@ -65,7 +70,9 @@ def render_all(
         # Plain manifest, not a chart: NORI ships as a Deployment and the E2
         # target has to be the resolved RIC Service address, not the literal
         # baked into the hand-maintained copy.
-        out["nori/deployment.yaml"] = nori.render(plan, e2term_addr=e2term_addr)
+        out["nori/deployment.yaml"] = nori.render(
+            plan, e2term_addr=e2term_addr, e2term_port=e2term_port
+        )
 
     if testbed.argo_enabled:
         out["argo/instances.json"] = argo.render_instances(plan)

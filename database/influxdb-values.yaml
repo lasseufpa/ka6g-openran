@@ -2,11 +2,37 @@ service:
   type: NodePort
   port: 8086
   targetPort: 8086
-  nodePort: 30086
+  nodePort: 32086
+
+persistence:
+  enabled: true
+  storageClass: local-path
+  accessMode: ReadWriteOnce
+  size: 10Gi
 
 adminUser:
   organization: "lasse"
   bucket: "default"
+  retention_policy: "48h"
   user: "admin"
   password: "password"
   token: "influxdbtoken"
+
+# These scripts run during first-time InfluxDB initialization, when the
+# persistent data directory is empty. Existing databases must be updated once
+# with the Influx CLI; subsequent pod restarts preserve the bucket settings.
+initScripts:
+  enabled: true
+  scripts:
+    init.sh: |+
+      #!/bin/bash
+      set -euo pipefail
+
+      for bucket in ran_metrics devices_ports; do
+        influx bucket create \
+          --host http://localhost:8086 \
+          --token "$DOCKER_INFLUXDB_INIT_ADMIN_TOKEN" \
+          --org "$DOCKER_INFLUXDB_INIT_ORG" \
+          --name "$bucket" \
+          --retention 48h
+      done

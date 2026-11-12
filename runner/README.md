@@ -49,11 +49,13 @@ Only what is genuinely site specific:
 | `cluster.registry` | Local registry the nodes pull from (`host:port`) |
 | `cluster.access_ip` | Address users reach NodePorts on. Defaults to the registry host |
 | `cluster.argo_node` | Node that runs the Argo step pods |
+| `cluster.influx_bucket` | InfluxDB bucket the xApps write to (default `ran_metrics`). Stated, not discovered — see the note below |
 | `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, optionally `ptp_iface`, and `nics` (host NIC prep, keyed by PF — below). Radio hardware is **not** here |
 | `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely |
 | `transport.namespace` / `.node` | Where it runs |
 | `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), optional `transport` (default: follow `transport.enabled`) |
-| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, and the selectors `kind` / `split` / `radio.frontend` (see below) || `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
+| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, and the selectors `kind` / `split` / `radio.frontend` (see below) |
+| `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
 | `nori` | Optional ns-3 radio: `enabled`, `namespace` (default `ran`), `node`, `command`/`args` (the scenario invocation) |
 | `argo.enabled` / `.cron` | Install the ops loop; enable the reconcile loop |
 | `argo.schedule` | How often the loop runs. Cron: `"*/10 * * * *"` (default), `"0 * * * *"`, or `@hourly` / `@every 10m` |
@@ -62,6 +64,17 @@ Only what is genuinely site specific:
 `gnbs[].core` is the only wiring you write. It decides the AMF address, the NAD
 set and the routes. A gNB never states its transport mode — it inherits its
 core's.
+
+**Why `cluster.influx_bucket` is stated and not discovered.** The InfluxDB chart
+exposes `adminUser.bucket`, but that is the admin account's *default* bucket — on
+this testbed a bucket literally called `default` — not the bucket the xApps,
+their descriptor templates and the `initScripts` use. The runner used to mirror
+it, so every xApp was handed `INFLUX_BUCKET=default`: the write succeeded (that
+bucket exists), 53 581 KPM points landed in the wrong place and nothing
+reported an error — the xApp gate reads `XAPP_HEALTH` from the pod log, which
+is bucket-agnostic. The bucket is now stated here (default `ran_metrics`), and
+`resolve()` never reads it from the release values. Override per run with
+`KA6G_INFLUX_BUCKET`.
 
 ### gNB flavours: `kind`, `split`, `radio.frontend`
 
