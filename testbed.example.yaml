@@ -39,8 +39,6 @@ nodes:
 
   ka6g-dev-wk05:
     cni_iface: eno1
-    # PTP-capable NIC (linuxptp).
-    ptp_iface: enp23s0f1np1
 
     # Host NIC preparation for commercial radio units.  Optional; when present
     # the runner deploys one privileged DaemonSet PER NIC (before the gNB) that
@@ -78,6 +76,45 @@ nodes:
         vfs:
           - { index: 0, mac: "02:00:00:42:AC:11", vlan: 564, spoofchk: false, trust: true, mtu: 9216 }
           - { index: 1, mac: "02:00:00:42:AC:11", vlan: 0,   spoofchk: false, trust: true, mtu: 9216 }
+
+        # --- PTP, on the interface it applies to -------------------------
+        # IEEE 1588 synchronisation for the radio, deployed WITH the gNB (one
+        # DaemonSet per node, before it) for the same reason the NIC prep is:
+        # an unlocked PHC gives a cell that comes up and carries nothing.
+        #
+        # Declaring `ptp` on a NIC block makes THAT interface a PTP port — the
+        # key is the interface, so there is nothing to name twice.  Two or more
+        # PTP NICs on one node become one ptp4l with one `-i` each, and the
+        # first one listed is the PHC phc2sys disciplines; the chart allows one
+        # domain/profile per node, so all of them must agree.
+        #
+        #   role                 receiver (default) = an external clock source
+        #                        drives this port; transmitter = THIS node is the
+        #                        source of time for the link (direct cable to an
+        #                        RU, no switch)
+        #   domain / transport   must match the other end of the link
+        #   offset_limit_ns      receiver only: readiness is withdrawn above it
+        #   clock_class          transmitter only: what we announce (6 = primary
+        #                        reference); the standard's "slave-only" 248
+        #                        would be refused
+        #   ntp_assist           receiver: seed the PHC from NTP (cold starts);
+        #                        transmitter: the only thing keeping the PHC on time
+        ptp:
+          role: receiver
+          domain: 24
+          transport: L2
+          profile: G.8275.x
+          offset_limit_ns: 25
+          ntp_assist: false
+        # The direct-cable lab case -- the RU follows us and nothing else on
+        # this link carries time.  Note offset_limit_ns is refused here: a
+        # transmitter has no offsetFromMaster, so readiness becomes the port
+        # state.
+        #
+        #   ptp:
+        #     role: transmitter
+        #     domain: 24
+        #     ntp_assist: true     # otherwise the PHC free-runs (warned)
 
 # -----------------------------------------------------------------------------
 # Transport network (Mininet + ONOS).  SINGLETON and OPTIONAL.

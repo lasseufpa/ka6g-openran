@@ -37,7 +37,7 @@ def render_all(
     Artifacts are keyed by component, not by namespace, so the same tree layout
     works whether one pair or ten are deployed.
     """
-    from . import argo, core, gnb, mininet, nic, nori, xapps
+    from . import argo, core, gnb, mininet, nic, nori, ptp, xapps
 
     testbed = plan.testbed
     out: dict[str, Any] = {}
@@ -62,6 +62,12 @@ def render_all(
     # radios on one machine may sit on two different NICs.
     for target in nic.targets(plan):
         out[target.artifact] = nic.render(plan, target)
+
+    # PTP synchronisation, also a precondition of the radio: the PHC must be
+    # locked before the gNB starts, or the first cell comes up on a free-running
+    # clock.  One values file per node, applied by a `ptp-<node>` step.
+    for ptp_target in ptp.targets(plan):
+        out[ptp_target.artifact] = ptp.values(ptp_target)
 
     if testbed.xapps:
         out["xapps/descriptors.json"] = xapps.render(plan, influx=influx)

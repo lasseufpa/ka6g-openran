@@ -51,7 +51,6 @@ def reference_config() -> dict[str, Any]:
             "ka6g-dev-wk00": {"cni_iface": "ens18"},
             "ka6g-dev-wk05": {
                 "cni_iface": "eno1",
-                "ptp_iface": RADIO_PF,
             },
         },
         "transport": {"enabled": True, "namespace": "tp-net", "node": "ka6g-dev-wk00"},

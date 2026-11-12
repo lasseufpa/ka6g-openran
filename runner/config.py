@@ -110,6 +110,17 @@ DEFAULT_PLMN = "00101"
 DEFAULT_TAC = 1
 DEFAULT_SLICES: tuple[int, ...] = (1, 2, 3)
 
+#: offsetFromMaster a receiver must stay within before readiness is withdrawn.
+#: 25 ns is the G.8275.x budget for a radio that has to align its own air
+#: interface.
+DEFAULT_PTP_OFFSET_LIMIT_NS = 25
+
+#: clockClass announced by a node acting as transmitter: 6 = primary reference.
+#: 248 (the ptp4l default) is the standard's "slave-only" class, and a receiver
+#: is entitled to ignore an announce that carries it, which is exactly the
+#: failure mode of a home-made clock source.
+DEFAULT_PTP_CLOCK_CLASS = 6
+
 
 @dataclass(frozen=True)
 class Plmn:
@@ -176,6 +187,25 @@ class VfSettings:
     mtu: int | None = None
 
 
+class PtpRole(StrEnum):
+    """Which end of the PTP relationship an interface is.
+
+    ``receiver`` (the default) is the normal deployment: an external clock
+    source, or a boundary clock on the fronthaul switch, drives this NIC's PHC.
+
+    ``transmitter`` makes this interface the source of time for whatever is
+    plugged into it -- the direct-cable lab case, where an O-RU on the other
+    end of a DAC is the receiver and there is no switch to carry time.
+
+    The words are IEEE 1588-2019's own (``timeTransmitter`` / ``timeReceiver``),
+    and they map one-to-one onto linuxptp's ``serverOnly`` / ``clientOnly``
+    keys, which is what the chart actually renders.
+    """
+
+    RECEIVER = "receiver"
+    TRANSMITTER = "transmitter"
+
+
 @dataclass(frozen=True)
 class NicTuning:
     """Host-side preparation of ONE PF of a node.
@@ -190,6 +220,40 @@ class NicTuning:
     ring_rx: int | None = None
     ring_tx: int | None = None
     vfs: tuple[VfSettings, ...] = ()
+    #: Present when THIS interface is a PTP synchronisation port.
+    ptp: PtpSettings | None = None
+
+
+@dataclass(frozen=True)
+class PtpSettings:
+    """IEEE 1588 synchronisation, declared on the NIC it applies to.
+
+    PTP is a property of an INTERFACE, not of the machine: each PTP-capable NIC
+    has its own PHC, and the chart runs one ``ptp4l`` with one ``-i`` per
+    interface.  So the block lives inside ``nics.<iface>`` and the interface it
+    belongs to is the key -- there is no second place to name it.
+
+    Two limits are inherited from the chart and stated rather than hidden: all
+    interfaces of a node share one domain/profile (a single ``linuxptp.cfg``),
+    and ``phc2sys`` disciplines only the PHC of the first one listed.
+    """
+
+    #: Which end of the relationship this interface is (see :class:`PtpRole`).
+    role: PtpRole = PtpRole.RECEIVER
+    #: PTP domain -- MUST match the other end of the link.
+    domain: int = 24
+    #: L2 (G.8275.1 style, the default here) or UDPv4.
+    transport: str = "L2"
+    #: dataset_comparison profile; G.8275.x is the telecom profile.
+    profile: str = "G.8275.x"
+    #: offsetFromMaster threshold in ns before readiness is withdrawn.  Receiver
+    #: only: a transmitter has no upstream clock to be offset from.
+    offset_limit_ns: int = DEFAULT_PTP_OFFSET_LIMIT_NS
+    #: Seed the PHC from NTP before starting PTP (cold starts only).
+    ntp_assist: bool = False
+    #: clockClass announced when this interface transmits.  ``None`` for a
+    #: receiver, whose class comes from the clock it follows.
+    clock_class: int | None = None
 
 
 @dataclass(frozen=True)
@@ -210,9 +274,9 @@ class NodeFacts:
     cni_iface: str
     dpdk_pci: str | None = None
     sriov_resource: str | None = None
-    ptp_iface: str | None = None
     ru_mac: str | None = None
-    #: Host-side NIC preparation, keyed by PF interface name.
+    #: Host-side NIC preparation, keyed by PF interface name.  A block may
+    #: declare NIC tuning, a PTP role, or both.
     nics: Mapping[str, NicTuning] = field(default_factory=dict)
 
 
@@ -564,13 +628,22 @@ def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
     for name, facts_raw in data.items():
         where = f"nodes.{name}"
         facts = _require_mapping(facts_raw, where)
+        # PTP used to live here (and before that, a free-standing `ptp_iface`).
+        # Both spellings now point at the NIC block, which is the only place that
+        # knows which interface the settings belong to.  Checked BEFORE the
+        # generic unknown-key rejection so the message says where to move it.
+        for retired in ("ptp", "ptp_iface"):
+            if retired in facts:
+                raise ConfigError(
+                    f"{where}.{retired}: PTP is declared on the NIC it applies "
+                    f"to -- use `{where}.nics.<interface>.ptp`"
+                )
         _reject_unknown(
             facts,
             {
                 "cni_iface",
                 "dpdk_pci",
                 "sriov_resource",
-                "ptp_iface",
                 "ru_mac",
                 "nics",
             },
@@ -592,7 +665,6 @@ def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
             cni_iface=_as_str(_require(facts, "cni_iface", where), f"{where}.cni_iface"),
             dpdk_pci=facts.get("dpdk_pci"),
             sriov_resource=facts.get("sriov_resource"),
-            ptp_iface=facts.get("ptp_iface"),
             ru_mac=facts.get("ru_mac"),
             nics=nics,
         )
@@ -604,9 +676,116 @@ def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
 MAX_RING = 16384
 
 
+def _parse_ptp(raw: Any, where: str) -> PtpSettings:
+    data = _require_mapping(raw, where)
+    _reject_unknown(
+        data,
+        {
+            "role",
+            "domain",
+            "transport",
+            "profile",
+            "offset_limit_ns",
+            "ntp_assist",
+            "clock_class",
+        },
+        where,
+    )
+
+    role = _parse_ptp_role(
+        data.get("role", PtpRole.RECEIVER.value), f"{where}.role"
+    )
+
+    domain = _as_int(data.get("domain", 24), f"{where}.domain")
+    if not 0 <= domain <= 127:
+        raise ConfigError(f"{where}.domain: {domain} is out of range (0..127)")
+
+    transport = _as_str(
+        data.get("transport", "L2"), f"{where}.transport"
+    ).upper()
+    if transport not in {"L2", "UDPV4", "UDPV6"}:
+        raise ConfigError(
+            f"{where}.transport: {transport!r} is not one of L2, UDPv4, UDPv6"
+        )
+    # The chart renders this verbatim into linuxptp.cfg, which spells them
+    # L2/UDPv4/UDPv6 -- keep the canonical spelling there.
+    transport = {"L2": "L2", "UDPV4": "UDPv4", "UDPV6": "UDPv6"}[transport]
+
+    # offsetFromMaster is what the chart's readiness probe watches, and only a
+    # receiver ever has one.  Refusing it on a transmitter keeps a knob that
+    # would be silently ignored out of a config that otherwise says what it
+    # means.
+    if role is PtpRole.TRANSMITTER and "offset_limit_ns" in data:
+        raise ConfigError(
+            f"{where}.offset_limit_ns: only a receiver has an offsetFromMaster; "
+            f"drop it for `role: transmitter` (readiness becomes the port state)"
+        )
+    offset = _as_int(
+        data.get("offset_limit_ns", DEFAULT_PTP_OFFSET_LIMIT_NS),
+        f"{where}.offset_limit_ns",
+    )
+    if offset <= 0:
+        raise ConfigError(
+            f"{where}.offset_limit_ns: {offset} must be > 0 (it is a threshold,"
+            f" and a readiness probe fails on it)"
+        )
+
+    ntp_assist = data.get("ntp_assist", False)
+    if not isinstance(ntp_assist, bool):
+        raise ConfigError(f"{where}.ntp_assist: expected true or false")
+
+    # clockClass is a property of the clock we ANNOUNCE, so it belongs to the
+    # transmitting side only.  6 = primary reference; 248 is the standard's
+    # "slave-only" class and a receiver is entitled to ignore an announce that
+    # carries it.
+    if role is PtpRole.RECEIVER:
+        if "clock_class" in data:
+            raise ConfigError(
+                f"{where}.clock_class: a receiver announces nothing about "
+                f"itself; drop it or set `role: transmitter`"
+            )
+        clock_class = None
+    else:
+        clock_class = _as_int(
+            data.get("clock_class", DEFAULT_PTP_CLOCK_CLASS),
+            f"{where}.clock_class",
+        )
+        if not 0 <= clock_class <= 127:
+            raise ConfigError(
+                f"{where}.clock_class: {clock_class} is not a class a receiver "
+                f"would follow as a clock source (0..127 only; 248 is the "
+                f"standard's 'slave-only' class, and a receiver may ignore an "
+                f"announce that carries it)"
+            )
+
+    return PtpSettings(
+        role=role,
+        domain=domain,
+        transport=transport,
+        profile=_as_str(data.get("profile", "G.8275.x"), f"{where}.profile"),
+        offset_limit_ns=offset,
+        ntp_assist=ntp_assist,
+        clock_class=clock_class,
+    )
+
+
+def _parse_ptp_role(raw: Any, where: str) -> PtpRole:
+    value = _as_str(raw, where).strip().lower()
+    try:
+        return PtpRole(value)
+    except ValueError:
+        raise ConfigError(
+            f"{where}: {raw!r} is not one of receiver, transmitter "
+            f"(`transmitter` makes this node the source of time for the link)"
+        ) from None
+
+
 def _parse_nic(raw: Any, where: str) -> NicTuning:
     data = _require_mapping(raw, where)
-    _reject_unknown(data, {"ring", "vfs"}, where)
+    _reject_unknown(data, {"ring", "vfs", "ptp"}, where)
+    ptp = data.get("ptp")
+    if ptp is not None:
+        ptp = _parse_ptp(ptp, f"{where}.ptp")
     ring = _require_mapping(data.get("ring") or {}, f"{where}.ring")
     _reject_unknown(ring, {"rx", "tx"}, f"{where}.ring")
 
@@ -676,6 +855,7 @@ def _parse_nic(raw: Any, where: str) -> NicTuning:
         ring_rx=_ring("rx"),
         ring_tx=_ring("tx"),
         vfs=tuple(vfs),
+        ptp=ptp,
     )
 
 
@@ -909,6 +1089,56 @@ def _validate(testbed: Testbed) -> list[str]:
             warnings.append(
                 f"nodes.{name}.nics: declared but no gNB runs on {name}; the "
                 f"DaemonSet will still be deployed there"
+            )
+
+        # PTP interfaces are the NIC blocks that declare it; the interface is the
+        # key, so there is nothing else to resolve.
+        ptp_ifaces = [pf for pf, nic in facts.nics.items() if nic.ptp]
+        if not ptp_ifaces:
+            continue
+        # PTP exists to lock the radio's clock, so the same reasoning applies as
+        # for the NIC block: a node with no gNB gets a warning, not silence.
+        if name not in gnb_nodes:
+            warnings.append(
+                f"nodes.{name}.nics[].ptp: declared but no gNB runs on {name}; "
+                f"the synchroniser will still be deployed there"
+            )
+        if facts.cni_iface in ptp_ifaces:
+            errors.append(
+                f"nodes.{name}.nics.{facts.cni_iface}.ptp: that is the management "
+                f"NIC (`cni_iface`); PTP must run on the synchronisation NIC"
+            )
+        # One release -> one linuxptp.cfg -> one domain/profile/role for every
+        # port.  Two NICs asking for different ones cannot both be honoured.
+        first = facts.nics[ptp_ifaces[0]].ptp
+        for pf in ptp_ifaces[1:]:
+            other = facts.nics[pf].ptp
+            for field_name in ("role", "domain", "transport", "profile", "clock_class"):
+                if getattr(other, field_name) != getattr(first, field_name):
+                    errors.append(
+                        f"nodes.{name}.nics.{pf}.ptp.{field_name}: "
+                        f"{getattr(other, field_name)!r} differs from "
+                        f"{ptp_ifaces[0]} ({getattr(first, field_name)!r}); one "
+                        f"node runs a single PTP configuration for all its "
+                        f"interfaces"
+                    )
+        if len(ptp_ifaces) > 1 and first.role is PtpRole.RECEIVER:
+            # Chart behaviour, not a preference: phc2sys disciplines one PHC.
+            # A transmitting node does not run the receiver-direction phc2sys at
+            # all, so the caveat does not apply there.
+            warnings.append(
+                f"nodes.{name}: {len(ptp_ifaces)} PTP interfaces "
+                f"({', '.join(ptp_ifaces)}) share domain {first.domain}; "
+                f"phc2sys will discipline only the first ({ptp_ifaces[0]})"
+            )
+        if first.role is PtpRole.TRANSMITTER and not first.ntp_assist:
+            # A transmitter with a free-running oscillator is worse than none:
+            # the RU locks onto it and then follows the drift.
+            warnings.append(
+                f"nodes.{name}.nics.{ptp_ifaces[0]}.ptp: role transmitter with "
+                f"no time source -- the PHC free-runs, so the RU would lock to "
+                f"a drifting clock; set `ntp_assist: true` (or discipline the "
+                f"PHC externally) before trusting it"
             )
 
     # Radio hardware that two radios on one node would fight over.  A shared VF

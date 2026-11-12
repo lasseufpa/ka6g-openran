@@ -26,9 +26,10 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .addressing import AddressPlan
+from .config import PtpRole
 from .errors import ConfigError, StepError
 from .preflight import E2TERM_PORT
-from .render import nic
+from .render import nic, ptp
 from .render.gnb import profile as gnb_profile_for
 from .sh import Runner
 
@@ -60,6 +61,39 @@ ONOS_TIMEOUT = "10m"
 #: `kubectl rollout status` for an xApp.  Short on purpose: a pod that cannot
 #: pull its image is not going to recover by waiting.
 XAPP_ROLLOUT_TIMEOUT = "300s"
+
+#: The ptp4l container inside the PTP pod, named ``<chart>-ptp4l`` by the chart.
+#: Named explicitly because the pod has a second container and `kubectl exec`
+#: refuses to guess.
+PTP4L_CONTAINER = "linuxptp-ptp4l"
+
+#: Asks ptp4l (over its unix socket) what state its port is in, until it says
+#: MASTER.  A transmitting node announces itself within a few announce
+#: intervals, so 30 s is generous; the point is to fail loudly if the NIC never
+#: took the role (an interface without a usable PHC stays LISTENING/FAULTY).
+#: ``MASTER`` here is the management data set's own spelling of the state, not
+#: our vocabulary for the role.  ``$1`` is the domain -- pmc defaults to 0 and
+#: ptp4l ignores a query for another domain, which looks exactly like "no reply".
+_TRANSMITTER_QUERY = """
+d=$1; shift
+query() { pmc -u -b 0 -d "$d" -i "$1" 'GET PORT_DATA_SET' 2>/dev/null; }
+check() {
+  for iface in "$@"; do
+    query "$iface" | grep -Eq 'portState[[:space:]]+MASTER' || return 1
+  done
+}
+i=0
+while [ "$i" -lt 30 ]; do
+  if check "$@"; then
+    for iface in "$@"; do query "$iface"; done
+    exit 0
+  fi
+  i=$((i + 1)); sleep 1
+done
+echo "ptp4l did not reach MASTER on $* within 30s; port state follows:" >&2
+for iface in "$@"; do query "$iface" >&2 || true; done
+exit 1
+"""
 
 
 @dataclass(frozen=True)
@@ -133,6 +167,9 @@ def build_deploy(
         steps.append(_core_step(core_plan, outdir))
     # Before the radios: the VF MAC/VLAN must exist before the gNB binds the VF.
     steps.extend(_nic_steps(plan, outdir))
+    # Then the clock: an unlocked PHC gives a cell that comes up and carries
+    # nothing, which looks like a fronthaul fault.
+    steps.extend(_ptp_steps(plan, outdir))
     for pair in plan.pairs:
         steps.append(
             _gnb_step(pair, outdir, e2term_addr=e2term_addr, e2term_port=e2term_port)
@@ -245,6 +282,28 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
                         ),
                         ignore_failure=True,
                         note="NAD cleanup: a stale NAD makes a later pod attach to an old IP",
+                    ),
+                ),
+            )
+        )
+
+    # PTP goes with the radio it synchronises: removed after the gNB, before the
+    # NIC prep that the gNB needed first.
+    for target in reversed(list(ptp.targets(plan))):
+        steps.append(
+            Step(
+                name=target.name,
+                title=f"PTP {target.interface_list} on {target.node}: uninstall",
+                commands=(
+                    Command(
+                        argv=(
+                            "helm",
+                            "uninstall",
+                            target.name,
+                            "-n",
+                            ptp.PTP_NAMESPACE,
+                        ),
+                        ignore_failure=True,
                     ),
                 ),
             )
@@ -459,6 +518,102 @@ def _nic_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
                         note="waits for the readiness marker: the NIC actually reached the state",
                     ),
                 ),
+            )
+        )
+    return steps
+
+
+def _ptp_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
+    """One step per node that declares a ``ptp`` block.
+
+    `rollout status` is the point of the step, exactly as for the NIC prep: the
+    chart's readiness probe withdraws when offsetFromMaster exceeds the
+    configured limit, so a node whose PTP never locks fails here — before the
+    gNB starts and produces a cell on a free-running clock.
+
+    A transmitter has no offsetFromMaster to watch -- the chart's probes only
+    measure the receiving side -- so for that role the step asserts the thing
+    that actually matters instead: the port reached MASTER state, i.e. this node
+    is really the clock source the RU will lock to.
+    """
+    steps: list[Step] = []
+    for target in ptp.targets(plan):
+        settings = target.settings
+        transmits = settings.role is PtpRole.TRANSMITTER
+        if transmits:
+            role_label = f", transmitter (clockClass {settings.clock_class})"
+            readiness = "readiness = port reached MASTER state"
+        else:
+            role_label = ""
+            readiness = "readiness = offsetFromMaster within the limit"
+        commands = [
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    target.name,
+                    f"./{GNB_CHART_SUBDIR}/linuxptp",
+                    "-n",
+                    ptp.PTP_NAMESPACE,
+                    "--create-namespace",
+                    # The site layer we already maintained by hand, then
+                    # the generated per-node layer on top of it.
+                    "-f",
+                    "../linuxptp/values.yaml",
+                    "-f",
+                    str(outdir / target.artifact),
+                    "--wait",
+                    "--timeout",
+                    HELM_TIMEOUT,
+                ),
+                cwd=GNB_DIR,
+                note="chart is vendored with the gNB chart",
+            ),
+            Command(
+                argv=(
+                    "kubectl",
+                    "-n",
+                    ptp.PTP_NAMESPACE,
+                    "rollout",
+                    "status",
+                    f"daemonset/{target.name}",
+                    "--timeout=300s",
+                ),
+                note=readiness,
+            ),
+        ]
+        if transmits:
+            commands.append(
+                Command(
+                    argv=(
+                        "kubectl",
+                        "-n",
+                        ptp.PTP_NAMESPACE,
+                        "exec",
+                        f"daemonset/{target.name}",
+                        "-c",
+                        PTP4L_CONTAINER,
+                        "--",
+                        "sh",
+                        "-c",
+                        _TRANSMITTER_QUERY,
+                        "sh",
+                        str(settings.domain),
+                        *target.interfaces,
+                    ),
+                    note="pmc: every PTP interface reports portState MASTER",
+                )
+            )
+        steps.append(
+            Step(
+                name=target.name,
+                title=(
+                    f"PTP on {target.node}: {target.interface_list} "
+                    f"(domain {settings.domain}, {settings.transport}"
+                    f"{role_label}) -> {ptp.PTP_NAMESPACE}"
+                ),
+                commands=tuple(commands),
             )
         )
     return steps

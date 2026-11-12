@@ -50,7 +50,8 @@ Only what is genuinely site specific:
 | `cluster.access_ip` | Address users reach NodePorts on. Defaults to the registry host |
 | `cluster.argo_node` | Node that runs the Argo step pods |
 | `cluster.influx_bucket` | InfluxDB bucket the xApps write to (default `ran_metrics`). Stated, not discovered — see the note below |
-| `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, optionally `ptp_iface`, and `nics` (host NIC prep, keyed by PF — below). Radio hardware is **not** here |
+| `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, and `nics` (host NIC prep and PTP, keyed by PF — below). Radio hardware is **not** here |
+| `nodes.<name>.nics.<iface>.ptp` | Makes **that interface** a PTP port: `role`, `domain`, `transport`, `profile`, `clock_class` (transmitter only), `offset_limit_ns` (receiver only), `ntp_assist`. Deployed as a `ptp-<node>` step before the gNB (below) |
 | `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely |
 | `transport.namespace` / `.node` | Where it runs |
 | `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), optional `transport` (default: follow `transport.enabled`) |
@@ -274,6 +275,99 @@ needs `vlan: 564` here. Both on one interface is QinQ, which the radio drops.
 
 The image is the testbed's own tooling image (`ka6g-ops`, which carries bash,
 `iproute2` and `ethtool`), pulled from `cluster.registry`.
+
+### PTP synchronisation (`nodes.<name>.nics.<iface>.ptp`)
+
+An OCUDU cell needs the host's PHC aligned with the network's source of time
+*before* the radio starts. On a free-running clock the cell comes up and carries
+nothing, which reads exactly like a fronthaul fault — so this is a deploy step,
+not a hand-run command:
+
+```yaml
+nodes:
+  ka6g-dev-wk05:
+    cni_iface: eno1
+    nics:
+      enp23s0f1np1:                # this NIC carries the fronthaul ...
+        ring: { rx: 8160, tx: 8160 }
+        vfs: [ ... ]
+        ptp:                       # ... and it is the PTP port
+          role: receiver           # receiver (default) | transmitter
+          domain: 24               # MUST match the other end of the link
+          transport: L2            # L2 | UDPv4 | UDPv6
+          profile: G.8275.x        # dataset_comparison
+          offset_limit_ns: 25      # receiver only: readiness is withdrawn above it
+          ntp_assist: false        # seed the PHC from NTP on a cold start
+```
+
+PTP belongs to the **interface**, not the machine: each PTP-capable NIC has its
+own PHC, and declaring `ptp` on a NIC block makes that interface a PTP port —
+the interface name is the key, so there is no second place to keep in sync
+(there used to be a free-standing `ptp_iface`, and it is now rejected with a
+message pointing here).
+> A block may declare only `ptp` and no ring/VF tuning: that interface then gets
+> no NIC-prep DaemonSet, because there is nothing to converge on it.
+
+#### `role: transmitter` — the node is the source of time
+
+The default (`receiver`) assumes something upstream drives this port. When the
+RU is cabled **directly** to the NIC there is nothing upstream, so the node has
+to be the time source:
+
+```yaml
+        ptp:
+          role: transmitter
+          domain: 24               # same as the RU's PTP client
+          ntp_assist: true         # or the PHC free-runs (warned at load)
+          clock_class: 6           # omitted = 6; 248 is refused
+```
+
+The two words are IEEE 1588-2019's (`timeTransmitter` / `timeReceiver`) and map
+one-to-one onto linuxptp's `serverOnly` / `clientOnly`. What changes, and why:
+
+| knob | receiver | transmitter |
+| --- | --- | --- |
+| `serverOnly` / `clientOnly` | `0` / `0` | **`1` / `0`** — never accept an announce, always send one |
+| `clockClass` | from the clock we follow | announced by us; `6` (primary reference) by default, and `248` is refused because it is the standard's *slave-only* class — a receiver is entitled to ignore an announce that carries it |
+| probes | on: they watch `/var/run/ptp4l.health` + `phc2sys`'s rms | **off**: a transmitter has no `offsetFromMaster`, and the `phc2sys` container idles in `-w` (its rms watcher would restart it in a loop and the pod would never be Ready) |
+| step gate | `rollout status` = offset within the limit | `rollout status` **plus** `pmc … 'GET PORT_DATA_SET'` until every interface reports `portState MASTER` |
+
+Two honest limits of doing the transmitting role through this chart:
+
+* **`phc2sys` stays in the receiving direction.** Its entrypoint hardcodes
+  `phc2sys -s <iface> -c CLOCK_REALTIME`, so as a transmitter it does nothing at
+  all (hence the probes are off). The PHC is therefore *stepped* once from NTP
+  when `ntp_assist` is on and then free-runs: fine for a lab where a few ppm of
+  drift is irrelevant, not a substitute for `ts2phc` + a GNSS/1PPS reference
+  (`config.ts2phc.enabled` in the chart) or an external source of time.
+* **`ptp_dst_mac` is not rendered.** The chart's default is the classic
+  `01:1B:19:00:00:00`; G.8275.1 receivers often expect `01:80:C2:00:00:0E`. On a
+  direct cable both are deliverable (no bridge drops the non-forwardable
+  group), but both ends must agree — set it in the site layer
+  (`ran-helm-charts/linuxptp/values.yaml`, key `config.ptp_dst_mac`) to match
+  the RU.
+
+What the runner does with either role: renders `ptp/<node>/values.yaml` and
+runs a `ptp-<node>` step **between the NIC prep and the gNB** —
+`helm upgrade --install` of the chart vendored with the gNB chart
+(`ocudu_helm/charts/linuxptp`) into namespace `linuxptp`, over the site layer
+`ran-helm-charts/linuxptp/values.yaml`, then `rollout status`. Note the values
+path: the protocol knobs go **directly** under `config` (`config.domainNumber`),
+which is what `templates/configmap.yml` reads; a nested `config.config.*` renders
+and deploys but is silently ignored.
+
+| decision | why |
+| --- | --- |
+| one release per node (`ptp-<node>`) | the chart builds one `linuxptp.cfg` per pod, and the per-node name also makes `rollout status` fail on the node that did not lock |
+| only per-node/per-site knobs are rendered | probes, resources, image and `ts2phc` stay in the chart, so this does not become a second diverging copy of it |
+| several PTP NICs = one release, one `-i` each | that is the chart's own model — and it means **one domain/profile/role per node** (refused at load time if two NICs disagree) and that `phc2sys` disciplines only the **first** interface's PHC (warned, receiver only) |
+| the management NIC cannot be a PTP port | `cni_iface` is a typo magnet, and it would lock the wrong clock |
+| `offset_limit_ns` is refused on a transmitter | it would be silently ignored: there is no upstream clock to be offset from |
+
+Migration note: if the node still runs the hand-installed release named `ptp4l`
+in `linuxptp`, remove it (`helm uninstall ptp4l -n linuxptp`) — two `ptp4l`
+instances on one NIC fight over the PHC. `runner destroy` uninstalls the
+runner-managed `ptp-<node>` releases, after the gNB it synchronised.
 
 ## Derived plan, per pair ordinal *i*
 

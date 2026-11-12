@@ -108,6 +108,11 @@ def targets(plan: AddressPlan) -> Iterator[NicTarget]:
         if not gnbs:  # pragma: no cover - config validation warns, not errors
             continue
         for pf, nic in node.nics.items():
+            if nic.ring_rx is None and nic.ring_tx is None and not nic.vfs:
+                # A block may declare only a PTP role: nothing to prepare here,
+                # and a DaemonSet that writes nothing is just another pod to
+                # keep alive.  The PTP step owns that interface.
+                continue
             owner = next((g for g in gnbs if g.radio.pf == pf), gnbs[0])
             yield NicTarget(
                 node=node_name, pf=pf, nic=nic, namespace=owner.namespace
