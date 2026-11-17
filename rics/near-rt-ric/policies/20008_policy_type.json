@@ -1,0 +1,74 @@
+{
+  "name": "tsapolicy",
+  "description": "Test policy",
+  "policy_type_id": 20008,
+  "create_schema": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["threshold"],
+    "properties": {
+      "threshold": {
+        "type": "integer",
+        "default": 0
+      }
+    }
+  },
+  "downstream_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "policy_type_id",
+      "policy_instance_id",
+      "operation"
+    ],
+    "properties": {
+      "policy_type_id": {
+        "type": "integer",
+        "enum": [20008]
+      },
+      "policy_instance_id": {
+        "type": "string"
+      },
+      "operation": {
+        "type": "string",
+        "enum": ["CREATE", "UPDATE", "DELETE"]
+      },
+      "payload": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "threshold": {
+            "type": "integer"
+          }
+        }
+      }
+    }
+  },
+  "notify_schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "policy_type_id",
+      "policy_instance_id",
+      "handler_id",
+      "status"
+    ],
+    "properties": {
+      "policy_type_id": {
+        "type": "integer",
+        "enum": [20008]
+      },
+      "policy_instance_id": {
+        "type": "string"
+      },
+      "handler_id": {
+        "type": "string"
+      },
+      "status": {
+        "type": "string",
+        "enum": ["OK", "ERROR", "DELETED"]
+      }
+    }
+  }
+}

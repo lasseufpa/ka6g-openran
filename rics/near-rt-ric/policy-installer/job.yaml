@@ -1,0 +1,89 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ka6g-a1-policy-types
+  namespace: ricplt
+  labels:
+    app.kubernetes.io/name: a1-policy-types
+    app.kubernetes.io/part-of: ka6g-testbed
+spec:
+  backoffLimit: 4
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: a1-policy-types
+        app.kubernetes.io/part-of: ka6g-testbed
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: installer
+          image: python:3.12-alpine
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: A1_MEDIATOR_HOST
+              value: service-ricplt-a1mediator-http.ricplt.svc.cluster.local
+            - name: A1_MEDIATOR_PORT
+              value: "10000"
+            - name: POLICY_DIRECTORY
+              value: /policies
+          command:
+            - python3
+            - -c
+            - |
+              import json
+              import os
+              import sys
+              import time
+              import urllib.error
+              import urllib.request
+
+              host = os.environ["A1_MEDIATOR_HOST"]
+              port = os.environ["A1_MEDIATOR_PORT"]
+              directory = os.environ["POLICY_DIRECTORY"]
+              health_url = f"http://{host}:{port}/A1-P/v2/healthcheck"
+
+              def request(url, payload=None):
+                  body = None if payload is None else json.dumps(payload).encode()
+                  headers = {} if payload is None else {"Content-Type": "application/json"}
+                  method = "GET" if payload is None else "PUT"
+                  return urllib.request.urlopen(
+                      urllib.request.Request(url, data=body, headers=headers, method=method),
+                      timeout=5,
+                  )
+
+              for _ in range(60):
+                  try:
+                      with request(health_url) as response:
+                          if response.status == 200:
+                              break
+                  except (urllib.error.URLError, TimeoutError):
+                      pass
+                  time.sleep(5)
+              else:
+                  print(f"A1 Mediator did not become ready: {health_url}", file=sys.stderr)
+                  sys.exit(1)
+
+              for filename in sorted(os.listdir(directory)):
+                  if not filename.endswith(".json"):
+                      continue
+                  with open(os.path.join(directory, filename), encoding="utf-8") as policy_file:
+                      policy = json.load(policy_file)
+                  policy_type_id = policy["policy_type_id"]
+                  policy_url = (
+                      f"http://{host}:{port}/A1-P/v2/policytypes/{policy_type_id}"
+                  )
+                  with request(policy_url, policy) as response:
+                      if response.status not in (200, 201, 202, 204):
+                          raise RuntimeError(
+                              f"PUT {policy_url} returned HTTP {response.status}"
+                          )
+                  print(f"Installed {filename} as policy type {policy_type_id}")
+          volumeMounts:
+            - name: policy-types
+              mountPath: /policies
+              readOnly: true
+      volumes:
+        - name: policy-types
+          configMap:
+            name: ka6g-a1-policy-types

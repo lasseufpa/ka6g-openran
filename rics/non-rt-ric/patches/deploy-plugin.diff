@@ -1,0 +1,13 @@
+diff --git a/kubernetes/helm/plugins/deploy/deploy.sh b/kubernetes/helm/plugins/deploy/deploy.sh
+index 08ced6e87..6111db3f9 100755
+--- a/kubernetes/helm/plugins/deploy/deploy.sh
++++ b/kubernetes/helm/plugins/deploy/deploy.sh
+@@ -306,7 +306,7 @@ deploy() {
+         SUBCHART_ENABLED=$(cat $SUBCHART_OVERRIDES | grep -c "^enabled: true")
+       fi
+       if [ "${subchart}" = "strimzi" ] || [ "${subchart}" = "cassandra" ] || [ "${subchart}" = "mariadb-galera" ] || [ "${subchart}" = "postgres" ]; then
+-        SUBCHART_ENABLED=0
++        continue
+       fi
+       # Deploy the others
+       if [ $SUBCHART_ENABLED -eq 1 ]; then

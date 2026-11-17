@@ -1,0 +1,239 @@
+diff --git a/scripts/sub-scripts/clean-up.sh b/scripts/sub-scripts/clean-up.sh
+index 49aead2..b573e74 100755
+--- a/scripts/sub-scripts/clean-up.sh
++++ b/scripts/sub-scripts/clean-up.sh
+@@ -24,10 +24,15 @@
+ # 
+ ###
+ 
+-kubectl delete pv --all
+-# Delete storage class for smo
+-kubectl delete -f packages/pre-configuration/smo-sc.yaml
+-# Delete the openebs installation
+-helm delete openebs -n openebs
++DELETE_SHARED_STORAGE=${DELETE_SHARED_STORAGE:-false}
++
++if [[ "$DELETE_SHARED_STORAGE" == "true" ]]; then
++	# Delete storage class and OpenEBS only when explicitly requested.
++	kubectl delete -f packages/pre-configuration/smo-sc.yaml
++	helm delete openebs -n openebs
++else
++	echo "Skipping shared storage cleanup. Set DELETE_SHARED_STORAGE=true to delete OpenEBS and smo-sc resources."
++fi
++
+ # Delete the volume storage directories
+-sudo rm -rf /dockerdata-nfs/* /dockerdata/*
++# sudo rm -rf /dockerdata-nfs/* /dockerdata/*
+diff --git a/scripts/sub-scripts/install-nonrtric.sh b/scripts/sub-scripts/install-nonrtric.sh
+index 1a7445c..4161d2e 100755
+--- a/scripts/sub-scripts/install-nonrtric.sh
++++ b/scripts/sub-scripts/install-nonrtric.sh
+@@ -24,14 +24,23 @@
+ ###
+ 
+ kubectl create namespace nonrtric
++
++kubectl label namespace nonrtric workload-type=smo # for node binding
++
+ echo  '### Installing ORAN NONRTRIC part ###'
+ 
+ OVERRIDEYAML=$1
+ 
+ HELM_REPO=$2
++NONRTRIC_CHART_REPO="$HELM_REPO"
++
++if ! helm show chart "$HELM_REPO"/nonrtric > /dev/null 2>&1; then
++    echo "Warning: chart '$HELM_REPO/nonrtric' not found. Falling back to 'oran-release/nonrtric'."
++    NONRTRIC_CHART_REPO="oran-release"
++fi
+ 
+-echo "Installing NONRTRIC from HELM Repo : $HELM_REPO"
+-helm upgrade --install oran-nonrtric "$HELM_REPO"/nonrtric --namespace nonrtric -f "$OVERRIDEYAML" --set nonrtric.persistence.mountPath="/dockerdata-nfs/deployment-$3"
++echo "Installing NONRTRIC from HELM Repo : $NONRTRIC_CHART_REPO"
++helm upgrade --install oran-nonrtric "$NONRTRIC_CHART_REPO"/nonrtric --namespace nonrtric -f "$OVERRIDEYAML" --set nonrtric.persistence.mountPath="/dockerdata-nfs/deployment-$3"
+ 
+ check_for_secrets() {
+     try=0
+@@ -71,4 +80,4 @@ fi
+ 
+ # Wait for the Kong deployment to be ready
+ echo "Waiting for the Kong deployment to be ready..."
+-kubectl wait --for=condition=available deployment/oran-nonrtric-kong -n nonrtric --timeout=15m
+\ No newline at end of file
++kubectl wait --for=condition=available deployment/oran-nonrtric-kong -n nonrtric --timeout=15m
+diff --git a/scripts/sub-scripts/install-onap.sh b/scripts/sub-scripts/install-onap.sh
+index 3f27fdf..7aa6069 100755
+--- a/scripts/sub-scripts/install-onap.sh
++++ b/scripts/sub-scripts/install-onap.sh
+@@ -30,6 +30,7 @@ cd $SCRIPT_PATH
+ 
+ OVERRIDEYAML=$1
+ HELM_REPO=$2
++STRIMZI_OPERATOR_VERSION=${STRIMZI_OPERATOR_VERSION:-0.45.1}
+ 
+ INSTALL_STRIMZI=$(cat $OVERRIDEYAML | yq e '.strimzi.enabled' -)
+ if [ $? -ne 0 ] || [ -z "$INSTALL_STRIMZI"  ]; then
+@@ -43,10 +44,16 @@ if [ "$INSTALL_STRIMZI" == "true" ]; then
+     STRIMZI_HELM_REPO="strimzi"
+   fi
+ 
+-  echo "### Installing Strimzi Kafka Operator (From Helm repo $STRIMZI_HELM_REPO) ###"
+-  helm upgrade --install strimzi-kafka-operator "$STRIMZI_HELM_REPO"/strimzi-kafka-operator --namespace strimzi-system --version 0.45.0 --set watchAnyNamespace=true --create-namespace &
++  echo "### Installing Strimzi Kafka Operator version $STRIMZI_OPERATOR_VERSION (From Helm repo $STRIMZI_HELM_REPO) ###"
++
++  kubectl create namespace strimzi-system
++
++  helm upgrade --install strimzi-kafka-operator "$STRIMZI_HELM_REPO"/strimzi-kafka-operator --namespace strimzi-system --version "$STRIMZI_OPERATOR_VERSION" --set watchAnyNamespace=true &
+ fi
+ 
+ kubectl create namespace onap
++
++kubectl label namespace onap workload-type=smo # for node binding
++
+ echo "### Installing ONAP part (From Helm repo $HELM_REPO) ###"
+-helm deploy --debug onap "$HELM_REPO"/onap --namespace onap -f $1 --create-namespace
+\ No newline at end of file
++helm deploy --debug onap "$HELM_REPO"/onap --namespace onap -f $1
+diff --git a/scripts/sub-scripts/install-smo.sh b/scripts/sub-scripts/install-smo.sh
+index f84731c..20e86ba 100755
+--- a/scripts/sub-scripts/install-smo.sh
++++ b/scripts/sub-scripts/install-smo.sh
+@@ -19,6 +19,8 @@
+ echo  '### Installing ORAN SMO part ###'
+ kubectl create namespace smo
+ 
++kubectl label namespace smo workload-type=smo # for node binding
++
+ OVERRIDEYAML=$1
+ HELM_REPO=$2
+ 
+diff --git a/scripts/sub-scripts/preconfigure-smo.sh b/scripts/sub-scripts/preconfigure-smo.sh
+index ac6cbb7..eb82ce9 100755
+--- a/scripts/sub-scripts/preconfigure-smo.sh
++++ b/scripts/sub-scripts/preconfigure-smo.sh
+@@ -26,10 +26,21 @@ if ! command -v jq > /dev/null 2>&1; then
+ fi
+ 
+ OVERRIDEYAML=$1
+-NEXUS_PROXY_DOCKER_IO_REPO="nexus3.o-ran-sc.org:10001"
++NEXUS_PROXY_DOCKER_IO_REPO="docker.io"
+ 
+ # OpenEBS installation
+-helm upgrade --install openebs --namespace openebs openebs/openebs --version 4.3.0 --create-namespace --set engines.replicated.mayastor.enabled=false --set engines.local.lvm.enabled=false --set engines.local.zfs.enabled=false --set loki.enabled=false --set alloy.enabled=false --set global.imageRegistry=$NEXUS_PROXY_DOCKER_IO_REPO --set preUpgradeHook.image.registry=$NEXUS_PROXY_DOCKER_IO_REPO --set preUpgradeHook.image.repo=bitnamilegacy/kubectl &
++
++kubectl create ns openebs
++
++helm upgrade --install openebs --namespace openebs openebs/openebs --version 4.3.0 \
++ --set engines.replicated.mayastor.enabled=false \
++ --set engines.local.lvm.enabled=false \
++ --set engines.local.zfs.enabled=false \
++ --set loki.enabled=false \
++ --set alloy.enabled=false \
++ --set global.imageRegistry=$NEXUS_PROXY_DOCKER_IO_REPO \
++ --set preUpgradeHook.image.registry=$NEXUS_PROXY_DOCKER_IO_REPO \
++ --set preUpgradeHook.image.repo=bitnamilegacy/kubectl &
+ 
+ # Create storage class for smo
+ kubectl apply -f ../packages/pre-configuration/smo-sc.yaml
+diff --git a/scripts/sub-scripts/uninstall-cicd.sh b/scripts/sub-scripts/uninstall-cicd.sh
+index cf7791f..36ecb0e 100755
+--- a/scripts/sub-scripts/uninstall-cicd.sh
++++ b/scripts/sub-scripts/uninstall-cicd.sh
+@@ -23,5 +23,11 @@
+ # 
+ ###
+ 
++TESTS_BOUND_PVS=$(kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="tests")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort -u)
++
+ kubectl delete namespace tests
+-kubectl get pv | grep Released | awk '$1 {print$1}' | while read vol; do kubectl delete pv/${vol}; done
++if [[ -n "$TESTS_BOUND_PVS" ]]; then
++	while read -r vol; do
++		[[ -n "$vol" ]] && kubectl delete pv "$vol"
++	done <<< "$TESTS_BOUND_PVS"
++fi
+diff --git a/scripts/sub-scripts/uninstall-nonrtric.sh b/scripts/sub-scripts/uninstall-nonrtric.sh
+index ee52b7c..333897c 100755
+--- a/scripts/sub-scripts/uninstall-nonrtric.sh
++++ b/scripts/sub-scripts/uninstall-nonrtric.sh
+@@ -45,8 +45,11 @@ if [ "$INSTALL_KONG" = true ];then
+     fi
+ fi
+ 
++NONRTRIC_BOUND_PVS=$(kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="nonrtric")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort -u)
++
+ kubectl delete namespace nonrtric
+-kubectl delete pv nonrtric-pv2
+-kubectl delete pv nonrtric-pv1
+-kubectl delete pv nonrtric-pv3
+-kubectl get pv | grep Released | awk '$1 {print$1}' | while read vol; do kubectl delete pv/${vol}; done
++if [[ -n "$NONRTRIC_BOUND_PVS" ]]; then
++    while read -r vol; do
++        [[ -n "$vol" ]] && kubectl delete pv "$vol"
++    done <<< "$NONRTRIC_BOUND_PVS"
++fi
+diff --git a/scripts/sub-scripts/uninstall-onap.sh b/scripts/sub-scripts/uninstall-onap.sh
+index 424dd4c..895b7aa 100755
+--- a/scripts/sub-scripts/uninstall-onap.sh
++++ b/scripts/sub-scripts/uninstall-onap.sh
+@@ -25,8 +25,23 @@
+ ###
+ 
+ # Delete all the kafka topics in the onap namespace
++collect_bound_pvs() {
++	local ns="$1"
++	kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="'"$ns"'")]}{.metadata.name}{"\n"}{end}' 2>/dev/null
++}
++
++ONAP_BOUND_PVS=$( {
++	collect_bound_pvs onap
++	collect_bound_pvs strimzi-system
++	collect_bound_pvs mariadb-operator
++} | sort -u )
++
+ kubectl delete kafkatopics --all -n onap
+ kubectl delete namespace onap
+ kubectl delete namespace strimzi-system
+ kubectl delete ns mariadb-operator
+-kubectl get pv | grep Released | awk '$1 {print$1}' | while read vol; do kubectl delete pv/${vol}; done
++if [[ -n "$ONAP_BOUND_PVS" ]]; then
++	while read -r vol; do
++		[[ -n "$vol" ]] && kubectl delete pv "$vol"
++	done <<< "$ONAP_BOUND_PVS"
++fi
+diff --git a/scripts/sub-scripts/uninstall-simulators.sh b/scripts/sub-scripts/uninstall-simulators.sh
+index 9fd5115..bd02fb7 100755
+--- a/scripts/sub-scripts/uninstall-simulators.sh
++++ b/scripts/sub-scripts/uninstall-simulators.sh
+@@ -23,5 +23,11 @@
+ # 
+ ###
+ 
++NETWORK_BOUND_PVS=$(kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="network")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort -u)
++
+ kubectl delete namespace network
+-kubectl get pv | grep Released | awk '$1 {print$1}' | while read vol; do kubectl delete pv/${vol}; done
++if [[ -n "$NETWORK_BOUND_PVS" ]]; then
++	while read -r vol; do
++		[[ -n "$vol" ]] && kubectl delete pv "$vol"
++	done <<< "$NETWORK_BOUND_PVS"
++fi
+diff --git a/scripts/sub-scripts/uninstall-smo.sh b/scripts/sub-scripts/uninstall-smo.sh
+index 591ca73..1007f54 100755
+--- a/scripts/sub-scripts/uninstall-smo.sh
++++ b/scripts/sub-scripts/uninstall-smo.sh
+@@ -16,5 +16,11 @@
+ # ============LICENSE_END============================================
+ #
+ 
++SMO_BOUND_PVS=$(kubectl get pv -o jsonpath='{range .items[?(@.spec.claimRef.namespace=="smo")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | sort -u)
++
+ kubectl delete namespace smo
+-kubectl get pv | grep Released | awk '$1 {print$1}' | while read vol; do kubectl delete pv/${vol}; done
+\ No newline at end of file
++if [[ -n "$SMO_BOUND_PVS" ]]; then
++	while read -r vol; do
++		[[ -n "$vol" ]] && kubectl delete pv "$vol"
++	done <<< "$SMO_BOUND_PVS"
++fi
+\ No newline at end of file

@@ -1,0 +1,36 @@
+diff --git a/scripts/layer-2/2-install-oran.sh b/scripts/layer-2/2-install-oran.sh
+index 75157c7..aa9e8f9 100755
+--- a/scripts/layer-2/2-install-oran.sh
++++ b/scripts/layer-2/2-install-oran.sh
+@@ -40,6 +40,7 @@ fi
+ 
+ FLAVOUR=$1
+ MODE=$2
++STRIMZI_OPERATOR_VERSION=${STRIMZI_OPERATOR_VERSION:-0.45.1}
+ if [ -z "$1" ]
+   then
+     echo "No helm override flavour supplied, going to default"
+@@ -80,7 +81,12 @@ timestamp=$(date +%s)
+ TARGET_HELM_REPO="oran-release"
+ 
+ if [ "$MODE" == "dev" ]; then
+-    helm cm-push ../packages/strimzi-kafka-operator-helm-3-chart-0.45.0.tgz local
++    STRIMZI_CHART_PACKAGE="../packages/strimzi-kafka-operator-helm-3-chart-${STRIMZI_OPERATOR_VERSION}.tgz"
++    if [ -f "$STRIMZI_CHART_PACKAGE" ]; then
++      helm cm-push "$STRIMZI_CHART_PACKAGE" local
++    else
++      echo "Strimzi chart package not present locally; using the chart already published in the local repository."
++    fi
+     helm repo update
+     TARGET_HELM_REPO="local"
+ elif [ "$MODE" == "snapshot" ]; then
+@@ -94,6 +101,9 @@ echo "SMO pre configuration done."
+ echo "Starting ONAP & NONRTRIC namespaces ..."
+ ../sub-scripts/install-onap.sh ../../helm-override/"$FLAVOUR"/onap-override.yaml "$TARGET_HELM_REPO" "$timestamp"
+ ../sub-scripts/install-nonrtric.sh ../../helm-override/"$FLAVOUR"/oran-override.yaml "$TARGET_HELM_REPO" "$timestamp"
++
++sleep 10
++
+ ../sub-scripts/install-smo.sh ../../helm-override/"$FLAVOUR"/oran-override.yaml "$TARGET_HELM_REPO" "$timestamp"
+ 
+ echo "Starting SMO Post Configuration ..."
