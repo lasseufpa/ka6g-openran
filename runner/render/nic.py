@@ -113,7 +113,14 @@ def targets(plan: AddressPlan) -> Iterator[NicTarget]:
                 # and a DaemonSet that writes nothing is just another pod to
                 # keep alive.  The PTP step owns that interface.
                 continue
-            owner = next((g for g in gnbs if g.radio.pf == pf), gnbs[0])
+            # The namespace of the radio this NIC serves.  A simulated gNB has
+            # no NIC at all, so it must never be chosen as the owner: the
+            # DaemonSet would land in the simulator's namespace.
+            radios = [g for g in gnbs if not g.simulated]
+            owner = next(
+                (g for g in radios if g.radio.pf == pf),
+                radios[0] if radios else gnbs[0],
+            )
             yield NicTarget(
                 node=node_name, pf=pf, nic=nic, namespace=owner.namespace
             )

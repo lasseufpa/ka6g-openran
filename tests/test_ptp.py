@@ -299,6 +299,7 @@ def test_two_nodes_get_two_releases_and_two_artifacts() -> None:
             "namespace": "ran-2",
             "node": "ka6g-dev-wk06",
             "core": "core1",
+            "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
                 "plmn": "00101",
                 "tac": 1,

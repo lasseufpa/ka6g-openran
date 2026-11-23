@@ -46,7 +46,8 @@ from __future__ import annotations
 import ipaddress
 from dataclasses import dataclass
 
-from .config import Pair, Testbed
+from . import fabric
+from .config import Core, GnbKind, Pair, Testbed
 from .errors import ConfigError
 
 #: First /22 handed out.  172.21.4.0/22 is the reference deployment's N2 block.
@@ -64,6 +65,13 @@ MININET_HOST = 200
 #: Emulated-access side.
 GNB_ACCESS_HOST = 92
 MININET_GW_HOST = 254
+
+#: First MSIN handed to a core's simulated UEs.  One 100 000-wide block per core
+#: (core 1: 100000-199999, core 2: 200000-299999, ...).  The block is far above
+#: the MSINs the core chart provisions by hand (100-116) and above its 360-UE
+#: default range (200-559), so a simulated fleet can never collide with a
+#: subscriber somebody already wrote down.
+SIM_IMSI_MSIN_BASE = 100_000
 
 #: NodePort bands.  Base + 10 per pair keeps a handful of pairs clear of the
 #: singleton services below.
@@ -116,6 +124,30 @@ class CorePlan:
     gnb_count: int
     total_gnbs: int
     total_cores: int
+
+    #: First IMSI and size of the simulated UE block this core serves, or
+    #: ``(None, 0)`` when it serves no simulated UEs.  One contiguous block per
+    #: core, because the subscriber Job provisions exactly one range.
+    sim_ue_start_imsi: str | None = None
+    sim_ue_count: int = 0
+
+    @property
+    def amf_switch(self) -> str | None:
+        """Switch the AMF's N2 host attaches to, or ``None`` for direct."""
+        return self.core.amf_attach
+
+    @property
+    def upf_switch(self) -> str | None:
+        """Switch the UPF's N3 host attaches to, or ``None`` for direct."""
+        return self.core.upf_attach
+
+    @property
+    def amf_via_transport(self) -> bool:
+        return self.core.amf_via_transport
+
+    @property
+    def upf_via_transport(self) -> bool:
+        return self.core.upf_via_transport
 
     # Interface names on the Mininet pod.  First core keeps the historical names.
     @property
@@ -175,7 +207,15 @@ class PairPlan:
     upf_gnb_link_ip: str
     vlan_n3: int
 
-    netconf_nodeport: int
+    #: NodePort of the O1 NETCONF server, or ``None`` for a gNB that has none
+    #: (a simulated gNB).  Allocated only where it is used, so a fleet of
+    #: simulators does not consume the NodePort band.
+    netconf_nodeport: int | None
+
+    #: Simulated UEs of this gNB: first IMSI and count, or ``(None, 0)``.
+    ue_start_imsi: str | None = None
+    ue_count: int = 0
+    ue_pod_size: int = 0
 
     # -- core-scoped values, delegated ----------------------------------- //
     @property
@@ -247,9 +287,47 @@ class PairPlan:
     def node_upf(self) -> str:
         return self.core_plan.node_upf
 
+    # -- where each plane enters the emulated fabric ---------------------- //
+    @property
+    def n2_switch(self) -> str | None:
+        """Switch the N2 path enters the fabric on, or ``None`` for direct."""
+        return self.pair.gnb.attach_n2
+
+    @property
+    def n3_switch(self) -> str | None:
+        """Switch the N3 path enters the fabric on, or ``None`` for direct."""
+        return self.pair.gnb.attach_n3
+
+    @property
+    def uses_transport_n2(self) -> bool:
+        return self.n2_switch is not None
+
+    @property
+    def uses_transport_n3(self) -> bool:
+        return self.n3_switch is not None
+
     @property
     def uses_transport(self) -> bool:
-        return self.pair.core.via_transport
+        return self.uses_transport_n2 or self.uses_transport_n3
+
+    # -- per-plane addresses the NADs carry ------------------------------- //
+    # Written once here so the gNB renderer cannot pick the fabric address for a
+    # direct plane (or the reverse) in one template and the other in another.
+    @property
+    def gnb_n2_ip(self) -> str:
+        return (
+            self.gnb_access_n2_ip if self.uses_transport_n2 else self.gnb_direct_n2_ip
+        )
+
+    @property
+    def gnb_n3_ip(self) -> str:
+        return (
+            self.gnb_access_n3_ip if self.uses_transport_n3 else self.gnb_direct_n3_ip
+        )
+
+    @property
+    def sim_ues(self) -> int:
+        return self.ue_count
 
 
 @dataclass(frozen=True)
@@ -292,6 +370,56 @@ def _n3(octet: int, host: int) -> str:
     return f"172.21.{octet}.{host}/{PREFIX}"
 
 
+def _imsi(plmn: str, core_ordinal: int, msin_offset: int) -> str:
+    """IMSI of a simulated UE: the core's PLMN + a 10-digit MSIN.
+
+    One 100 000-wide block per core, counted from :data:`SIM_IMSI_MSIN_BASE`, so
+    the fleet of every core is contiguous and no two cores can overlap.  An
+    IMSI is at most 15 digits, so a 6-digit PLMN (3-digit MNC) leaves 9 digits
+    for the MSIN -- the block still fits, but a core count that would overflow
+    is refused rather than wrapped.
+    """
+    width = 15 - len(plmn)
+    msin = SIM_IMSI_MSIN_BASE * core_ordinal + msin_offset
+    if msin >= 10**width:
+        raise ConfigError(
+            f"simulated UEs of core #{core_ordinal} would need MSIN {msin}, "
+            f"which does not fit in {width} digit(s); use fewer cores or fewer "
+            f"UEs per core"
+        )
+    return f"{plmn}{msin:0{width}d}"
+
+
+#: Any IP network the allocator may compare against (IPv4 in practice).
+_Net = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _access_nets(count: int, forbidden: tuple[_Net, ...]) -> list[_Net]:
+    """The next ``count`` free ``10.x.y.0/24`` blocks for gNB access.
+
+    The sequence starts at ``10.0.2.0/24`` -- the reference deployment's N2
+    access subnet -- and walks up, skipping anything the chosen topology
+    (``transport.topology``) already addresses: the same block may already host
+    a gateway there, and reusing it would give two interfaces one address range.
+    """
+    out: list[_Net] = []
+    second, third = 0, 2
+    while len(out) < count:
+        if third > 255:
+            second += 1
+            third = 0
+            if second > 255:
+                raise ConfigError(
+                    "no free 10.x.y.0/24 block left for the gNB access subnets; "
+                    "the chosen transport topology uses too much of 10.0.0.0/8"
+                )
+        candidate = ipaddress.ip_network(f"10.{second}.{third}.0/24")
+        if not any(candidate.overlaps(net) for net in forbidden):
+            out.append(candidate)
+        third += 1
+    return out
+
+
 def build(testbed: Testbed) -> AddressPlan:
     """Allocate the full plan and assert it is internally consistent.
 
@@ -303,8 +431,13 @@ def build(testbed: Testbed) -> AddressPlan:
        block, plus an address *inside their core's blocks* for direct mode.
     """
     gnb_counts: dict[str, int] = {}
+    sim_ue_counts: dict[str, int] = {}
+    core_plmn: dict[str, str] = {}
     for gnb in testbed.gnbs:
         gnb_counts[gnb.core] = gnb_counts.get(gnb.core, 0) + 1
+        core_plmn.setdefault(gnb.core, gnb.radio.plmn.digits)
+        if gnb.simulated and gnb.ues is not None:
+            sim_ue_counts[gnb.core] = sim_ue_counts.get(gnb.core, 0) + gnb.ues.count
 
     cores: list[CorePlan] = []
     core_by_id: dict[str, CorePlan] = {}
@@ -315,6 +448,15 @@ def build(testbed: Testbed) -> AddressPlan:
         next_octet += BLOCK_STEP
         n3_octet = next_octet
         next_octet += BLOCK_STEP
+
+        # The core's simulated UEs occupy one contiguous block, because the
+        # subscriber Job provisions exactly one range.  The block is derived
+        # from the core's ordinal, so it is stable across restarts and cannot
+        # collide with another core's fleet.
+        sim_count = sim_ue_counts.get(core.id, 0)
+        sim_start = (
+            _imsi(core_plmn[core.id], ordinal, 0) if sim_count else None
+        )
 
         core_plan = CorePlan(
             ordinal=ordinal,
@@ -331,23 +473,46 @@ def build(testbed: Testbed) -> AddressPlan:
             gnb_count=gnb_counts.get(core.id, 0),
             total_gnbs=len(testbed.gnbs),
             total_cores=len(testbed.cores),
+            sim_ue_start_imsi=sim_start,
+            sim_ue_count=sim_count,
         )
         cores.append(core_plan)
         core_by_id[core.id] = core_plan
 
     pairs: list[PairPlan] = []
     per_core_index: dict[str, int] = {}
+    # Simulated UEs are handed out per core, in gNB order, so the core's block
+    # stays contiguous however the entries are interleaved in the file.
+    sim_offset: dict[str, int] = {}
+
+    # The emulated-access subnets are allocated in pair order, two per pair, and
+    # never on top of an address the chosen topology already uses.
+    topology = testbed.transport.topology
+    forbidden = fabric.networks(fabric.load(topology)) if topology else ()
+    access = _access_nets(2 * len(testbed.gnbs), forbidden)
 
     for ordinal, pair in enumerate(testbed.pairs(), start=1):
         core_plan = core_by_id[pair.core.id]
         index_in_core = per_core_index.get(pair.core.id, 0) + 1
         per_core_index[pair.core.id] = index_in_core
+        n2_access = access[2 * (ordinal - 1)]
+        n3_access = access[2 * (ordinal - 1) + 1]
 
         # Direct mode: the radio sits on the core's own subnets, so the host
         # offset has to differ from the AMF (.94) / UPF (.95) and from siblings.
         gnb_host = GNB_DIRECT_HOST + (index_in_core - 1)
         n2_octet = int(core_plan.n2_block.split(".")[2])
         n3_octet = int(core_plan.n3_block.split(".")[2])
+
+        gnb = pair.gnb
+        ue_count = gnb.ues.count if gnb.ues is not None else 0
+        ue_start = None
+        if ue_count:
+            ue_start = _imsi(
+                pair.gnb.radio.plmn.digits, core_plan.ordinal,
+                sim_offset.get(pair.core.id, 0),
+            )
+            sim_offset[pair.core.id] = sim_offset.get(pair.core.id, 0) + ue_count
 
         pairs.append(
             PairPlan(
@@ -357,20 +522,29 @@ def build(testbed: Testbed) -> AddressPlan:
                 index_in_core=index_in_core,
                 gnb_direct_n2_ip=_n2(n2_octet, gnb_host),
                 gnb_direct_n3_ip=_n3(n3_octet, gnb_host),
-                n2_access_net=f"10.0.{2 * ordinal}.0/24",
-                n3_access_net=f"10.0.{2 * ordinal + 1}.0/24",
-                gnb_access_n2_ip=f"10.0.{2 * ordinal}.{GNB_ACCESS_HOST}/24",
-                gnb_access_n3_ip=f"10.0.{2 * ordinal + 1}.{GNB_ACCESS_HOST}/24",
-                gnb_access_n2_gw=f"10.0.{2 * ordinal}.{MININET_GW_HOST}",
-                gnb_access_n3_gw=f"10.0.{2 * ordinal + 1}.{MININET_GW_HOST}",
+                n2_access_net=f"{n2_access}",
+                n3_access_net=f"{n3_access}",
+                gnb_access_n2_ip=f"{n2_access.network_address + GNB_ACCESS_HOST}/24",
+                gnb_access_n3_ip=f"{n3_access.network_address + GNB_ACCESS_HOST}/24",
+                gnb_access_n2_gw=f"{n2_access.network_address + MININET_GW_HOST}",
+                gnb_access_n3_gw=f"{n3_access.network_address + MININET_GW_HOST}",
                 link_net=f"192.168.{ordinal}.0/24",
                 gnb_amf_link_ip=f"192.168.{ordinal}.1/30",
                 amf_gnb_link_ip=f"192.168.{ordinal}.2/30",
                 gnb_upf_link_ip=f"192.168.{ordinal}.5/30",
                 upf_gnb_link_ip=f"192.168.{ordinal}.6/30",
                 vlan_n3=10 + 20 * (ordinal - 1),
-                netconf_nodeport=NETCONF_NODEPORT_BASE
-                + NODEPORT_STRIDE * (ordinal - 1),
+                # Only a gNB with an O1 NETCONF server needs a port, and only
+                # that one is checked for uniqueness.  Allocating one for every
+                # simulated gNB would burn the band for nothing.
+                netconf_nodeport=(
+                    NETCONF_NODEPORT_BASE + NODEPORT_STRIDE * (ordinal - 1)
+                    if gnb.kind is not GnbKind.UERANSIM
+                    else None
+                ),
+                ue_start_imsi=ue_start,
+                ue_count=ue_count,
+                ue_pod_size=gnb.ues.pod_size if gnb.ues is not None else 0,
             )
         )
 
@@ -424,7 +598,7 @@ def _assert_consistent(plan: AddressPlan) -> None:
             seen[addr] = label
 
     # 2. Allocated networks must be disjoint (routes would blackhole otherwise).
-    networks: list[tuple[str, ipaddress.IPv4Network]] = []
+    networks: list[tuple[str, _Net]] = []
     for c in plan.cores:
         networks += [
             (f"core {c.core.id} N2 block", ipaddress.ip_network(c.n2_block)),
@@ -447,7 +621,11 @@ def _assert_consistent(plan: AddressPlan) -> None:
     ports: dict[int, str] = {}
     declared: list[tuple[str, int]] = [
         (f"core {c.core.id} webui", c.webui_nodeport) for c in plan.cores
-    ] + [(f"gNB {p.pair.gnb.id} netconf", p.netconf_nodeport) for p in plan.pairs]
+    ] + [
+        (f"gNB {p.pair.gnb.id} netconf", p.netconf_nodeport)
+        for p in plan.pairs
+        if p.netconf_nodeport is not None
+    ]
     for label, port in declared:
         if port in RESERVED_NODEPORTS:
             errors.append(
@@ -480,8 +658,8 @@ def describe(plan: AddressPlan) -> list[list[str]]:
         rows += [
             [str(p.ordinal), "AMF N2", p.amf_n2_ip, p.pair.core.namespace],
             [str(p.ordinal), "UPF N3", p.upf_n3_ip, p.pair.core.namespace],
-            [str(p.ordinal), "gNB N2", p.gnb_direct_n2_ip, p.pair.gnb.namespace],
-            [str(p.ordinal), "gNB N3", p.gnb_direct_n3_ip, p.pair.gnb.namespace],
+            [str(p.ordinal), "gNB N2", p.gnb_n2_ip, p.pair.gnb.namespace],
+            [str(p.ordinal), "gNB N3", p.gnb_n3_ip, p.pair.gnb.namespace],
             [
                 str(p.ordinal),
                 "mininet N2 gw",
@@ -496,12 +674,34 @@ def describe(plan: AddressPlan) -> list[list[str]]:
             ],
         ]
         rows += [
-            [str(p.ordinal), "gNB access N2", p.gnb_access_n2_ip, ""],
-            [str(p.ordinal), "gNB access N3", p.gnb_access_n3_ip, ""],
+            [
+                str(p.ordinal),
+                "N2 attach",
+                p.n2_switch or "direct",
+                p.pair.gnb.namespace,
+            ],
+            [
+                str(p.ordinal),
+                "N3 attach",
+                p.n3_switch or "direct",
+                p.pair.gnb.namespace,
+            ],
             [str(p.ordinal), "VLAN N3", str(p.vlan_n3), ""],
             [str(p.ordinal), "UE pool (data)", p.ue_pool_data, p.pair.core.namespace],
             [str(p.ordinal), "UE pool (ims)", p.ue_pool_ims, p.pair.core.namespace],
             [str(p.ordinal), "webui NodePort", str(p.webui_nodeport), ""],
-            [str(p.ordinal), "netconf NodePort", str(p.netconf_nodeport), ""],
         ]
+        if p.netconf_nodeport is not None:
+            rows.append(
+                [str(p.ordinal), "netconf NodePort", str(p.netconf_nodeport), ""]
+            )
+        if p.ue_count:
+            rows.append(
+                [
+                    str(p.ordinal),
+                    "simulated UEs",
+                    f"{p.ue_start_imsi} x{p.ue_count} ({p.ue_pod_size}/pod)",
+                    p.pair.gnb.namespace,
+                ]
+            )
     return rows

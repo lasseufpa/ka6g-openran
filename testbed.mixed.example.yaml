@@ -1,0 +1,210 @@
+# =============================================================================
+# ka6g-testbed — ONE REAL RADIO AND THREE SIMULATED ONES, on one core.
+#
+# This is the scenario the ops loop was extended for, and the one deployed on
+# the live testbed.  A physical OCUDU gNB on wk05 and three simulated UERANSIM
+# gNBs on wk00 all serve UEs of the SAME core1, and the difference between them
+# is only how the radio is realised and where its traffic enters:
+#
+#   gnb1          ran/         real OCUDU    -> EMULATED NETWORK, s27 / s29
+#   sim-1, sim-2  sim/         simulated x2  -> EMULATED NETWORK, s11 / s45
+#   sim-direct-1  sim-direct/  simulated x1  -> DIRECT, no fabric at all
+#
+# Why the fabric for most of them: the emulated transport is the thing under
+# test, so the real radio and the simulated fleet must traverse the SAME
+# topology — one ONOS instance, the same switches, the same QoS profiles —
+# otherwise a transport experiment measures only half the deployment.
+#
+# Why one direct path: it is the control.  With one radio that never touches the
+# fabric, a fault can be attributed without moving a cable — if sim-direct-1 is
+# healthy and the fabric-attached radios are not, the transport is the suspect;
+# if all four misbehave, the core is.
+#
+#   cp testbed.mixed.example.yaml testbed.yaml
+#   python -m runner --config testbed.yaml plan      # read-only
+#   python -m runner --config testbed.yaml apply
+#
+# Every key is documented in `testbed.example.yaml`, which stays the reference.
+# This file repeats only what differs, plus what to look at once it is up.
+#
+# WHAT THE LOOP WILL CHECK (and what it will not):
+#
+#   * the real gNB via the per-stack chain (`verify-core.sh` then
+#     `verify-gnb.sh`), exactly as before;
+#   * BOTH simulated releases via `verify-ueransim.sh`, which asserts the gNB and
+#     UE StatefulSets are fully ready (the gNB probe is NGAP-up *and* an SCTP
+#     association with this AMF) and that every simulated gNB has UEs holding a
+#     PDU session (`uesimtun*` exists only after the SMF created it);
+#   * all at the same time: `simGate` is rendered "true" from this file and the
+#     fleet parameter carries one entry per release, so the fabric fleet and the
+#     direct one are gated together — and the simulator chain sits in the loop's
+#     parallel group, so the pass does not get any longer.
+#
+# If a release is not there at all the gate answers `gate:ueransim-missing` and
+# the loop does NOT try to restart it: an absent release is a fact about the
+# scenario, not a fault.  Removing the `kind: ueransim` entries removes the gate
+# entirely (`simGate: "false"`).
+# =============================================================================
+
+cluster:
+  registry: 10.10.61.41:32000
+  access_ip: 10.10.61.41
+  argo_node: ka6g-dev-wk01
+  influx_bucket: ran_metrics
+
+nodes:
+  # The simulated fleet runs here.  A fleet is ONE Helm release and therefore
+  # one node: everything in it shares the AMF address, the node and the macvlan
+  # parent NIC.  A second node needs its own namespace (or its own core).
+  ka6g-dev-wk00:
+    cni_iface: ens18
+
+  # The real radio.
+  ka6g-dev-wk05:
+    cni_iface: eno1
+    nics:
+      enp23s0f1np1:
+        ring: { rx: 8160, tx: 8160 }
+        vfs:
+          # VF 0 is the O-RU fronthaul; OCUDU tags in software, so `vlan: 0`.
+          - { index: 0, mac: "02:00:00:42:AC:11", vlan: 0, spoofchk: false, trust: true, mtu: 9216 }
+        ptp:
+          role: receiver
+          domain: 24
+          transport: L2
+          profile: G.8275.x
+          offset_limit_ns: 25
+          ntp_assist: false
+
+transport:
+  enabled: true
+  namespace: tp-net
+  node: ka6g-dev-wk00
+  # The fabric as the runner needs it: 50 switches and their switch-to-switch
+  # links, with NO hosts — the runner adds one gateway host per attachment
+  # below.  A document that still carries hosts of its own (the chart's
+  # `germany.json` does) would have the runner's gateways added on top of them
+  # and every path would change.  `ka6g-reference.json` is a different,
+  # seven-switch fabric: the s27/s29/s11/s45/s38 names below do not exist in it.
+  topology: ka6g-germany-fabric.json
+
+cores:
+  - id: core1
+    namespace: core
+    control_node: ka6g-dev-wk00
+    upf_node: ka6g-dev-wk00
+    # The fabric's own `core` host is cabled to s38, so both halves join there.
+    # Every RAN below enters elsewhere, which is what puts the emulated network
+    # in the path between them.
+    attach:
+      amf: s38
+      upf: s38
+
+gnbs:
+  # --- the real radio, through the emulated network -------------------------
+  # N2 and N3 enter on different switches (the fabric's gnb0 sits on s27, its
+  # gnb1 on s29), so the two planes take different paths and can be observed
+  # separately.
+  - id: gnb1
+    namespace: ran
+    node: ka6g-dev-wk05
+    core: core1
+    kind: ocudu
+    split: monolithic
+    attach:
+      n2: s27
+      n3: s29
+    radio:
+      frontend: oran
+      plmn: "00101"
+      tac: 1
+      gnb_id: 411
+      pci: 1
+      slices: [1, 2, 3]
+      pf: enp23s0f1np1
+      vf_pci: "0000:17:06.1"
+      sriov_resource: openshift.io/ocududpdkresource
+      ru_mac: e8:c7:4f:25:83:b5
+
+  # --- the simulated fleet, through the emulated network --------------------
+  # `count: 2` deploys two simulated gNBs (sim-1, sim-2), each with 10 UEs in
+  # one pod of 10 nr-ue processes: 2 gNB pods + 2 UE pods on wk00.
+  #
+  # One release per (namespace, core), so the two members necessarily share the
+  # attachment — N2 enters on s11 and N3 on s45 — while each still gets its own
+  # access subnet, gateway host and IMSI block.
+  #
+  # Scale with `count` (more gNBs) and `ues.count` (more UEs each); `podSize`
+  # splits one gNB's UEs across several pods, which is what keeps a single UE
+  # pod from needing several CPU cores.
+  #
+  # The PLMN and TAC must match the core's other gNB: they are the same core.
+  # SST is fixed at 1 for the simulator (the chart's gNB/UE configs hardcode
+  # it), and the runner refuses anything else rather than deploy a slice
+  # nothing uses.
+  #
+  # IMSIs are derived, never typed: core1's simulated UEs start at
+  # 001010000100000 and the core's subscriber Job is rendered from the same
+  # numbers, so the simulator and the subscriber database cannot disagree.
+  - id: sim
+    namespace: sim
+    node: ka6g-dev-wk00
+    core: core1
+    kind: ueransim
+    count: 2
+    attach:
+      n2: s11
+      n3: s45
+    radio:
+      plmn: "00101"
+      tac: 1
+      slices: [1]
+    ues:
+      count: 10
+      podSize: 10
+    # Continuous UDP towards an iperf server, if one is deployed.  Off by
+    # default: unattached UEs are what this scenario is for, and traffic that
+    # never starts masks whether attachment worked.
+    # traffic:
+    #   enabled: true
+    #   serverAddress: 10.10.61.69
+    #   serverPortBase: 5201
+    #   bitrate: 100K
+
+  # --- one simulated gNB with NO transport in its path ----------------------
+  # `attach: direct` means what it says: the gNB takes an address on the core's
+  # own /22 and talks to the AMF/UPF over the node NICs, so nothing between them
+  # is emulated.  It is the control path described at the top of this file.
+  #
+  # A second namespace, because a fleet is one release per (namespace, core) and
+  # every member of a release shares one attachment.  The IMSI block continues
+  # from the fleet above (001010000100020), derived by the runner.
+  - id: sim-direct
+    namespace: sim-direct
+    node: ka6g-dev-wk00
+    core: core1
+    kind: ueransim
+    count: 1
+    attach: direct
+    radio:
+      plmn: "00101"
+      tac: 1
+      slices: [1]
+    ues:
+      count: 10
+      podSize: 10
+
+xapps: [kpm, ccc]
+
+nori:
+  enabled: false
+
+argo:
+  enabled: true
+  # Leave the cron off until the gates have been run by hand against this
+  # scenario (`ops/scripts/verify-all.sh`): with `cron: true` every tick also
+  # RESTARTS whatever looks unhealthy, including on a first deploy that is
+  # still coming up.
+  cron: false
+  schedule: "*/15 * * * *"
+  deadline_seconds: 780

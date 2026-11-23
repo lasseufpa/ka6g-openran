@@ -53,16 +53,32 @@ gnbs:
   - id: gnb1
     namespace: ran
     node: ka6g-dev-wk05
-    core: core1        # <- the only wiring you write
+    core: core1        # <- the only wiring you must write
+    attach: {n2: s1, n3: s2}   # where each plane enters the emulated network
 ```
 
-That one link decides the AMF address, the NAD set and the routes. Multi-core
-and multi-radio are just more entries: only the cores and the gNBs can have
-multiple instances (the transport network, the xApps and Argo are singletons),
-and the address plan is derived from the order of the entries, so pair 2 can
-never collide with pair 1. The transport network is **optional**: with
-`transport.enabled: false` no core uses it, the Mininet/ONOS step is not created
-at all, and each gNB talks to its core directly.
+That link decides the AMF address, the NAD set and the routes; `attach` decides
+where the traffic is injected into the emulated topology (a switch of the chosen
+topology per plane, or `direct` for no transport at all), and the same choice
+exists for each core half (`cores[].attach`). The topology itself is **required**
+when the transport is enabled — a document from `topologies/` or the Mininet
+chart's `files/` — because the switches an attachment may name come from it; the
+runner no longer generates one. Multi-core and multi-radio are just more entries:
+only the cores and the gNBs can have multiple instances (the transport network,
+the xApps and Argo are singletons), and the address plan is derived from the
+order of the entries, so pair 2 can never collide with pair 1. A gNB entry with
+`kind: ueransim` deploys a **fleet of simulated gNBs and UEs** (`count`, `ues`),
+with its IMSIs and subscriber records derived from the same plan. The transport
+network is **optional**: with `transport.enabled: false` every attachment is
+ignored, the Mininet/ONOS step is not created at all, and each gNB talks to its
+core directly.
+
+A scenario can mix both kinds of radio on one core:
+[`testbed.mixed.example.yaml`](testbed.mixed.example.yaml) deploys the real
+OCUDU gNB and a simulated UERANSIM fleet against the same AMF/UPF through the
+emulated transport. The Argo loop checks them in the same pass — the fleet gate
+(`verify-ueransim.sh`) is rendered on only when the config has a simulated gNB,
+and it runs in the loop's parallel group, so the pass does not get any longer.
 
 See [`runner/README.md`](runner/README.md) for the config reference, the address
 plan, the namespace layout and the known limitations.
@@ -107,9 +123,9 @@ transport), skip this section and use the `direct` mode described below.
 
 > Prerequisites (details in
 > [`tn-mininet-charts/README.md`](tn-mininet-charts/README.md)): the Mininet
-> runtime source tree must exist on the worker node (`/opt/mininet/runtime`).
-> The chart creates the `nad-mininet` NAD it needs itself — no external NADs are
-> required.
+> runtime is packaged in the application image, so the worker only needs access
+> to that image, Multus CNI and the transport NIC. The chart creates the
+> `nad-mininet` NAD it needs itself — no external NADs are required.
 
 The `tp-net` namespace must be created before deploying this section:
 `kubectl create namespace tp-net`.

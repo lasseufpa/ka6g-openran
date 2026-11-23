@@ -52,19 +52,22 @@ Only what is genuinely site specific:
 | `cluster.influx_bucket` | InfluxDB bucket the xApps write to (default `ran_metrics`). Stated, not discovered — see the note below |
 | `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, and `nics` (host NIC prep and PTP, keyed by PF — below). Radio hardware is **not** here |
 | `nodes.<name>.nics.<iface>.ptp` | Makes **that interface** a PTP port: `role`, `domain`, `transport`, `profile`, `clock_class` (transmitter only), `offset_limit_ns` (receiver only), `ntp_assist`. Deployed as a `ptp-<node>` step before the gNB (below) |
-| `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely |
+| `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely and makes every plane direct |
 | `transport.namespace` / `.node` | Where it runs |
-| `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), optional `transport` (default: follow `transport.enabled`) |
-| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, and the selectors `kind` / `split` / `radio.frontend` (see below) |
+| `transport.topology` | **Required when the transport is enabled.** The topology document the emulated network is built from: a name looked up in `topologies/` (scenario-specific) then the Mininet chart's `files/` (packaged examples), or an absolute path. Its switches are the only valid attachment points; its switches/links/hosts/QoS are kept and the scenario's gateway hosts are added to it |
+| `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), and **`attach`** — where each half joins the emulated fabric (`{amf: s5, upf: s6}`, a single switch, or `direct`) |
+| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, **`attach`** (where N2/N3 enter the fabric, or `direct`), and the selectors `kind` / `split` / `radio.frontend` (see below) |
+| `gnbs[].kind: ueransim` | A **simulated** fleet: `count` gNBs (ids `<id>-1` … `<id>-N`), `ues` (`count` per gNB, `podSize`), optional `traffic`. No radio hardware, no `gnb_id`/`pci`/`frontend` |
 | `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
 | `nori` | Optional ns-3 radio: `enabled`, `namespace` (default `ran`), `node`, `command`/`args` (the scenario invocation) |
 | `argo.enabled` / `.cron` | Install the ops loop; enable the reconcile loop |
 | `argo.schedule` | How often the loop runs. Cron: `"*/10 * * * *"` (default), `"0 * * * *"`, or `@hourly` / `@every 10m` |
 | `argo.deadline_seconds` | Hard ceiling on ONE run (default 540). Rendered into both the WorkflowTemplate and the CronWorkflow; must stay below the tick |
 
-`gnbs[].core` is the only wiring you write. It decides the AMF address, the NAD
-set and the routes. A gNB never states its transport mode — it inherits its
-core's.
+`gnbs[].core` is the only wiring you *must* write. It decides the AMF address, the
+NAD set and the routes, and it is what makes a gNB reach a core at all. Where
+that traffic **enters the emulated network** is a second, independent choice
+(`attach`, below).
 
 **Why `cluster.influx_bucket` is stated and not discovered.** The InfluxDB chart
 exposes `adminUser.bucket`, but that is the admin account's *default* bucket — on
@@ -119,6 +122,148 @@ profile entry, and the value added to the `SUPPORTED_*` tuples in
 `runner/config.py`. `validate` prints the three choices per gNB so the plan
 shows what would run.
 
+
+### Where each plane enters the emulated network (`attach`)
+
+A gNB's traffic reaches its core either through the emulated fabric or directly
+on the core's own subnet, and the two **planes** (N2/NGAP and N3/GTP-U) choose
+independently. So does each half of a core (the AMF anchors N2, the UPF anchors
+N3). `attach` is that choice, and it is the knob that decides which switch a
+path is injected on:
+
+```yaml
+cores:
+  - id: core1
+    attach: {amf: s5, upf: s6}   # one entry point per plane
+  gnbs:
+  - id: gnb1
+    attach: {n2: s1, n3: s2}
+```
+
+`attach` is **required** whenever `transport.enabled` is true: there is no
+built-in fabric, so the switches come from the topology document and cannot be
+guessed.
+
+| value | meaning |
+| --- | --- |
+| `attach: s3` | both planes of that entry through switch `s3` |
+| `attach: {n2: s3, n3: direct}` | one value per plane |
+| `attach: direct` | no fabric at all: the gNB sits on the core's own `/22`s, the core half has no route to any access subnet |
+
+With `transport.enabled: false` every `attach` is ignored (all planes direct) and
+the runner warns once, so turning the emulated network off is a one-line change
+that leaves the attachment plan in place. The reverse also holds: if the
+transport is enabled but *nothing* attaches to it, no fabric is deployed (an
+idle privileged pod is not left behind) and the warning says so.
+
+What the runner does with it:
+
+* **a gateway host per attachment**: an emulated host with one `origin: multus`
+  interface per fabric plane (carrying the pod's default gateway) and one link
+  into the fabric on the named switch. That host is what forwards between the
+  pod and the emulated network, so the switch it is cabled to *is* the injection
+  point;
+* **`exposedNodes`**: the Mininet values name every gateway host, and the chart
+  derives the Multus annotation from the topology. There is no second address
+  list to drift;
+* **no host, no link, no route** for a direct plane — and no VLAN, no `dev_ref`,
+  no slice entry either;
+* switch ports are **allocated**, not computed from an ordinal, so two gNBs on
+  one switch (or N2 and N3 on one switch) cannot land on the same port. The
+  first pair keeps ports 1/4/5 exactly as before;
+* with `transport.topology: <file>` the document's own switches are the valid
+  names; its hosts/links/QoS are kept and the generated access subnets
+  (`10.0.x.0/24`) are allocated around whatever addresses it already uses.
+
+One impossible combination is refused at load time: a gNB may not send a plane
+through the fabric if the core half it talks to is `direct`. The reverse is fine
+and normal — a fabric core also serves radios that bypass it.
+
+### Simulated gNBs and UEs (`kind: ueransim`)
+
+One entry describes a **fleet**, deployed from `ran-helm-charts/ka6g-ueransim`:
+
+```yaml
+gnbs:
+  - id: sim
+    namespace: sim
+    node: ka6g-dev-wk00
+    core: core1
+    kind: ueransim
+    count: 3                        # sim-1, sim-2, sim-3
+    attach: {n2: s3, n3: s7}
+    radio: {plmn: "00101", tac: 1, slices: [1]}
+    ues: {count: 20, podSize: 10}   # 20 UEs per gNB, 2 UE pods per gNB
+```
+
+| key | meaning |
+| --- | --- |
+| `count` | how many simulated gNBs this entry becomes. Always numbered (`sim-1`), even when the count is one, so growing the fleet never renames an existing gNB |
+| `ues.count` | UEs **per simulated gNB** (not per entry) |
+| `ues.podSize` | `nr-ue` processes per UE pod; defaults to all of the gNB's UEs |
+| `traffic` | optional `enabled` / `serverAddress` / `serverPortBase` / `bitrate` / `retrySeconds` / `connectTimeoutMs`. **Off by default** — the chart's own default points at an iperf server this scenario does not deploy |
+| `attach` | identical meaning to a real gNB, so a simulated fleet can be direct, emulated, or on any switch |
+
+What is **derived**, never written:
+
+* the gNB ids (`<entry id>-<n>`), their N2/N3 addresses and access subnets;
+* the gNB and cell identity inside UERANSIM — the chart derives both from the
+  entry's position in the release, so `gnb_id`, `pci`, `frontend`, `pf`,
+  `vf_pci`, `sriov_resource` and `ru_mac` are **refused** on a simulated entry;
+* the **IMSIs and the subscriber records**. Core *i* owns MSINs
+  `100000·i` … `100000·i + UEs - 1` (core 1: `001010000100000`…), handed out per
+  gNB in file order, and the core's `subscriberJob.range` is rendered from the
+  same numbers with the same key/OPc the UEs are given. A simulated UE therefore
+  cannot exist without a matching subscriber — the two charts' defaults are not
+  relied on to agree.
+
+A fleet is **one Helm release per (namespace, core)**, named `ueransim-<core>`:
+the chart takes the AMF address, the node and the macvlan parent NIC once per
+release, so everything in it must agree on them. Two nodes for one fleet, or two
+different `traffic` blocks, are refused with a message saying so; use another
+namespace or another core for the second node. Objects are
+`<release>-gnb-<id>` / `<release>-ue-<id>`, and `nameOverride` is set to the
+release name so two releases in one namespace cannot overwrite each other.
+
+Scaling down (a smaller `count` or `ues.count`) removes the pods and shrinks the
+provisioned range, but subscriber records already written stay in MongoDB — the
+provisioning Job only inserts. They are inert: nothing attaches with an IMSI the
+fleet no longer has.
+
+The deployment step (`ueransim-<core>`) runs after the core and waits for every
+gNB StatefulSet by name.
+
+**In the loop.** `runner apply` renders two more WorkflowTemplate arguments from
+the config, exactly as it does for NORI:
+
+| argument | value | effect |
+| --- | --- | --- |
+| `simGate` | `"true"` when the config has any `kind: ueransim` entry | the `chain-sim` steps exist and run; otherwise they are skipped |
+| `sims` | the fleet, one entry per release: `[{"ns","release","gnbs":[{"id","ues"}]}]` | passed as `SIM_RELEASES` to `verify-ueransim.sh` |
+
+The runner's own catalog (`argo/instances.json`) keeps the fleet out of `stacks`:
+a stack is core+gNB checked in a fixed order, while the fleet is one release with
+N gNBs and its own chain. `sims` is per gNB, so two groups in one release with
+different fleet sizes are still described accurately.
+
+The chain checks three things in order — StatefulSets exist (`gate:ueransim-missing`,
+needs a human), all replicas ready (`gate:ueransim-pod`, restart), and every
+simulated gNB has UEs holding a PDU session, i.e. a `uesimtun*` interface
+(`gate:ueransim-ues`, restart the UE StatefulSet). It sits in the loop's
+**parallel** group, so a scenario with a fleet does not take any longer than one
+without it. A scenario with no fleet gets `simGate: "false"` and no row at all.
+
+**Verified on the live testbed (2026-11-23)**: release `ueransim-core1` in
+namespace `sim` (2 simulated gNBs, 20 UEs) attached **`direct`** to `core1` —
+`is-ngap-up: true`, SCTP association `172.21.6.97 <-> 172.21.6.94:38412`, 20
+`uesimtun*` interfaces in the core's `10.45.0.0/16` pool, gate `healthy`, and the
+loop repaired a killed UE pod by itself (`gate:ueransim-ues` → restart of that
+one StatefulSet → `healthy`). `direct` needs the fleet on the core's own L2
+(here: the same node), which is why it is the low-risk way to add a fleet: no
+fabric re-render, no mininet restart.
+
+`testbed.mixed.example.yaml` is a complete scenario with both: the real OCUDU gNB
+on wk05 and a fleet on wk00, sharing core1 and the emulated transport.
 
 ### What is *not* in the file
 
@@ -379,7 +524,14 @@ runner-managed `ptp-<node>` releases, after the gNB it synchronised.
 | Fabric VLAN | 10 | 30 |
 | Fabric link block | `192.168.1.0/24` | `192.168.2.0/24` |
 | UE pools | `10.45.0.0/16`, `10.46.0.0/16` | `10.47.0.0/16`, `10.48.0.0/16` |
+| Simulated UE IMSIs (per core) | `00101` + `00100000`… | `00101` + `00200000`… |
 | NodePorts (webui/netconf) | 30002 / 30831 | 30012 / 30841 |
+
+IMSI blocks are per **core**, not per pair: the subscriber Job provisions one
+contiguous range, so every simulated UE of a core must sit inside it. Each
+additional core starts 100 000 higher, and a nonzero NodePort block is reserved
+per pair only where the gNB actually has that port (a simulated gNB has no O1
+NETCONF server, so it consumes none).
 
 A core has a single UPF, so a pair always consumes exactly two /22 blocks: pair 1
 takes 4 and 8, pair 2 takes 12 and 16, pair 3 takes 20 and 24. Every address,
@@ -415,9 +567,16 @@ a second source of truth that can drift from the one that actually remediates.
 
 ## Guarantees the code enforces
 
-* A gNB's `core` must exist; two gNBs may not share a node (one VF / one O-RU).
+* A gNB's `core` must exist; two radios may not share a `vf_pci` or a `ru_mac`.
+* A plane may only use the emulated fabric if the core half it talks to does
+  (`attach` is checked in both directions: the impossible one is refused).
+* An `attach` value must be a switch of the topology document
+  (`transport.topology`) — there is no built-in switch list.
+* `transport.topology` is required when the transport is enabled, and every
+  gNB/core entry must say where it attaches (a switch, or `direct`).
+* A simulated fleet stays on one node, in one release, with one `traffic` block.
 * gNBs sharing a core must agree on PLMN and TAC (the AMF advertises one).
-* `transport: true` on a core requires `transport.enabled`.
+* `transport: true` on a core is refused: name the switches with `attach`.
 * Every derived address/network/VLAN/NodePort is unique; the plan is validated
   before the first command.
 * The O1 datastore is patched from the chart's own XML, and a substitution that
@@ -552,22 +711,44 @@ Two rules, both checked (not just documented):
   running but finds nothing. `argo.schedule` is validated at parse time (5 cron
   fields, or a descriptor from robfig/cron's set).
 
-Measured on this cluster: a healthy pass costs **~5 minutes and up**, because it
-is seven gate pods in sequence, each paying 40-90 s of scheduling and start-up,
-plus `verify-gnb.sh` reading a very large OCUDU log. The NORI chain adds one
-more. With the old 540 s ceiling and a 10-minute tick, passes started ending
-`Step exceeded its deadline` while the testbed was healthy, so the shipped
-config uses a **15-minute tick with a 780 s ceiling**. If you want faster
-detection, shorten the pass (fewer sequential steps), not the margin.
+Measured on this cluster (2026-11-23, 10 step pods, a real gNB plus a simulated
+fleet): **246 s and 358 s** for a healthy pass, against **258-516 s** (median 349)
+for the nine sequential passes before the change. So the pass is faster and, more
+importantly, it no longer grows when a layer is added — the simulated RAN costs
+nothing where NORI once added a whole chain.
+
+The floor is set by **pod start-up, not by the checks**: a step pod pays ~85 s
+before its script runs (three containers — `init`, `wait`, `main` — each taking
+10-30 s to be created by containerd on `wk01`), and that cost degrades when many
+pods start at once. The scripts themselves take 10-45 s each; `verify-ccc-xapp.sh`
+(~110 s) and `assert-healthy` (~50-120 s, it re-runs every gate on purpose) are
+the only expensive ones. Further gains have to come from *fewer pods* (one
+`containerSet` step running the read-only gates inside one pod), not from more
+parallelism.
 
 ## Known limitations
 
+* **`topologies/ka6g-reference.json` is a reference, not this site's fabric.**
+  The live testbed runs the `germany` document (50 switches `s0`-`s49`) as
+  `topologies/ka6g-germany-fabric.json`, which is that fabric with its hosts
+  removed — the seven hosts the chart's own document carries (`gnb0`-`gnb4`,
+  `gnbphy`, `core`) are replaced by the gateway hosts the runner generates from
+  the attachment plan. Naming a document that still has hosts re-adds them on
+  top of the runner's own and changes every path. `attach` points are only valid
+  against the document you point at, and applying a topology derived from the
+  wrong one replaces the whole fabric — restarting the shared mininet pod and
+  cutting every path, the real gNB's included. Check the switch names before an
+  `apply` that touches the transport.
 * **One Mininet pod serves all pairs.** Adding or removing a pair restarts it
   and interrupts every pair's data path. `apply` warns before doing so.
-* Paths differ at the access edges (own hosts, ports, VLANs) but the fabric core
-  (`s3`/`s4`) is shared, so paths are not link-disjoint end to end. Radios
-  sharing a core also share its AMF/UPF fabric hosts; they keep one port and one
-  `/30` each.
+* Paths differ at the access edges (own gateway hosts, ports, VLANs) but the
+  fabric core (`s3`/`s4`) is shared, so paths are not link-disjoint end to end.
+  Radios sharing a core also share its AMF/UPF fabric hosts; they keep one port
+  and one `/30` each.
+* A scenario whose **only** radio is simulated has no `stack` for that core: the
+  fan-out (`stacks`) is built from real gNBs, so the core's own gates run only as
+  part of another stack. The fleet itself is gated (`simGate`, see above), and
+  its `uesimtun` check fails loudly when the core side is the problem.
 * The gNB chart ignores its `config:` block when O1 is enabled, so the DPDK VF
   in `config.hal.eal_args` is only authoritative for the non-O1 path.
 * `destroy` leaves namespaces and PVCs (MongoDB data) in place.
@@ -583,14 +764,16 @@ detection, shorten the pass (fewer sequential steps), not the margin.
 runner/
   cli.py          command line
   config.py       schema + cross-reference validation
-  addressing.py   the address/link/port allocator
-  render/         topology, mininet, core, gNB, xApps -> plain dicts
+  addressing.py   the address/link/port/IMSI allocator
+  fabric.py       resolves and reads the topology document (transport.topology)
+  render/         topology, mininet, core, gNB, ueransim, xApps -> plain dicts
   observability.py InfluxDB resolution
   steps.py        ordered command plan (shared by plan/apply/destroy)
   preflight.py    read-only cluster checks
   status.py       Argo reporting
   sh.py           subprocess wrapper (dry-run aware)
-tests/            pytest, including a topology regression against the reference
+topologies/       scenario fabrics (ka6g-reference.json = the live seven switches)
+tests/            pytest, including the reference topology guard (tests/data/)
 ```
 
 ```bash

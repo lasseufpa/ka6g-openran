@@ -22,9 +22,14 @@ from runner.render import gnb as gnb_render
 from runner.render import mininet as mininet_render
 from runner.render import topology as topology_render
 from runner.render import xapps as xapps_render
+from tests.conftest import exposed_interfaces
 
 REPO = Path(__file__).resolve().parents[1]
-REFERENCE_TOPOLOGY = REPO / "tn-mininet-charts" / "mininet" / "files" / "topology.json"
+#: The topology the runner generated for the reference deployment before the
+#: attach points and the simulated fleet existed.  It lives with the tests (the
+#: chart ships examples, not this document) and is the guard against a refactor
+#: silently moving a host, a port or a route on the live testbed.
+REFERENCE_TOPOLOGY = REPO / "tests" / "data" / "reference-topology.json"
 
 INFLUX = InfluxEndpoint(
     url="http://influxdb2.database.svc.cluster.local:8086",
@@ -54,58 +59,24 @@ def _normalise(doc: dict) -> dict:
     return doc
 
 
-def _link_tuples(document: dict) -> set[tuple]:
-    out = set()
-    for link in document["links"]:
-        out.add(
-            (
-                link["link_id"],
-                link["src"],
-                link["src_port"],
-                link["dst"],
-                link["dst_port"],
-                link["profile"],
-                tuple(link.get("vlan_trunks") or ()),
-            )
-        )
-    return out
-
-
-def _without_second_upf(doc: dict) -> dict:
-    """Strip the artefacts of the removed second N3 path (n3-upf2 / h4).
-
-    The committed reference topology still carries the slice-2 path; the plan
-    no longer does because a core has a single UPF.  Removing it here keeps the
-    rest of the document byte-comparable.
-    """
-    import copy
-
-    doc = copy.deepcopy(doc)
-    doc["nodes"].pop("h4", None)
-    doc["links"] = [link for link in doc["links"] if link["link_id"] != "link-h4-s7"]
-    gnb = doc["nodes"]["h1"]
-    gnb["routes"].pop("gnb-upf2", None)
-    gnb["vlan_subinterfaces"] = [
-        vlan for vlan in gnb["vlan_subinterfaces"] if vlan["vlan_id"] == 10
-    ]
-    for link in doc["links"]:
-        if link["link_id"] == "link-h1-s2":
-            link["vlan_trunks"] = [10]
-    doc["slices"] = [s for s in doc["slices"] if s["name"] != "embb-streaming"]
-    return doc
-
-
 def test_topology_matches_reference(reference_plan) -> None:
     generated = _normalise(topology_render.render_topology(reference_plan))
-    reference = _without_second_upf(
-        _normalise(json.loads(REFERENCE_TOPOLOGY.read_text(encoding="utf-8")))
-    )
+    reference = _normalise(json.loads(REFERENCE_TOPOLOGY.read_text(encoding="utf-8")))
 
     assert generated["controllers"] == reference["controllers"]
-    assert generated["spec"] == reference["spec"]
     assert generated["nodes"] == reference["nodes"]
-    assert generated["links"] == reference["links"]
     assert generated["slices"] == reference["slices"]
+    assert generated["qos_profiles"] == reference["qos_profiles"]
+    # The topology file may carry documentation in `spec.extensions`; only the
+    # VLAN switch changes what Mininet does.
+    assert generated["spec"]["vlan"] is True
+    assert reference["spec"]["vlan"] is True
+    # Links are compared as a set keyed by id: the fabric links come from the
+    # topology file and the gateway links are appended, so the order differs
+    # from the old generated document while the network is the same.
+    assert {link["link_id"]: link for link in generated["links"]} == {
+        link["link_id"]: link for link in reference["links"]
+    }
     # The single-UPF plan must not resurrect the second N3 path.
     assert "h4" not in generated["nodes"]
     assert not any("upf2" in link["link_id"] for link in generated["links"])
@@ -262,6 +233,7 @@ def test_core_placement_comes_from_the_config() -> None:
         "namespace": "core",
         "control_node": "ka6g-dev-wk00",
         "upf_node": "ka6g-dev-wk07",
+        "attach": {"amf": "s5", "upf": "s6"},
     }
     plan = addressing.build(config_mod.parse(raw))
     values = core_render.render(plan, plan.cores[0])
@@ -346,18 +318,19 @@ def test_gnb_nads_mininet_vs_direct(two_radio_plan) -> None:
     assert "routes" not in dn2["ipam"]
 
 
-def test_mininet_values_list_every_pair_interface(two_radio_plan) -> None:
+def test_mininet_values_expose_every_attachment_host(two_radio_plan) -> None:
     values = mininet_render.render(two_radio_plan)
-    annotation = values["podAnnotations"]["k8s.v1.cni.cncf.io/networks"]
 
-    # One UPF per core: four interfaces per pair.
-    assert annotation.count('"name": "nad-mininet"') == 8
+    # One gateway host per gNB and per core half; all of them are attachment
+    # points, so all of them must be handed to the Mininet pod.
+    assert values["exposedNodes"] == ["h1", "h2", "h3", "h4", "h5", "h6"]
+    interfaces = {name for _, name, _ in exposed_interfaces(two_radio_plan)}
     for interface in ("n2-amf", "n3-upf", "n2-gnb", "n3-gnb"):
-        assert f'"interface": "{interface}"' in annotation
+        assert interface in interfaces
     # Pair 2 keeps the same names with a "-2" suffix.
-    for interface in ("n2-amf", "n3-upf", "n2-gnb", "n3-gnb"):
-        assert f'"interface": "{interface}-2"' in annotation
-    assert "n3-upf2" not in annotation
+    for interface in ("n2-amf-2", "n3-upf-2", "n2-gnb-2", "n3-gnb-2"):
+        assert interface in interfaces
+    assert "n3-upf2" not in interfaces
     assert values["image"]["repository"] == "10.10.61.41:32000/twinlink-mininet"
 
 
@@ -519,6 +492,7 @@ def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> 
             "namespace": "ran-2",
             "node": "ka6g-dev-wk06",
             "core": "core1",  # same core as gnb1
+            "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
                 "plmn": "00101",
                 "tac": 1,

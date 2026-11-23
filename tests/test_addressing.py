@@ -25,14 +25,27 @@ MINIMAL = {
         "wk00": {"cni_iface": "ens18"},
         "wk05": {"cni_iface": "eno1"},
     },
-    "transport": {"enabled": True, "namespace": "tp-net", "node": "wk00"},
-    "cores": [{"id": "core1", "namespace": "core", "node": "wk00"}],
+    "transport": {
+        "enabled": True,
+        "namespace": "tp-net",
+        "node": "wk00",
+        "topology": "ka6g-reference.json",
+    },
+    "cores": [
+        {
+            "id": "core1",
+            "namespace": "core",
+            "node": "wk00",
+            "attach": {"amf": "s5", "upf": "s6"},
+        }
+    ],
     "gnbs": [
         {
             "id": "gnb1",
             "namespace": "ran",
             "node": "wk05",
             "core": "core1",
+            "attach": {"n2": "s1", "n3": "s2"},
             "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1, **HW},
         }
     ],
@@ -88,10 +101,25 @@ def _two_pair_config() -> dict:
             "wk05": {"cni_iface": "eno1"},
             "wk06": {"cni_iface": "eno1"},
         },
-        "transport": {"enabled": True, "namespace": "tp-net", "node": "wk00"},
+        "transport": {
+            "enabled": True,
+            "namespace": "tp-net",
+            "node": "wk00",
+            "topology": "ka6g-reference.json",
+        },
         "cores": [
-            {"id": "core1", "namespace": "core", "node": "wk00"},
-            {"id": "core2", "namespace": "core-2", "node": "wk00"},
+            {
+                "id": "core1",
+                "namespace": "core",
+                "node": "wk00",
+                "attach": {"amf": "s5", "upf": "s6"},
+            },
+            {
+                "id": "core2",
+                "namespace": "core-2",
+                "node": "wk00",
+                "attach": {"amf": "s5", "upf": "s6"},
+            },
         ],
         "gnbs": [
             {
@@ -99,6 +127,7 @@ def _two_pair_config() -> dict:
                 "namespace": "ran",
                 "node": "wk05",
                 "core": "core1",
+                "attach": {"n2": "s1", "n3": "s2"},
                 "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1, **HW},
             },
             {
@@ -106,6 +135,7 @@ def _two_pair_config() -> dict:
                 "namespace": "ran-2",
                 "node": "wk06",
                 "core": "core2",
+                "attach": {"n2": "s1", "n3": "s2"},
                 "radio": {
                     "plmn": "00102",
                     "tac": 2,
@@ -195,8 +225,14 @@ def test_direct_mode_still_allocates_core_side_addresses() -> None:
             "is already bound by 'gnb1' on wk05",
         ),
         (
-            lambda c: c["cores"][0].update(transport=True) or c.update(transport={"enabled": False}),
-            "but transport.enabled is false",
+            # `transport: true` was the old "use the fabric" switch; without
+            # `attach` there is no switch to name, and guessing one is not an
+            # option.
+            lambda c: (
+                c["cores"][0].pop("attach"),
+                c["cores"][0].update(transport=True),
+            ),
+            "does not say where it attaches",
         ),
     ],
 )
@@ -271,7 +307,7 @@ def test_gnb_selectors_are_read_from_the_config() -> None:
         ),
         (
             lambda g: g.update(kind="ericsson"),
-            "kind: 'ericsson' is not one of: oai, ocudu",
+            "kind: 'ericsson' is not one of: oai, ocudu, ueransim",
         ),
         (lambda g: g.update(kind=""), "kind: expected a string"),
     ],
@@ -289,7 +325,10 @@ def test_gnb_selector_values_are_checked(mutate, expected) -> None:
 
 def test_supported_sets_name_what_is_implemented() -> None:
     """The rendable set is the single source of truth the error messages use."""
-    assert config.SUPPORTED_GNB_KINDS == (config.GnbKind.OCUDU,)
+    assert config.SUPPORTED_GNB_KINDS == (
+        config.GnbKind.OCUDU,
+        config.GnbKind.UERANSIM,
+    )
     assert config.SUPPORTED_GNB_SPLITS == (config.GnbSplit.MONOLITHIC,)
     assert config.SUPPORTED_RADIO_FRONTENDS == (config.RadioFrontend.ORAN,)
 
@@ -367,7 +406,14 @@ def test_e2_flags_are_rejected_in_nori_args(flag) -> None:
 def test_upf_node_defaults_to_the_control_node() -> None:
     """One `control_node` means the whole core in one place."""
     cfg = _two_pair_config()
-    cfg["cores"] = [{"id": "core1", "namespace": "core", "control_node": "wk00"}]
+    cfg["cores"] = [
+        {
+            "id": "core1",
+            "namespace": "core",
+            "control_node": "wk00",
+            "attach": {"amf": "s5", "upf": "s6"},
+        }
+    ]
     cfg["gnbs"] = cfg["gnbs"][:1]
     core = config.parse(cfg).cores[0]
     assert core.control_node == "wk00"
@@ -382,6 +428,7 @@ def test_upf_node_can_be_placed_separately() -> None:
             "namespace": "core",
             "control_node": "wk00",
             "upf_node": "wk05",
+            "attach": {"amf": "s5", "upf": "s6"},
         }
     ]
     cfg["gnbs"] = cfg["gnbs"][:1]
@@ -391,7 +438,14 @@ def test_upf_node_can_be_placed_separately() -> None:
 
 def test_old_node_key_is_still_accepted_as_control_node() -> None:
     cfg = _two_pair_config()
-    cfg["cores"] = [{"id": "core1", "namespace": "core", "node": "wk00"}]
+    cfg["cores"] = [
+        {
+            "id": "core1",
+            "namespace": "core",
+            "node": "wk00",
+            "attach": {"amf": "s5", "upf": "s6"},
+        }
+    ]
     cfg["gnbs"] = cfg["gnbs"][:1]
     core = config.parse(cfg).cores[0]
     assert core.control_node == "wk00" and core.upf_node == "wk00"
@@ -426,7 +480,14 @@ def test_node_and_control_node_together_are_rejected() -> None:
 )
 def test_invalid_core_placement_is_rejected(mutate, expected) -> None:
     cfg = _two_pair_config()
-    cfg["cores"] = [{"id": "core1", "namespace": "core", "node": "wk00"}]
+    cfg["cores"] = [
+        {
+            "id": "core1",
+            "namespace": "core",
+            "node": "wk00",
+            "attach": {"amf": "s5", "upf": "s6"},
+        }
+    ]
     cfg["gnbs"] = cfg["gnbs"][:1]
     mutate(cfg)
     with pytest.raises(config.ConfigError) as excinfo:
@@ -459,6 +520,7 @@ def test_transport_mode_does_not_warn_about_a_separate_upf_node() -> None:
             "namespace": "core",
             "control_node": "wk00",
             "upf_node": "wk00",
+            "attach": {"amf": "s5", "upf": "s6"},
         }
     ]
     cfg["gnbs"] = cfg["gnbs"][:1]

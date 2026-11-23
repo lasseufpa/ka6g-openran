@@ -1,0 +1,170 @@
+{
+  "metadata": {
+    "name": "5g-slice-performance-topology",
+    "version": "2.6.0"
+  },
+  "spec": {
+    "vlan": true,
+    "extensions": {
+      "note": "Fabric of the ka6g reference deployment. The runner adds the gateway host of every gNB and core half it attaches here (switch chosen per entry by `attach` in testbed.yaml), so this file must contain the switches and the switch-to-switch links only."
+    }
+  },
+  "qos_profiles": {
+    "fast_access": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "high_speed": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "low_speed": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "n3_access": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "n3_transport": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "slow_access": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    }
+  },
+  "controllers": {
+    "c0": {
+      "controller_class": "RemoteController",
+      "ip": "onos-service.tp-net.svc.cluster.local",
+      "port": 6653
+    }
+  },
+  "nodes": {
+    "s1": {
+      "dpid": "0000000000000001",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s2": {
+      "dpid": "0000000000000002",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s3": {
+      "dpid": "0000000000000003",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s4": {
+      "dpid": "0000000000000004",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s5": {
+      "dpid": "0000000000000005",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s6": {
+      "dpid": "0000000000000006",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s7": {
+      "dpid": "0000000000000007",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    }
+  },
+  "links": [
+    {
+      "dst": "s3",
+      "dst_port": 1,
+      "link_id": "link-s1-s3",
+      "profile": "high_speed",
+      "src": "s1",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 1,
+      "link_id": "link-s1-s4",
+      "profile": "low_speed",
+      "src": "s1",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 2,
+      "link_id": "link-s2-s3",
+      "profile": "fast_access",
+      "src": "s2",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 2,
+      "link_id": "link-s2-s4",
+      "profile": "n3_transport",
+      "src": "s2",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 3,
+      "link_id": "link-s5-s3",
+      "profile": "high_speed",
+      "src": "s5",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 3,
+      "link_id": "link-s5-s4",
+      "profile": "low_speed",
+      "src": "s5",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 4,
+      "link_id": "link-s6-s3",
+      "profile": "high_speed",
+      "src": "s6",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 4,
+      "link_id": "link-s6-s4",
+      "profile": "n3_transport",
+      "src": "s6",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 5,
+      "link_id": "link-s7-s3",
+      "profile": "low_speed",
+      "src": "s7",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 5,
+      "link_id": "link-s7-s4",
+      "profile": "low_speed",
+      "src": "s7",
+      "src_port": 3
+    }
+  ]
+}

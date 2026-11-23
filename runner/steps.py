@@ -39,6 +39,10 @@ REPO = Path(__file__).resolve().parents[1]
 TRANSPORT_DIR = REPO / "tn-mininet-charts"
 CORE_DIR = REPO / "core-helm-charts" / "open5gs"
 GNB_DIR = REPO / "ran-helm-charts" / "ocudu-gnb"
+#: The simulated RAN chart is its own directory under the same repo root, not a
+#: sub-chart of the OCUDU one.
+RAN_CHARTS_DIR = REPO / "ran-helm-charts"
+UERANSIM_CHART = "./ka6g-ueransim"
 XAPPS_DIR = REPO / "xapps"
 OPS_DIR = REPO / "ops"
 
@@ -165,12 +169,17 @@ def build_deploy(
         if core_plan.gnb_count == 0:
             continue  # unused core: nothing to deploy (config validation warns)
         steps.append(_core_step(core_plan, outdir))
+    # Simulated gNBs come next: they need the core and the fabric, but none of
+    # the host hardware the OCUDU radios need, so nothing has to happen first.
+    steps.extend(_ueransim_steps(plan, outdir))
     # Before the radios: the VF MAC/VLAN must exist before the gNB binds the VF.
     steps.extend(_nic_steps(plan, outdir))
     # Then the clock: an unlocked PHC gives a cell that comes up and carries
     # nothing, which looks like a fronthaul fault.
     steps.extend(_ptp_steps(plan, outdir))
     for pair in plan.pairs:
+        if pair.pair.gnb.simulated:
+            continue  # deployed by its UERANSIM release, not as a gNB release
         steps.append(
             _gnb_step(pair, outdir, e2term_addr=e2term_addr, e2term_port=e2term_port)
         )
@@ -256,6 +265,8 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
         )
 
     for pair in reversed(plan.pairs):
+        if pair.pair.gnb.simulated:
+            continue
         gnb_ns = pair.pair.gnb.namespace
         gnb_profile = gnb_profile_for(pair.pair.gnb.kind)
         steps.append(
@@ -334,15 +345,44 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
             )
         )
 
-    for pair in reversed(plan.pairs):
-        core_ns = pair.pair.core.namespace
+    # The simulated fleet goes after the radios it shares a namespace with, and
+    # before the cores it talks to.
+    for release in reversed(_ueransim_releases(plan)):
         steps.append(
             Step(
-                name=f"core-{pair.pair.core.id}",
-                title=f"core {pair.pair.core.id}: uninstall (NADs and PVC removed with the release)",
+                name=release.name,
+                title=(
+                    f"simulated gNBs of core {release.core_id}: uninstall "
+                    f"({release.name} in {release.namespace})"
+                ),
                 commands=(
                     Command(
-                        argv=("helm", "uninstall", CORE_RELEASE, "-n", core_ns),
+                        argv=(
+                            "helm",
+                            "uninstall",
+                            release.name,
+                            "-n",
+                            release.namespace,
+                        ),
+                        ignore_failure=True,
+                    ),
+                ),
+            )
+        )
+
+    # One uninstall per CORE, not per radio: several gNBs (and a whole simulated
+    # fleet) may point at one core, and its release is deployed once.
+    for core_plan in reversed(plan.cores):
+        if core_plan.gnb_count == 0:
+            continue
+        core = core_plan.core
+        steps.append(
+            Step(
+                name=f"core-{core.id}",
+                title=f"core {core.id}: uninstall (NADs and PVC removed with the release)",
+                commands=(
+                    Command(
+                        argv=("helm", "uninstall", CORE_RELEASE, "-n", core.namespace),
                         ignore_failure=True,
                     ),
                 ),
@@ -476,6 +516,76 @@ def _core_step(core_plan, outdir: Path) -> Step:
             ),
         ),
     )
+
+
+def _ueransim_releases(plan: AddressPlan):
+    """The simulated fleets, grouped into releases (see render.ueransim)."""
+    from .render import ueransim as ueransim_render
+
+    return ueransim_render.releases(plan)
+
+
+def _ueransim_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
+    """One step per simulated fleet: ``kind: ueransim`` entries in ``gnbs[]``.
+
+    The chart creates its own N2/N3 NADs, its gNB StatefulSets and the UE
+    StatefulSets from the rendered values, so the step is a single Helm upgrade
+    plus one explicit wait per gNB.  The wait is per gNB on purpose: a fleet
+    that came up with one member missing should name that member, not report
+    "release not ready".
+    """
+    steps: list[Step] = []
+    for release in _ueransim_releases(plan):
+        values = outdir / release.values_path
+        commands: list[Command] = [
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    release.name,
+                    UERANSIM_CHART,
+                    "-n",
+                    release.namespace,
+                    "--create-namespace",
+                    "-f",
+                    str(values),
+                    "--wait",
+                    "--timeout",
+                    HELM_TIMEOUT,
+                ),
+                cwd=RAN_CHARTS_DIR,
+                note=(
+                    "values carry the derived N2/N3 addresses, the IMSI block "
+                    "and the switch each gNB is attached to"
+                ),
+            )
+        ]
+        for pair in release.pairs:
+            commands.append(
+                Command(
+                    argv=(
+                        "kubectl",
+                        "-n",
+                        release.namespace,
+                        "rollout",
+                        "status",
+                        f"statefulset/{release.name}-gnb-{pair.pair.gnb.id}",
+                        "--timeout=300s",
+                    ),
+                )
+            )
+        steps.append(
+            Step(
+                name=release.name,
+                title=(
+                    f"simulated gNBs for core {release.core_id}: "
+                    f"{len(release.pairs)} x ueransim in {release.namespace}"
+                ),
+                commands=tuple(commands),
+            )
+        )
+    return steps
 
 
 def _nic_steps(plan: AddressPlan, outdir: Path) -> list[Step]:

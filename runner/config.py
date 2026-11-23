@@ -24,6 +24,7 @@ from typing import Any, Mapping
 
 import yaml
 
+from . import fabric
 from .errors import ConfigError
 
 #: What the ops WorkflowTemplate allows ONE run to take (activeDeadlineSeconds
@@ -61,6 +62,10 @@ _CRON_STEP = re.compile(r"^\*/(\d+)$")
 #: apply time, on the node, after the DaemonSet is already rolling -- so the
 #: shape is checked here instead.
 MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
+
+#: The one attachment value that is not a switch name: traffic for that plane
+#: never enters the emulated fabric and the gNB sits on the core's own subnets.
+ATTACH_DIRECT = "direct"
 
 
 def cron_interval_seconds(schedule: str) -> int | None:
@@ -282,22 +287,44 @@ class NodeFacts:
 
 @dataclass(frozen=True)
 class Transport:
-    """The transport network.  Singleton: one ONOS + one Mininet pod."""
+    """The transport network.  Singleton: one ONOS + one Mininet pod.
+
+    ``topology`` is **required** when the transport is enabled: the runner does
+    not generate a fabric of its own.  It names a topology document (see
+    :mod:`runner.fabric` for where it is looked up), whose switches are the
+    attachment points and whose addresses the generated access subnets must
+    avoid.
+    """
 
     enabled: bool
     namespace: str = "tp-net"
     node: str | None = None
+    topology: str | None = None
+
+    @property
+    def switches(self) -> tuple[str, ...]:
+        """Switch names an ``attach`` value may use (none when disabled)."""
+        if not self.enabled or self.topology is None:
+            return ()
+        return fabric.usable_switches(self.topology)
 
 
 @dataclass(frozen=True)
 class Core:
-    """A 5G core, and where its two halves run.
+    """A 5G core, and where its two halves run and attach.
 
     The core is not a single placement: it is a control plane (AMF, SMF, NRF,
     NSSF, AUSF, UDM, UDR, PCF, MongoDB, webui) that anchors N2, and a UPF that
     anchors N3.  Both are stated explicitly in the file -- the UPF is never
     inferred from whichever node happens to host the radio, because that made
     the config say one thing and the cluster do another.
+
+    Each half also says WHERE it joins the emulated fabric: ``amf_attach`` and
+    ``upf_attach`` hold a switch name, or ``None`` for direct (no fabric on that
+    plane -- the NF stays on the core's own subnets and the gNBs reach it over
+    the node NICs).  The two planes are independent, so a core may, for example,
+    carry control traffic through a high-latency emulated path while its user
+    plane stays direct.
     """
 
     id: str
@@ -308,21 +335,39 @@ class Core:
     #: Node running the UPF.  Its ``cni_iface`` carries the UPF's N3 macvlan.
     #: Defaults to ``control_node``, i.e. the whole core in one place.
     upf_node: str | None
-    via_transport: bool
+    #: Switch the AMF's N2 host attaches to, or ``None`` for direct.
+    amf_attach: str | None = None
+    #: Switch the UPF's N3 host attaches to, or ``None`` for direct.
+    upf_attach: str | None = None
+
+    @property
+    def amf_via_transport(self) -> bool:
+        return self.amf_attach is not None
+
+    @property
+    def upf_via_transport(self) -> bool:
+        return self.upf_attach is not None
+
+    @property
+    def via_transport(self) -> bool:
+        """True when either plane uses the fabric (kept for callers that only
+        need "is this core behind the transport at all")."""
+        return self.amf_via_transport or self.upf_via_transport
 
 
 class GnbKind(StrEnum):
     """The gNB **software**: which implementation a ``gnbs[]`` entry deploys.
 
     One gNB per entry, but not one implementation forever: OCUDU is the
-    reference today, OpenAirInterface is the intended alternative.  The value
-    selects the renderer (chart values, image, config-file format) and the
-    Deployment name the gates look for, so adding an implementation is a new
-    module plus an entry in :data:`SUPPORTED_GNB_KINDS` -- nothing else in the
-    runner needs to know which one is running.
+    reference today, UERANSIM is the simulated fleet, OpenAirInterface is the
+    intended alternative.  The value selects the renderer (chart values, image,
+    config-file format) and the Deployment the gates look for, so adding an
+    implementation is a new module plus an entry in :data:`SUPPORTED_GNB_KINDS`
+    -- nothing else in the runner needs to know which one is running.
     """
 
     OCUDU = "ocudu"
+    UERANSIM = "ueransim"
     OAI = "oai"
 
 
@@ -358,7 +403,7 @@ class RadioFrontend(StrEnum):
 #: alternative (quietly rendering the OCUDU monolithic gNB anyway) would bring up
 #: something the file does not describe, and the first symptom would be a cell
 #: that starts and never carries traffic.
-SUPPORTED_GNB_KINDS: tuple[GnbKind, ...] = (GnbKind.OCUDU,)
+SUPPORTED_GNB_KINDS: tuple[GnbKind, ...] = (GnbKind.OCUDU, GnbKind.UERANSIM)
 SUPPORTED_GNB_SPLITS: tuple[GnbSplit, ...] = (GnbSplit.MONOLITHIC,)
 SUPPORTED_RADIO_FRONTENDS: tuple[RadioFrontend, ...] = (RadioFrontend.ORAN,)
 
@@ -393,12 +438,17 @@ class Radio:
     The hardware is per RADIO, not per node: a machine can host two gNBs on two
     NICs (or two VFs of one NIC), so ``pf``/``vf_pci``/``sriov_resource``/``ru_mac``
     belong here.  Keeping them at node level is what forced "one gNB per node".
+
+    A simulated gNB (``kind: ueransim``) has no radio hardware and no gNB
+    identity of its own: UERANSIM derives the gNB id from the position of the
+    entry inside its release, so ``gnb_id``/``pci`` are ``None`` there and the
+    config refuses them rather than keeping a second, wrong identity.
     """
 
     plmn: Plmn
     tac: int
-    gnb_id: int
-    pci: int
+    gnb_id: int | None
+    pci: int | None
     slices: tuple[int, ...]
     #: How the radio front end is attached.  See :class:`RadioFrontend`.
     frontend: RadioFrontend = RadioFrontend.ORAN
@@ -414,6 +464,19 @@ class Radio:
 
 
 @dataclass(frozen=True)
+class Ues:
+    """The simulated UEs one (simulated) gNB serves.
+
+    ``count`` is per gNB, not per entry: a ``count: 3`` group deploys three
+    gNBs, each with its own IMSI block, so scaling the fleet does not resize
+    the UEs of the gNBs that already exist.
+    """
+
+    count: int
+    pod_size: int
+
+
+@dataclass(frozen=True)
 class Gnb:
     id: str
     namespace: str
@@ -424,6 +487,19 @@ class Gnb:
     kind: GnbKind = GnbKind.OCUDU
     #: Where the CU/DU boundary is.  See :class:`GnbSplit`.
     split: GnbSplit = GnbSplit.MONOLITHIC
+    #: Switch the N2 path enters the emulated fabric on, or ``None`` for direct.
+    attach_n2: str | None = None
+    #: Switch the N3 path enters the emulated fabric on, or ``None`` for direct.
+    attach_n3: str | None = None
+    #: Simulated UEs served by this gNB.  Only a simulated gNB has any.
+    ues: Ues | None = None
+    #: Per-gNB traffic override for the simulator (``traffic`` in the entry).
+    #: Only a simulated gNB has any; validated against the chart's keys.
+    traffic: Mapping[str, Any] | None = None
+
+    @property
+    def simulated(self) -> bool:
+        return self.kind is GnbKind.UERANSIM
 
 
 @dataclass(frozen=True)
@@ -550,6 +626,21 @@ def _as_str(value: Any, where: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{where}: expected a non-empty string, got {value!r}")
     return value.strip()
+
+
+#: Why each real-radio key is refused on a simulated gNB.  Used verbatim in the
+#: error, so the message says what the runner would otherwise have ignored.
+_SIMULATED_REFUSAL = {
+    "frontend": "radio front end (it sends NGAP/GTP-U over ordinary sockets)",
+    "pf": "fronthaul NIC",
+    "vf_pci": "SR-IOV VF",
+    "sriov_resource": "SR-IOV resource",
+    "ru_mac": "radio unit MAC",
+    "gnb_id": "identity of its own (UERANSIM derives it from its position in "
+    "the release)",
+    "pci": "cell identity of its own (UERANSIM derives it from its position in "
+    "the release)",
+}
 
 
 def _as_cron(value: Any, where: str) -> str:
@@ -861,14 +952,105 @@ def _parse_nic(raw: Any, where: str) -> NicTuning:
 
 def _parse_transport(raw: Any) -> Transport:
     data = _require_mapping(raw, "transport")
-    _reject_unknown(data, {"enabled", "namespace", "node"}, "transport")
+    _reject_unknown(data, {"enabled", "namespace", "node", "topology"}, "transport")
     enabled = _as_bool(data.get("enabled", True), "transport.enabled")
     node = data.get("node")
+    topology = data.get("topology")
+    if enabled and topology is None:
+        # No built-in fabric: the switches an `attach` may name and the
+        # addresses the generated gateways must avoid both come from this file.
+        raise ConfigError(
+            "transport.topology: required when transport.enabled is true. Name "
+            "the topology document the emulated network is built from (e.g. "
+            "'ka6g-reference.json'; see the topologies/ directory)."
+        )
+    if topology is not None:
+        name = _as_str(topology, "transport.topology")
+        # A disabled transport ignores `attach` and `topology` so that one line
+        # turns the emulated network off without deleting the attachment plan;
+        # a file that cannot be read is still reported here, because enabling
+        # the transport later must not be the moment it fails.
+        fabric.load(name)
+        topology = name
     return Transport(
         enabled=enabled,
         namespace=_as_str(data.get("namespace", "tp-net"), "transport.namespace"),
         node=_as_str(node, "transport.node") if node else None,
+        topology=topology,
     )
+
+
+def _parse_attach_value(
+    value: Any, where: str, enabled: bool, switches: tuple[str, ...]
+) -> str | None:
+    """One attachment point: a fabric switch, or ``direct`` (``None``).
+
+    With the transport network disabled nothing can attach to it, so every
+    value -- a switch name included -- resolves to direct.  That is what lets a
+    scenario keep its attachment plan and turn the emulated network off with one
+    line; :func:`_validate` reports it once.
+    """
+    name = _as_str(value, where)
+    if not enabled or name == ATTACH_DIRECT:
+        return None
+    if name not in switches:
+        raise ConfigError(
+            f"{where}: {name!r} is not a switch of the emulated fabric. Use one "
+            f"of {', '.join(switches)}, or {ATTACH_DIRECT!r} to bypass it."
+        )
+    return name
+
+
+def _parse_attach(
+    raw: Any,
+    where: str,
+    *,
+    enabled: bool,
+    planes: tuple[str, str],
+    switches: tuple[str, ...],
+) -> tuple[str | None, str | None]:
+    """Normalise an ``attach`` block into one value per plane.
+
+    Three shapes are accepted, so the common cases stay short:
+
+    ``attach: s3``          both planes enter the fabric at ``s3``
+    ``attach: direct``      neither plane uses the fabric
+    ``attach: {n2: s1, n3: direct}``  one value per plane
+
+    There is **no default**: with a topology that comes from a file, guessing a
+    switch would either fail late or attach a path somewhere the scenario did
+    not ask for.  When the transport network is disabled nothing can attach to
+    it, so ``attach`` may be omitted and any value -- a switch name included --
+    resolves to direct; :func:`_validate` says so once.
+    """
+    if raw is None:
+        if enabled:
+            raise ConfigError(
+                f"{where}: required when transport.enabled is true. Name the "
+                f"switch each plane enters the fabric on "
+                f"({{{planes[0]}: <switch>, {planes[1]}: <switch>}}, a single "
+                f"switch, or {ATTACH_DIRECT!r} to stay off the fabric)."
+            )
+        return None, None
+    if isinstance(raw, str):
+        value = _parse_attach_value(raw, where, enabled, switches)
+        return value, value
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, set(planes), where)
+    out: list[str | None] = []
+    for plane in planes:
+        if plane not in data:
+            if not enabled:
+                out.append(None)
+                continue
+            raise ConfigError(
+                f"{where}.{plane}: required -- name a switch of "
+                f"{', '.join(switches)} or {ATTACH_DIRECT!r}"
+            )
+        out.append(
+            _parse_attach_value(data[plane], f"{where}.{plane}", enabled, switches)
+        )
+    return out[0], out[1]
 
 
 def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
@@ -882,7 +1064,7 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
         data = _require_mapping(item, where)
         _reject_unknown(
             data,
-            {"id", "namespace", "node", "control_node", "upf_node", "transport"},
+            {"id", "namespace", "node", "control_node", "upf_node", "transport", "attach"},
             where,
         )
         core_id = _as_str(_require(data, "id", where), f"{where}.id")
@@ -894,9 +1076,36 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
             )
         control = data.get("control_node", data.get("node"))
         upf = data.get("upf_node")
-        via_transport = _as_bool(
-            data.get("transport", transport.enabled), f"{where}.transport"
-        )
+        if "attach" in data and "transport" in data:
+            raise ConfigError(
+                f"{where}: `transport` is the older spelling of a whole-core "
+                f"choice; use `attach` (which can also name one switch per "
+                f"plane) and drop `transport`"
+            )
+        if "transport" in data:
+            via_transport = _as_bool(data["transport"], f"{where}.transport")
+            if via_transport:
+                raise ConfigError(
+                    f"{where}.transport: true asks for the emulated network but "
+                    f"does not say where it attaches. Use `attach` with the "
+                    f"switches from the topology document (or "
+                    f"`transport: false` / `attach: {ATTACH_DIRECT}`)."
+                )
+            amf_attach, upf_attach = _parse_attach(
+                ATTACH_DIRECT,
+                f"{where}.transport",
+                enabled=transport.enabled,
+                planes=("amf", "upf"),
+                switches=transport.switches if transport.enabled else (),
+            )
+        else:
+            amf_attach, upf_attach = _parse_attach(
+                data.get("attach"),
+                f"{where}.attach",
+                enabled=transport.enabled,
+                planes=("amf", "upf"),
+                switches=transport.switches if transport.enabled else (),
+            )
         control_node = _as_str(control, f"{where}.control_node") if control else None
         cores.append(
             Core(
@@ -908,36 +1117,44 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
                 upf_node=(
                     _as_str(upf, f"{where}.upf_node") if upf else control_node
                 ),
-                via_transport=via_transport,
+                amf_attach=amf_attach,
+                upf_attach=upf_attach,
             )
         )
     return tuple(cores)
 
 
-def _parse_radio(raw: Any, where: str) -> Radio:
+def _parse_radio(raw: Any, where: str, *, simulated: bool) -> Radio:
     data = _require_mapping(raw if raw is not None else {}, where)
-    _reject_unknown(
-        data,
-        {
-            "frontend",
-            "pf",
-            "vf_pci",
-            "sriov_resource",
-            "ru_mac",
-            "plmn",
-            "tac",
-            "gnb_id",
-            "pci",
-            "slices",
-        },
-        where,
-    )
-    slices_raw = data.get("slices", list(DEFAULT_SLICES))
+    hardware_keys = {"frontend", "pf", "vf_pci", "sriov_resource", "ru_mac"}
+    identity_keys = {"gnb_id", "pci"}
+    allowed = {"plmn", "tac", "slices"}
+    allowed |= set() if simulated else hardware_keys | identity_keys
+    # Refuse the keys this kind cannot honour instead of ignoring them: a
+    # simulated gNB has no fronthaul and derives its identity from its position
+    # in the release, so keeping either here would describe something else.
+    for key in sorted((hardware_keys | identity_keys) - allowed):
+        if key in data:
+            raise ConfigError(
+                f"{where}.{key}: a simulated gNB has no {_SIMULATED_REFUSAL[key]}; "
+                f"remove it (a `kind: ueransim` entry accepts "
+                f"{', '.join(sorted(allowed))})"
+            )
+    _reject_unknown(data, allowed, where)
+    slices_raw = data.get("slices", [1] if simulated else list(DEFAULT_SLICES))
     if not isinstance(slices_raw, list) or not slices_raw:
         raise ConfigError(f"{where}.slices: expected a non-empty list of SSTs")
     slices = tuple(_as_int(sst, f"{where}.slices[]") for sst in slices_raw)
     if len(set(slices)) != len(slices):
         raise ConfigError(f"{where}.slices: duplicate SST values")
+    if simulated and slices != (1,):
+        # The chart's gNB and UE configs both hardcode `sst: 1`; accepting
+        # anything else here would make the core serve a slice the simulator
+        # never asks for, which looks like a core fault.
+        raise ConfigError(
+            f"{where}.slices: a simulated gNB announces SST 1 only (the UERANSIM "
+            f"chart's gNB and UE configs are fixed); drop the key or use [1]"
+        )
     ru_mac = data.get("ru_mac")
     if ru_mac is not None:
         ru_mac = _as_str(ru_mac, f"{where}.ru_mac").lower()
@@ -948,14 +1165,22 @@ def _parse_radio(raw: Any, where: str) -> Radio:
     return Radio(
         plmn=parse_plmn(data.get("plmn", DEFAULT_PLMN), f"{where}.plmn"),
         tac=_as_int(data.get("tac", DEFAULT_TAC), f"{where}.tac"),
-        gnb_id=_as_int(_require(data, "gnb_id", where), f"{where}.gnb_id"),
-        pci=_as_int(data.get("pci", 1), f"{where}.pci"),
+        gnb_id=(
+            None
+            if simulated
+            else _as_int(_require(data, "gnb_id", where), f"{where}.gnb_id")
+        ),
+        pci=None if simulated else _as_int(data.get("pci", 1), f"{where}.pci"),
         slices=slices,
-        frontend=_choice(
-            data.get("frontend", RadioFrontend.ORAN.value),
-            RadioFrontend,
-            f"{where}.frontend",
-            SUPPORTED_RADIO_FRONTENDS,
+        frontend=(
+            RadioFrontend.ORAN
+            if simulated
+            else _choice(
+                data.get("frontend", RadioFrontend.ORAN.value),
+                RadioFrontend,
+                f"{where}.frontend",
+                SUPPORTED_RADIO_FRONTENDS,
+            )
         ),
         pf=_as_str(data["pf"], f"{where}.pf") if data.get("pf") else None,
         vf_pci=(
@@ -1007,7 +1232,58 @@ def _resolve_radio(
     )
 
 
-def _parse_gnbs(raw: Any, nodes: Mapping[str, NodeFacts]) -> tuple[Gnb, ...]:
+#: Keys the UERANSIM chart reads under `traffic`.  Kept in one place so a typo in
+#: the scenario fails here instead of being silently dropped by the chart.
+TRAFFIC_KEYS = {
+    "enabled",
+    "serverAddress",
+    "serverPortBase",
+    "bitrate",
+    "retrySeconds",
+    "connectTimeoutMs",
+}
+
+
+def _parse_ues(raw: Any, where: str) -> Ues:
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, {"count", "podSize"}, where)
+    count = _as_int(data.get("count", 0), f"{where}.count")
+    if count < 0:
+        raise ConfigError(f"{where}.count: must be >= 0, got {count}")
+    # One pod per gNB is the sane default: a large fleet otherwise turns into one
+    # pod per UE, and the UE pods are not what this testbed is measuring.
+    pod_size = _as_int(data.get("podSize", max(1, count)), f"{where}.podSize")
+    if pod_size < 1:
+        raise ConfigError(f"{where}.podSize: must be >= 1, got {pod_size}")
+    return Ues(count=count, pod_size=pod_size)
+
+
+def _parse_traffic(raw: Any, where: str) -> Mapping[str, Any]:
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, TRAFFIC_KEYS, where)
+    if "enabled" in data:
+        _as_bool(data["enabled"], f"{where}.enabled")
+    if data.get("enabled") and not data.get("serverAddress"):
+        raise ConfigError(
+            f"{where}.serverAddress: required when traffic is enabled (it is the "
+            f"iperf3 receiver the simulated UEs send to)"
+        )
+    return dict(data)
+
+
+def _parse_gnbs(
+    raw: Any, nodes: Mapping[str, NodeFacts], transport: Transport
+) -> tuple[Gnb, ...]:
+    """Parse ``gnbs[]``, expanding a simulated fleet into individual gNBs.
+
+    A ``kind: ueransim`` entry is a *fleet*: ``count`` simulated gNBs, each with
+    its own addresses, its own switch attachment and its own IMSI block.  They
+    are expanded here so that everything downstream -- the address plan, the
+    topology, the gates' catalog -- sees plain gNBs and never has to know that
+    one line of the file produced several of them.  Their ids are
+    ``<id>-<n>``, stated rather than implied: a count that changes must rename
+    nothing that already exists.
+    """
     if raw is None:
         raise ConfigError("gnbs: required (at least one gNB must be declared)")
     if not isinstance(raw, list) or not raw:
@@ -1017,37 +1293,93 @@ def _parse_gnbs(raw: Any, nodes: Mapping[str, NodeFacts]) -> tuple[Gnb, ...]:
         where = f"gnbs[{index}]"
         data = _require_mapping(item, where)
         _reject_unknown(
-            data, {"id", "namespace", "node", "core", "kind", "split", "radio"}, where
-        )
-        node_name = _as_str(_require(data, "node", where), f"{where}.node")
-        radio = _resolve_radio(
-            _parse_radio(data.get("radio"), f"{where}.radio"),
-            nodes.get(node_name),
+            data,
+            {
+                "id",
+                "namespace",
+                "node",
+                "core",
+                "kind",
+                "split",
+                "radio",
+                "attach",
+                "count",
+                "ues",
+                "traffic",
+            },
             where,
         )
-        gnbs.append(
-            Gnb(
-                id=_as_str(_require(data, "id", where), f"{where}.id"),
-                namespace=_as_str(
-                    _require(data, "namespace", where), f"{where}.namespace"
-                ),
-                node=node_name,
-                core=_as_str(_require(data, "core", where), f"{where}.core"),
-                radio=radio,
-                kind=_choice(
-                    data.get("kind", GnbKind.OCUDU.value),
-                    GnbKind,
-                    f"{where}.kind",
-                    SUPPORTED_GNB_KINDS,
-                ),
-                split=_choice(
-                    data.get("split", GnbSplit.MONOLITHIC.value),
-                    GnbSplit,
-                    f"{where}.split",
-                    SUPPORTED_GNB_SPLITS,
-                ),
-            )
+        kind = _choice(
+            data.get("kind", GnbKind.OCUDU.value),
+            GnbKind,
+            f"{where}.kind",
+            SUPPORTED_GNB_KINDS,
         )
+        simulated = kind is GnbKind.UERANSIM
+        for key in ("count", "ues", "traffic"):
+            if key in data and not simulated:
+                raise ConfigError(
+                    f"{where}.{key}: only a simulated gNB (`kind: ueransim`) has "
+                    f"a fleet to size; remove it or set that kind"
+                )
+        count = _as_int(data.get("count", 1), f"{where}.count")
+        if count < 1:
+            raise ConfigError(
+                f"{where}.count: a simulated gNB group needs at least one gNB"
+            )
+        ues = (
+            _parse_ues(data["ues"], f"{where}.ues")
+            if data.get("ues") is not None
+            else None
+        )
+        traffic = (
+            _parse_traffic(data["traffic"], f"{where}.traffic")
+            if data.get("traffic") is not None
+            else None
+        )
+
+        node_name = _as_str(_require(data, "node", where), f"{where}.node")
+        radio = _parse_radio(data.get("radio"), f"{where}.radio", simulated=simulated)
+        if not simulated:
+            radio = _resolve_radio(radio, nodes.get(node_name), where)
+        attach_n2, attach_n3 = _parse_attach(
+            data.get("attach"),
+            f"{where}.attach",
+            enabled=transport.enabled,
+            planes=("n2", "n3"),
+            switches=transport.switches if transport.enabled else (),
+        )
+        entry_id = _as_str(_require(data, "id", where), f"{where}.id")
+        namespace = _as_str(
+            _require(data, "namespace", where), f"{where}.namespace"
+        )
+        core_id = _as_str(_require(data, "core", where), f"{where}.core")
+        split = _choice(
+            data.get("split", GnbSplit.MONOLITHIC.value),
+            GnbSplit,
+            f"{where}.split",
+            SUPPORTED_GNB_SPLITS,
+        )
+
+        instances = range(1, count + 1) if simulated else (1,)
+        for ordinal in instances:
+            gnbs.append(
+                Gnb(
+                    # A simulated fleet always numbers its members, even a fleet
+                    # of one: the id must not change when `count` grows.
+                    id=f"{entry_id}-{ordinal}" if simulated else entry_id,
+                    namespace=namespace,
+                    node=node_name,
+                    core=core_id,
+                    radio=radio,
+                    kind=kind,
+                    split=split,
+                    attach_n2=attach_n2,
+                    attach_n3=attach_n3,
+                    ues=ues,
+                    traffic=traffic,
+                )
+            )
     return tuple(gnbs)
 
 
@@ -1069,6 +1401,10 @@ def _validate(testbed: Testbed) -> list[str]:
                 f" (declared: {', '.join(sorted(testbed.nodes)) or 'none'})"
             )
             continue
+        if gnb.simulated:
+            # A simulator has no fronthaul: its N2/N3 are ordinary pod
+            # interfaces, so there is no VF, PF or O-RU to check.
+            continue
         if gnb.radio.frontend is not RadioFrontend.ORAN:
             continue
         # An O-RAN fronthaul is one VF of one NIC on that node.  Which NIC is a
@@ -1083,7 +1419,9 @@ def _validate(testbed: Testbed) -> list[str]:
 
     # The host preparation block exists to feed a radio: it is applied to the
     # host of a gNB, so a node that hosts none is almost certainly a copy/paste.
-    gnb_nodes = {gnb.node for gnb in testbed.gnbs}
+    # Simulated gNBs are not radios -- they have no NIC to prepare -- so they
+    # do not make such a block meaningful.
+    gnb_nodes = {gnb.node for gnb in testbed.gnbs if not gnb.simulated}
     for name, facts in testbed.nodes.items():
         if facts.nics and name not in gnb_nodes:
             warnings.append(
@@ -1223,11 +1561,19 @@ def _validate(testbed: Testbed) -> list[str]:
             )
 
     # -- uniqueness ------------------------------------------------------- //
+    # A gNB namespace holds one OCUDU release, whose name is fixed, so two real
+    # gNBs cannot share one.  Simulated gNBs are different: they are grouped
+    # into one release per (namespace, core), so a fleet of them always shares
+    # its namespace and several groups may share it as long as their cores
+    # differ.
     for label, values in (
         ("cores[].id", [c.id for c in testbed.cores]),
         ("cores[].namespace", [c.namespace for c in testbed.cores]),
         ("gnbs[].id", [g.id for g in testbed.gnbs]),
-        ("gnbs[].namespace", [g.namespace for g in testbed.gnbs]),
+        (
+            "gnbs[].namespace",
+            [g.namespace for g in testbed.gnbs if not g.simulated],
+        ),
     ):
         seen: set[str] = set()
         for value in values:
@@ -1284,20 +1630,95 @@ def _validate(testbed: Testbed) -> list[str]:
                 )
 
     # -- transport consistency -------------------------------------------- //
-    users = [c.id for c in testbed.cores if c.via_transport]
-    if users and not testbed.transport.enabled:
-        errors.append(
-            f"cores[].transport: {', '.join(users)} request the transport network "
-            f"but transport.enabled is false (use transport: false, or enable it)"
-        )
-    if testbed.transport.enabled and not users:
+    # A plane can only enter the fabric if the core half it talks to is there:
+    # the AMF returns N2 through its access route, so an AMF that was told to
+    # stay direct cannot answer a radio that routed N2 through the emulated
+    # network (it would have no gateway to send the reply to).  The reverse is
+    # fine -- a direct radio reaches a fabric-attached AMF over the shared
+    # subnet -- so only this direction is refused.
+    cores_by_id = {c.id: c for c in testbed.cores}
+    for gnb in testbed.gnbs:
+        core = cores_by_id.get(gnb.core)
+        if core is None:
+            continue  # already reported as an unknown core
+        for plane, attach, half, core_attach in (
+            ("n2", gnb.attach_n2, "AMF", core.amf_attach),
+            ("n3", gnb.attach_n3, "UPF", core.upf_attach),
+        ):
+            if attach is not None and core_attach is None:
+                errors.append(
+                    f"gnbs[{gnb.id}].attach.{plane}: {attach!r} sends this plane "
+                    f"through the emulated fabric, but core {core.id!r} declares "
+                    f"its {half} as {ATTACH_DIRECT!r}. Attach the {half} too "
+                    f"(cores[].attach) or set this plane to {ATTACH_DIRECT!r}."
+                )
+
+    if not testbed.transport.enabled:
+        # One flag turns the emulated network off without touching the
+        # attachment plan, so every plane is direct and the switches in the file
+        # are inert.  Said once, not per entry.
         warnings.append(
-            "transport.enabled is true but no core uses it; the transport network "
-            "will be deployed and stay unused"
+            "transport.enabled is false: every `attach` point is ignored and all "
+            "gNB/core planes connect directly"
+        )
+
+    uses_fabric = any(c.via_transport for c in testbed.cores) or any(
+        gnb.attach_n2 or gnb.attach_n3 for gnb in testbed.gnbs
+    )
+    if testbed.transport.enabled and not uses_fabric:
+        warnings.append(
+            "transport.enabled is true but no core half or gNB attaches to it, "
+            "so the transport network is NOT deployed: attach at least one "
+            "plane, or set transport.enabled: false"
         )
     unused_cores = core_ids - set(by_core)
     for core_id in sorted(unused_cores):
         warnings.append(f"core {core_id!r} has no gNB attached to it")
+
+    # -- simulated gNBs: one release per (namespace, core) ------------------ //
+    # The UERANSIM chart takes the AMF address, the node and the macvlan parent
+    # NIC as release-wide values, so everything it deploys must agree on them.
+    # Grouping is (namespace, core) -- two groups that share both are one
+    # release, and a difference the chart cannot express is refused here.
+    releases: dict[tuple[str, str], list[Gnb]] = {}
+    for gnb in testbed.gnbs:
+        if gnb.simulated:
+            releases.setdefault((gnb.namespace, gnb.core), []).append(gnb)
+    for (namespace, core_id), fleet in releases.items():
+        where = f"simulated gNBs of {namespace}/{core_id}"
+        first = fleet[0]
+        for other in fleet[1:]:
+            if other.node != first.node:
+                errors.append(
+                    f"{where}: {first.id!r} runs on {first.node!r} and "
+                    f"{other.id!r} on {other.node!r}, but they are one Helm "
+                    f"release and the chart takes `network.master` and the node "
+                    f"selector once. Put them on one node, or in namespaces of "
+                    f"their own."
+                )
+            if other.traffic != first.traffic:
+                errors.append(
+                    f"{where}: {first.id!r} and {other.id!r} carry different "
+                    f"`traffic` settings, but they are one Helm release"
+                )
+    # A core attached to the fabric whose radios all bypass it has an idle host
+    # and an idle route: worth saying once, per plane.
+    for core in testbed.cores:
+        radios = by_core.get(core.id, [])
+        if not radios:
+            continue
+        if core.amf_attach is not None and not any(g.attach_n2 for g in radios):
+            warnings.append(
+                f"core {core.id!r}: the AMF attaches to {core.amf_attach} but no "
+                f"gNB sends N2 through the fabric; that path is unused "
+                f"(`attach: direct` would drop it)"
+            )
+        if core.upf_attach is not None and not any(g.attach_n3 for g in radios):
+            warnings.append(
+                f"core {core.id!r}: the UPF attaches to {core.upf_attach} but no "
+                f"gNB sends N3 through the fabric; that path is unused "
+                f"(`attach: direct` would drop it)"
+            )
 
     # -- where the user plane runs ------------------------------------------ //
     # With the transport network the UPF's N3 is routed: the gNB hands packets
@@ -1311,7 +1732,7 @@ def _validate(testbed: Testbed) -> list[str]:
         radios = [g for g in testbed.gnbs if g.core == core.id]
         if not radios or core.upf_node is None:
             continue
-        routed = testbed.transport.enabled and core.via_transport
+        routed = testbed.transport.enabled and core.upf_attach is not None
         if routed:
             continue
         gnb_nodes = {g.node for g in radios}
@@ -1528,7 +1949,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     nodes = _parse_nodes(_require(data, "nodes", "testbed"))
     transport = _parse_transport(data.get("transport") or {"enabled": False})
     cores = _parse_cores(data.get("cores"), transport)
-    gnbs = _parse_gnbs(data.get("gnbs"), nodes)
+    gnbs = _parse_gnbs(data.get("gnbs"), nodes, transport)
     nori = _parse_nori(data.get("nori"))
     xapps = _parse_xapps(data.get("xapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))

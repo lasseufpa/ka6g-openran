@@ -155,16 +155,42 @@ def _validate(plan) -> int:
     print(f"  pairs: {len(plan.pairs)}")
     for pair in plan.pairs:
         gnb, core = pair.pair.gnb, pair.pair.core
-        mode = "via transport" if pair.uses_transport else "direct"
         print(
             f"    {gnb.id} -> {core.id}: {gnb.namespace}/{core.namespace} "
-            f"({mode}), node {gnb.node}"
+            f"on node {gnb.node}"
         )
         # The three selectors are the ones a future scenario will change, so
-        # `validate` names them rather than leaving them implicit.
+        # `validate` names them rather than leaving them implicit.  A simulated
+        # gNB has no radio hardware at all, so naming a frontend for it would
+        # suggest one exists.
+        if gnb.simulated:
+            print(f"      {gnb.kind.value} / {gnb.split.value} / no radio (simulated)")
+        else:
+            print(
+                f"      {gnb.kind.value} / {gnb.split.value} / "
+                f"{gnb.radio.frontend.value} radio"
+            )
+        # Where each plane enters the emulated network (or that it does not).
         print(
-            f"      {gnb.kind.value} / {gnb.split.value} / "
-            f"{gnb.radio.frontend.value} radio"
+            f"      N2 via {pair.n2_switch or 'direct'}, "
+            f"N3 via {pair.n3_switch or 'direct'}"
+        )
+        if pair.ue_count:
+            print(
+                f"      simulated UEs: {pair.ue_start_imsi} x{pair.ue_count} "
+                f"({pair.ue_pod_size} per pod)"
+            )
+    for core_plan in plan.cores:
+        print(
+            f"    core {core_plan.core.id}: AMF via "
+            f"{core_plan.amf_switch or 'direct'}, UPF via "
+            f"{core_plan.upf_switch or 'direct'}"
+            + (
+                f", subscriber range {core_plan.sim_ue_start_imsi} "
+                f"x{core_plan.sim_ue_count}"
+                if core_plan.sim_ue_count
+                else ""
+            )
         )
     for warning in testbed.warnings:
         print(f"  warning: {warning}")
@@ -369,7 +395,11 @@ def _print_header(plan) -> None:
     print(f"Testbed: {testbed.source or '<memory>'}")
     print(f"  registry      : {cluster.registry}")
     print(f"  access IP     : {cluster.access_ip}")
-    mode = f"mininet ({testbed.transport.namespace})" if plan.uses_transport else "direct"
+    mode = (
+        f"mininet ({testbed.transport.namespace}, {testbed.transport.topology})"
+        if plan.uses_transport
+        else "direct"
+    )
     print(f"  transport     : {mode}")
     print(f"  xApps         : {', '.join(testbed.xapps) or 'none'}")
     print(f"  Argo          : {'enabled' if testbed.argo_enabled else 'disabled'}")

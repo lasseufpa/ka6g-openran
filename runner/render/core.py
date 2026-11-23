@@ -21,6 +21,7 @@ from typing import Any
 
 from ..addressing import AddressPlan, CorePlan, PairPlan
 from ..errors import RenderError
+from .credentials import SIM_UE_KEY, SIM_UE_OPC
 
 #: DNNs of the UE pools.  These are part of the 5G payload config, not of the
 #: cluster, so they are constants here rather than user knobs.
@@ -51,7 +52,21 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
     primary = attached[0].pair.gnb
     radio = primary.radio
     slices = _union_slices(attached)
-    uses_transport = attached[0].uses_transport
+
+    # Routes are per PLANE, not per core: a radio may put N2 through the fabric
+    # and keep N3 direct (or the reverse), and the AMF must only be given a
+    # gateway for the paths that really use it.
+    amf_routes = [
+        {"dst": pair.n2_access_net, "gw": _addr_only(core_plan.mininet_n2_gw_ip)}
+        for pair in attached
+        if pair.uses_transport_n2
+    ]
+    upf_routes = [
+        {"dst": pair.n3_access_net, "gw": _addr_only(core_plan.mininet_n3_gw_ip)}
+        for pair in attached
+        if pair.uses_transport_n3
+    ]
+    uses_transport = bool(amf_routes or upf_routes)
 
     if core.control_node is None:  # pragma: no cover - guarded by validation
         raise ValueError(
@@ -97,34 +112,35 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
         },
     }
     if uses_transport:
-        # One route per attached radio: all of them reach the core through the
-        # same pair of Mininet gateways.
-        multus["mininetRoutes"] = {
-            "amf": [
-                {
-                    "dst": pair.n2_access_net,
-                    "gw": _addr_only(core_plan.mininet_n2_gw_ip),
-                }
-                for pair in attached
-            ],
-            "upf": [
-                {
-                    "dst": pair.n3_access_net,
-                    "gw": _addr_only(core_plan.mininet_n3_gw_ip),
-                }
-                for pair in attached
-            ],
+        # One route per attached radio that actually uses that plane: all of
+        # them reach the core through the same pair of Mininet gateways.  An
+        # empty list is meaningful -- it tells the chart this half has no
+        # emulated path -- and renders as `routes: []`, i.e. no route.
+        multus["mininetRoutes"] = {"amf": amf_routes, "upf": upf_routes}
+
+    subscriber_job: dict[str, Any] = {
+        # One entry per S-NSSAI the core serves; exactly one is the default.
+        "slices": [
+            {"sst": sst, "default_indicator": index == 0}
+            for index, sst in enumerate(slices)
+        ]
+    }
+    if core_plan.sim_ue_count:
+        # The simulated fleet is provisioned by the SAME Job that creates the
+        # subscribers, from the same derived block the UERANSIM values use.
+        # Leaving the chart's own range in place would provision a second, unused
+        # population -- and the simulators would fail to authenticate.
+        subscriber_job["range"] = {
+            "startImsi": core_plan.sim_ue_start_imsi,
+            "count": core_plan.sim_ue_count,
+            "key": SIM_UE_KEY,
+            "opc": SIM_UE_OPC,
+            "dnn": DNN_DATA,
         }
 
     return {
         "multus": multus,
-        # One entry per S-NSSAI the core serves; exactly one is the default.
-        "subscriberJob": {
-            "slices": [
-                {"sst": sst, "default_indicator": index == 0}
-                for index, sst in enumerate(slices)
-            ]
-        },
+        "subscriberJob": subscriber_job,
         "open5gs": {
             "mongodb": {"nodeSelector": dict(node_selector_core)},
             "amf": {

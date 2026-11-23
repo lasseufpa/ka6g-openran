@@ -119,18 +119,53 @@ nodes:
 # -----------------------------------------------------------------------------
 # Transport network (Mininet + ONOS).  SINGLETON and OPTIONAL.
 #
-# When disabled, every core talks to its gNB directly and the transport step is
-# not created at all.  When enabled, each gNB/core pair is attached to its own
-# node triad in the emulated fabric, so each pair takes a different path.
+# When disabled, every plane is direct and the transport step is not created at
+# all.  When enabled, each gNB plane (N2/N3) and each core half (AMF/UPF) is
+# attached to the switch it names, so each path enters the fabric where you say.
 #
-# WARNING: all pairs share this one Mininet pod.  Adding or removing a pair
-# re-renders the topology and restarts the pod, which interrupts the data path
-# of every existing pair.
+# `topology` is REQUIRED when the transport is enabled: the runner does not
+# generate a fabric of its own.  It names a topology document, looked up in the
+# repository's `topologies/` directory and then in the Mininet chart's
+# `files/` (which ships reusable examples), or given as an absolute path.
+#
+# The document is the fabric: its switches are the only valid `attach` points,
+# and its switches/links/hosts/QoS are kept as they are.  The runner adds one
+# gateway host per attachment to it.  Generated access subnets (10.0.x.0/24) are
+# allocated around any address the document already uses.
+#
+# Shipped in this repository:
+#   ka6g-reference.json      a seven-switch reference fabric (self-contained:
+#                            the s1-s7 names used by this example belong to it)
+#   ka6g-germany-fabric.json the fabric ACTUALLY deployed on this testbed as the
+#                            runner needs it: the `germany` document's 50
+#                            switches and their links, with NO hosts and no
+#                            addressing (the runner adds one gateway host per
+#                            attachment).  Use this one on this site, with the
+#                            real switch names — see
+#                            testbed.mixed.example.yaml.
+# Shipped by the Mininet chart:
+#   germany.json, topology-seven-switches.json
+#
+# These are not interchangeable. `attach` may only name switches of the document
+# you point at, so a config that says `s5` against a seven-switch reference will
+# render a fabric whose switches do not exist on the live one — and applying it
+# replaces the whole fabric (restarting the mininet pod and cutting every path).
+#
+# Set `transport.enabled: false` to deploy without the emulated network: every
+# `attach` point below is then ignored (all planes connect directly) and the
+# runner says so once, so the attachment plan can stay in the file.  If the
+# transport stays enabled but every plane is `direct`, nothing needs the fabric
+# and it is not deployed (with a warning).
+#
+# WARNING: all paths share this one Mininet pod.  Adding or removing an
+# attachment re-renders the topology and restarts the pod, which interrupts the
+# data path of every existing path.
 # -----------------------------------------------------------------------------
 transport:
   enabled: true
   namespace: tp-net
   node: ka6g-dev-wk00
+  topology: ka6g-reference.json
 
 # -----------------------------------------------------------------------------
 # 5G cores.  One namespace per core (so NAD names never need a suffix).
@@ -148,32 +183,57 @@ transport:
 #                 control_node, i.e. the whole core in one place.
 #
 # Each half takes a macvlan on its node's `cni_iface`, so the node you name is
-# the node the pod actually runs on.  With the transport network enabled, N2 and
-# N3 are routed through it to the gNB, wherever the two halves sit; keeping them
+# the node the pod actually runs on.  A half that is attached to the emulated
+# network is reached through it wherever the two halves sit; keeping them
 # together on the core node therefore still puts the whole core behind the
 # transport.  Splitting them is only useful to pin the user plane next to a
 # radio, and in direct mode (no transport, no router) that only works if both
 # nodes share one L2 domain — `runner` warns when you do it.
 #
-# `transport: false` puts this core in direct mode even when the transport
-# network is enabled.  Default: follow `transport.enabled`.
+# `transport: false` is the older spelling of `attach: direct` and is still
+# accepted; do not use both keys on one core.
+#
+# `attach` is REQUIRED while the transport is enabled, and says where each half
+# joins the emulated fabric -- the switch whose gateway host forwards this
+# half's traffic into the emulated network:
+#
+#   attach: s5                     both halves at the same switch (short form)
+#   attach: {amf: s5, upf: s6}     one entry point per plane
+#   attach: direct                 neither -> the core stays on its own /22s and
+#                                  every gNB that talks to it must be direct too
+#
+# The switch names must exist in `transport.topology`.
 # -----------------------------------------------------------------------------
 cores:
   - id: core1
     namespace: core
     control_node: ka6g-dev-wk00
     upf_node: ka6g-dev-wk00
+    attach:
+      amf: s5
+      upf: s6
 
 # -----------------------------------------------------------------------------
 # gNBs.  Each entry names the core it serves: that single link decides the AMF
-# target, the NAD set and the routes.  A gNB inherits its core's transport mode.
+# target, the NAD set and the routes.  Where its traffic enters the emulated
+# network is a separate choice (`attach`, below).
 #
 # One gNB per node (one SR-IOV VF / one O-RU per node).
+#
+# `attach` is REQUIRED while the transport is enabled, and says where each plane
+# of THIS gNB enters the emulated fabric -- the knob that decides the path it
+# takes (and which switch it can be observed on):
+#
+#   attach: {n2: s1, n3: s2}   one switch per plane
+#   attach: s3                 both planes through s3
+#   attach: direct             no fabric at all: the gNB sits on the core's own
+#                              /22 and talks to the AMF/UPF over the node NICs.
+#                              The core half it talks to must be direct too.
 #
 # Three selectors say WHAT runs, so a different implementation is a config
 # change rather than a rewrite.  All three default to today's deployment:
 #
-#   kind      the gNB software       ocudu | oai
+#   kind      the gNB software       ocudu | ueransim
 #   split     the CU/DU boundary      monolithic | cu-du
 #   radio.frontend  the radio side    oran | usrp
 #
@@ -185,6 +245,9 @@ cores:
 #   ocudu  + monolithic + oran      today: OCUDU CU+DU in one pod, an external
 #                                   radio unit on a 7.2 split (needs the node's
 #                                   SR-IOV VF + `ru_mac`).
+#   ueransim                        a SIMULATED gNB (and its UEs) from
+#                                   ran-helm-charts/ka6g-ueransim -- see the
+#                                   `kind: ueransim` example below.
 #   oai                             OpenAirInterface: reserved, needs its own
 #                                   chart, image and config-file format.
 #   cu-du                           CU and DU as separate Deployments: reserved,
@@ -205,6 +268,9 @@ gnbs:
     core: core1
     kind: ocudu             # gNB software
     split: monolithic       # CU and DU in one process
+    attach:
+      n2: s1                # where NGAP enters the emulated network
+      n3: s2                # where GTP-U enters the emulated network
     radio:
       frontend: oran        # 7.2 split to an external radio unit
       plmn: "00101"     # MCC+MNC, 5 or 6 digits
@@ -255,6 +321,58 @@ gnbs:
   #
   # Radios sharing a core are ONE core release; radios with their own core are
   # one release each.
+
+  # ---------------------------------------------------------------------------
+  # SIMULATED gNBs AND UEs (UERANSIM).  One entry declares a fleet.
+  #
+  #   kind: ueransim     the chart ran-helm-charts/ka6g-ueransim deploys it
+  #   count: N           this entry becomes N simulated gNBs, ids `<id>-1` ...
+  #   ues.count          UEs PER simulated gNB
+  #   ues.podSize        nr-ue processes per UE pod (default: all of them)
+  #   attach             same meaning as for a real gNB (switch per plane, or
+  #                      `direct`); every member of the fleet uses it
+  #   traffic            optional continuous UDP traffic (default: disabled)
+  #
+  # There is no per-UE identity to write: the IMSIs are derived from the core's
+  # ordinal (core 1 gets 001010000100000-001010000199999, core 2 the next block)
+  # and the core's subscriber Job is rendered from the same numbers, so the
+  # simulator and the subscriber database cannot disagree.
+  #
+  # A simulated gNB has no radio hardware and no gNB id/PCI of its own: UERANSIM
+  # derives those from its position in the release, so those keys are REFUSED
+  # here rather than silently ignored.
+  #
+  # A fleet is deployed as ONE Helm release per (namespace, core).  Everything
+  # in one release shares the AMF address, the node and the macvlan parent NIC,
+  # so a fleet must stay on one node; a second node is a new namespace (or a new
+  # core).
+  #
+  # A complete scenario with BOTH a real radio and a fleet, ready to copy, is
+  # testbed.mixed.example.yaml.  The Argo loop gates the fleet on (`simGate`) and
+  # hands it (`sims`) to verify-ueransim.sh: pods ready, and UEs holding a PDU
+  # session.
+  #
+  # - id: sim
+  #   namespace: sim
+  #   node: ka6g-dev-wk00
+  #   core: core1
+  #   kind: ueransim
+  #   count: 3                       # three simulated gNBs: sim-1, sim-2, sim-3
+  #   attach:
+  #     n2: s3                       # where their NGAP enters the emulated net
+  #     n3: s7                       # where their GTP-U enters it
+  #   radio:
+  #     plmn: "00101"                # must match the core's other gNBs
+  #     tac: 1
+  #     slices: [1]
+  #   ues:
+  #     count: 20                    # UEs per simulated gNB (60 in total)
+  #     podSize: 10                  # 2 UE pods per gNB
+  #   # traffic:                     # needs the ka6g-iperf-server release
+  #   #   enabled: true
+  #   #   serverAddress: 10.10.61.69
+  #   #   serverPortBase: 5201
+  #   #   bitrate: 100K
 
 # -----------------------------------------------------------------------------
 # RIC xApps.  SINGLETON, deployed in order.  `ccc` needs `kpm` (it consumes the

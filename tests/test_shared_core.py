@@ -18,7 +18,7 @@ from runner.render import core as core_render
 from runner.render import mininet as mininet_render
 from runner.render import topology as topology_render
 from runner.render import xapps as xapps_render
-from tests.conftest import radio_hw
+from tests.conftest import exposed_interfaces, radio_hw
 from runner.steps import build_deploy
 
 
@@ -57,7 +57,14 @@ def test_radios_keep_distinct_access_addressing(shared_core_plan) -> None:
 def test_second_gnb_does_not_consume_more_core_blocks(shared_core_plan) -> None:
     """A second radio must not push the next core's blocks forward."""
     cfg = json.loads(json.dumps(__import__("tests.conftest", fromlist=["x"]).shared_core_config()))
-    cfg["cores"].append({"id": "core2", "namespace": "core-2", "node": "ka6g-dev-wk00"})
+    cfg["cores"].append(
+        {
+            "id": "core2",
+            "namespace": "core-2",
+            "node": "ka6g-dev-wk00",
+            "attach": {"amf": "s5", "upf": "s6"},
+        }
+    )
     cfg["nodes"]["ka6g-dev-wk07"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
@@ -65,6 +72,7 @@ def test_second_gnb_does_not_consume_more_core_blocks(shared_core_plan) -> None:
             "namespace": "ran-3",
             "node": "ka6g-dev-wk07",
             "core": "core2",
+            "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
                 "plmn": "00102",
                 "tac": 2,
@@ -136,16 +144,18 @@ def test_topology_has_one_core_host_pair_and_one_host_per_radio(shared_core_plan
 
 def test_mininet_pod_gets_core_side_once_and_radio_side_per_radio(shared_core_plan) -> None:
     values = mininet_render.render(shared_core_plan)
-    annotation = values["podAnnotations"]["k8s.v1.cni.cncf.io/networks"]
+    interfaces = {name for _, name, _ in exposed_interfaces(shared_core_plan)}
 
-    # 2 core-side interfaces + 4 radio-side interfaces.
-    assert annotation.count('"name": "nad-mininet"') == 6
+    # 2 core-side interfaces + 2 radio-side interfaces per radio.
+    assert len(interfaces) == 6
     for interface in ("n2-amf", "n3-upf"):
-        assert interface in annotation
-        assert f'"{interface}-2"' not in annotation
+        assert interface in interfaces
+        assert f"{interface}-2" not in interfaces
     for interface in ("n2-gnb", "n3-gnb"):
-        assert f'"{interface}"' in annotation
-        assert f'"{interface}-2"' in annotation
+        assert interface in interfaces
+        assert f"{interface}-2" in interfaces
+    # One host per attachment point, and no host that would carry nothing.
+    assert len(values["exposedNodes"]) == 4
 
 
 def test_core_is_deployed_once(shared_core_plan, tmp_path) -> None:

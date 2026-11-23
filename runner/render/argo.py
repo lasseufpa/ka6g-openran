@@ -82,9 +82,18 @@ _SCHEDULES_BLOCK = re.compile(
 
 
 def _argument_pattern(name: str) -> re.Pattern[str]:
-    """Match one `- name: <name>` / `value:` pair in an arguments block."""
+    """Match one ``- name: <name>`` / ``value:`` pair of the TOP-LEVEL arguments.
+
+    The six-space lead is load-bearing, not cosmetic: ``sims`` is also passed to
+    individual steps, and a step argument written in block form would otherwise
+    match here too -- the replacement would then hit two places and the
+    round-trip check would fail with a count of 2.  Step arguments in this
+    template use the inline flow form (``- {name: sims, value: ...}``), but
+    relying on that is a trap for whoever reformats the file, so the pattern
+    pins the indentation of ``spec.arguments.parameters`` instead.
+    """
     return re.compile(
-        rf"(?m)^(?P<lead>[ ]*)- name: {re.escape(name)}\n(?P<ind>[ ]*)value:[^\n]*$"
+        rf"(?m)^(?P<lead> {{6}})- name: {re.escape(name)}\n(?P<ind> *)value:[^\n]*$"
     )
 
 
@@ -92,6 +101,16 @@ def _argument_pattern(name: str) -> re.Pattern[str]:
 #: check a component the config does not deploy.
 _NORI_GATE = _argument_pattern("noriGate")
 
+#: The SIMULATED RAN.  `simGate` is on exactly when the scenario deploys a
+#: `kind: ueransim` gNB, and `sims` is the fleet the gate must judge -- one entry
+#: per UERANSIM release, because that is how the chart deploys them.
+_SIM_GATE = _argument_pattern("simGate")
+_SIMS = _argument_pattern("sims")
+#: The CCC xApp.  On only when the scenario lists it in `xapps`.  Every step of
+#: `chain-ccc` is already guarded by this parameter, so writing "false" is all
+#: it takes to keep the loop from checking (and, as an acting loop, restarting)
+#: an xApp the config never deploys.
+_CCC_GATE = _argument_pattern("cccGate")
 #: The per-run ceiling, present in BOTH files (the template's spec and the
 #: CronWorkflow's workflowSpec).  It is duplicated by design -- the cron copy is
 #: the one visible on a real Workflow object -- so both are patched together.
@@ -141,6 +160,44 @@ def render_workflow_template(plan: AddressPlan) -> str:
             f"hand-written default and never check the simulated radio."
         )
 
+    sims = render_instances(plan)["sims"]
+    sim_gate = "true" if sims else "false"
+
+    def _replace_sim_gate(match: re.Match[str]) -> str:
+        return f"{match.group('lead')}- name: simGate\n{match.group('ind')}value: \"{sim_gate}\""
+
+    rendered, sim_gate_count = _SIM_GATE.subn(_replace_sim_gate, rendered)
+    if sim_gate_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: simGate` argument to fill "
+            f"in, found {sim_gate_count}. Without it the loop would keep the "
+            f"hand-written default and never check the UERANSIM fleet."
+        )
+
+    def _replace_sims(match: re.Match[str]) -> str:
+        payload = json.dumps(sims, separators=(",", ":"))
+        return f"{match.group('lead')}- name: sims\n{match.group('ind')}value: '{payload}'"
+
+    rendered, sims_count = _SIMS.subn(_replace_sims, rendered)
+    if sims_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: sims` argument to fill in, "
+            f"found {sims_count}. The gate reads the fleet from it."
+        )
+
+    ccc_gate = "true" if "ccc" in plan.testbed.xapps else "false"
+
+    def _replace_ccc_gate(match: re.Match[str]) -> str:
+        return f"{match.group('lead')}- name: cccGate\n{match.group('ind')}value: \"{ccc_gate}\""
+
+    rendered, ccc_gate_count = _CCC_GATE.subn(_replace_ccc_gate, rendered)
+    if ccc_gate_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: cccGate` argument to fill "
+            f"in, found {ccc_gate_count}. Without it a scenario that does not "
+            f"deploy CCC would still be gated on it."
+        )
+
     try:
         parsed = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:  # pragma: no cover - defensive
@@ -155,6 +212,18 @@ def render_workflow_template(plan: AddressPlan) -> str:
         raise RenderError(
             f"{path}: rendered noriGate is {parameters['noriGate']!r}, "
             f"expected {nori_gate!r}"
+        )
+    if parameters["simGate"] != sim_gate:
+        raise RenderError(
+            f"{path}: rendered simGate is {parameters['simGate']!r}, "
+            f"expected {sim_gate!r}"
+        )
+    if json.loads(parameters["sims"]) != sims:
+        raise RenderError(f"{path}: the rendered `sims` value did not round-trip")
+    if parameters["cccGate"] != ccc_gate:
+        raise RenderError(
+            f"{path}: rendered cccGate is {parameters['cccGate']!r}, "
+            f"expected {ccc_gate!r}"
         )
     return _apply_deadline(rendered, path, plan)
 
@@ -238,6 +307,8 @@ def render_cronworkflow(plan: AddressPlan) -> str:
 
 def render_instances(plan: AddressPlan) -> dict[str, Any]:
     """The catalog of cores and gNBs the ops loop must check."""
+    from .ueransim import releases as ueransim_releases
+
     testbed = plan.testbed
     cores = [
         {
@@ -258,10 +329,14 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
             "node": gnb.node,
             "core": gnb.core,
             "coreNamespace": testbed.core(gnb.core).namespace,
+            "kind": gnb.kind.value,
             # The gate script targets this Deployment, so it has to follow the
             # implementation the config selects -- an "ocudu-gnb" here would
             # point every check at the wrong object once another kind is used.
-            "gnbDeploy": gnb_profile_for(gnb.kind).deploy,
+            # A simulated gNB has no gate yet (see `stacks`), so it names none.
+            "gnbDeploy": (
+                None if gnb.simulated else gnb_profile_for(gnb.kind).deploy
+            ),
         }
         for gnb in testbed.gnbs
     ]
@@ -276,6 +351,12 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
         # What a `withItems` fan-out iterates: one entry per gNB, carrying both
         # namespaces the gate scripts need.  Two gNBs on the same core therefore
         # produce two entries that share `nsCore`.
+        #
+        # Simulated gNBs are excluded on purpose: `verify-gnb.sh` reads the
+        # OCUDU log file and the NGAP SCTP association of a Deployment, and a
+        # UERANSIM StatefulSet satisfies neither -- including it would make the
+        # loop report a permanent failure for a healthy fleet.  Their health is
+        # observed through the core's own counters (gNB-UEs, PDU sessions).
         "stacks": [
             {
                 "id": gnb.id,
@@ -285,6 +366,22 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
                 "amfDeploy": CORE_AMF,
             }
             for gnb in testbed.gnbs
+            if not gnb.simulated
+        ],
+        # The simulated RAN, in the shape `verify-ueransim.sh` reads: one entry
+        # per UERANSIM release (the unit the chart deploys), each naming its
+        # gNBs and how many UEs each of them must serve.  `ues` is per gNB, so
+        # two groups with different fleet sizes in one release stay accurate.
+        "sims": [
+            {
+                "ns": release.namespace,
+                "release": release.name,
+                "gnbs": [
+                    {"id": pair.pair.gnb.id, "ues": pair.ue_count}
+                    for pair in release.pairs
+                ],
+            }
+            for release in ueransim_releases(plan)
         ],
     }
 

@@ -35,9 +35,12 @@ def render_all(
     and ``influx`` from the cluster (see :mod:`runner.observability`).
 
     Artifacts are keyed by component, not by namespace, so the same tree layout
-    works whether one pair or ten are deployed.
+    works whether one pair or ten are deployed.  The exception is a simulated
+    fleet: a Helm release name is only namespace-scoped, so two fleets for one
+    core are both `ueransim-<core>` and their values must be kept apart by
+    namespace (see `ueransim.Release.values_path`).
     """
-    from . import argo, core, gnb, mininet, nic, nori, ptp, xapps
+    from . import argo, core, gnb, mininet, nic, nori, ptp, ueransim, xapps
 
     testbed = plan.testbed
     out: dict[str, Any] = {}
@@ -51,10 +54,18 @@ def render_all(
             continue  # unused core: nothing to render (config validation warns)
         out[f"core/{core_plan.core.id}/values.yaml"] = core.render(plan, core_plan)
     for pair in plan.pairs:
+        if pair.pair.gnb.simulated:
+            # A simulator is one entry of a UERANSIM release, rendered below: it
+            # has no OCUDU values and no NADs of its own (the chart creates them).
+            continue
         out[f"gnb/{pair.pair.gnb.id}/values.yaml"] = gnb.render(
             plan, pair, e2term_addr=e2term_addr, e2term_port=e2term_port
         )
         out[f"gnb/{pair.pair.gnb.id}/nads.yaml"] = gnb.render_nads(plan, pair)
+
+    # One release per (namespace, core) holding that core's simulated fleet.
+    for release in ueransim.releases(plan):
+        out[release.values_path] = ueransim.render(plan, release)
 
     # Host NIC preparation, for the nodes that ask for it.  Rendered next to the
     # gNB because it is its precondition: the VF MAC and VLAN must be in place

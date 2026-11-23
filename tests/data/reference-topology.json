@@ -1,0 +1,328 @@
+{
+  "controllers": {
+    "c0": {
+      "controller_class": "RemoteController",
+      "ip": "onos-service.tp-net.svc.cluster.local",
+      "port": 6653
+    }
+  },
+  "links": [
+    {
+      "dst": "s1",
+      "dst_port": 1,
+      "link_id": "link-h1-s1",
+      "profile": "fast_access",
+      "src": "h1",
+      "src_port": 1
+    },
+    {
+      "dst": "s2",
+      "dst_port": 1,
+      "link_id": "link-h1-s2",
+      "profile": "n3_access",
+      "src": "h1",
+      "src_port": 2,
+      "vlan_mode": "trunk",
+      "vlan_trunks": [
+        10
+      ]
+    },
+    {
+      "dst": "s5",
+      "dst_port": 1,
+      "link_id": "link-h2-s5",
+      "profile": "slow_access",
+      "src": "h2",
+      "src_port": 1
+    },
+    {
+      "dst": "s6",
+      "dst_port": 1,
+      "link_id": "link-h3-s6",
+      "profile": "n3_access",
+      "src": "h3",
+      "src_port": 1,
+      "vlan_mode": "trunk",
+      "vlan_trunks": [
+        10
+      ]
+    },
+    {
+      "dst": "s3",
+      "dst_port": 1,
+      "link_id": "link-s1-s3",
+      "profile": "high_speed",
+      "src": "s1",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 1,
+      "link_id": "link-s1-s4",
+      "profile": "low_speed",
+      "src": "s1",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 2,
+      "link_id": "link-s2-s3",
+      "profile": "fast_access",
+      "src": "s2",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 2,
+      "link_id": "link-s2-s4",
+      "profile": "n3_transport",
+      "src": "s2",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 3,
+      "link_id": "link-s5-s3",
+      "profile": "high_speed",
+      "src": "s5",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 3,
+      "link_id": "link-s5-s4",
+      "profile": "low_speed",
+      "src": "s5",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 4,
+      "link_id": "link-s6-s3",
+      "profile": "high_speed",
+      "src": "s6",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 4,
+      "link_id": "link-s6-s4",
+      "profile": "n3_transport",
+      "src": "s6",
+      "src_port": 3
+    },
+    {
+      "dst": "s3",
+      "dst_port": 5,
+      "link_id": "link-s7-s3",
+      "profile": "low_speed",
+      "src": "s7",
+      "src_port": 2
+    },
+    {
+      "dst": "s4",
+      "dst_port": 5,
+      "link_id": "link-s7-s4",
+      "profile": "low_speed",
+      "src": "s7",
+      "src_port": 3
+    }
+  ],
+  "metadata": {
+    "name": "5g-slice-performance-topology",
+    "version": "2.6.0"
+  },
+  "nodes": {
+    "h1": {
+      "interfaces": {
+        "n2-gnb": {
+          "ip": "10.0.2.254/24",
+          "origin": "multus"
+        },
+        "n3-gnb": {
+          "ip": "10.0.3.254/24",
+          "origin": "multus"
+        }
+      },
+      "ip": [
+        "192.168.1.1/30",
+        ""
+      ],
+      "labels": {
+        "nf_type": "gnb"
+      },
+      "mac": [
+        "00:00:00:00:00:11",
+        "00:00:00:00:00:15"
+      ],
+      "routes": {
+        "gnb-amf": {
+          "dev": "",
+          "dst": "172.21.4.0/22",
+          "via": "192.168.1.2"
+        },
+        "gnb-upf1": {
+          "dev_ref": {
+            "link_id": "link-h1-s2",
+            "vlan": 10
+          },
+          "dst": "172.21.8.0/22",
+          "via": "192.168.1.6"
+        }
+      },
+      "type": "host",
+      "vlan_subinterfaces": [
+        {
+          "ip": "192.168.1.5/30",
+          "parent_idx": 1,
+          "vlan_id": 10
+        }
+      ]
+    },
+    "h2": {
+      "interfaces": {
+        "n2-amf": {
+          "ip": "172.21.6.200/22",
+          "origin": "multus"
+        }
+      },
+      "ip": [
+        "192.168.1.2/30"
+      ],
+      "labels": {
+        "nf_type": "amf"
+      },
+      "mac": [
+        "00:00:00:00:00:22"
+      ],
+      "routes": {
+        "amf-gnb": {
+          "dev": "",
+          "dst": "10.0.2.0/24",
+          "via": "192.168.1.1"
+        }
+      },
+      "type": "host"
+    },
+    "h3": {
+      "interfaces": {
+        "n3-upf": {
+          "ip": "172.21.8.200/22",
+          "origin": "multus"
+        }
+      },
+      "ip": [
+        ""
+      ],
+      "labels": {
+        "nf_type": "upf"
+      },
+      "mac": [
+        "00:00:00:00:00:33"
+      ],
+      "routes": {
+        "upf1-gnb": {
+          "dev_ref": {
+            "link_id": "link-h3-s6",
+            "vlan": 10
+          },
+          "dst": "10.0.3.0/24",
+          "via": "192.168.1.5"
+        }
+      },
+      "type": "host",
+      "vlan_subinterfaces": [
+        {
+          "ip": "192.168.1.6/30",
+          "parent_idx": 0,
+          "vlan_id": 10
+        }
+      ]
+    },
+    "s1": {
+      "dpid": "0000000000000001",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s2": {
+      "dpid": "0000000000000002",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s3": {
+      "dpid": "0000000000000003",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s4": {
+      "dpid": "0000000000000004",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s5": {
+      "dpid": "0000000000000005",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s6": {
+      "dpid": "0000000000000006",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    },
+    "s7": {
+      "dpid": "0000000000000007",
+      "protocol": "OpenFlow13",
+      "type": "switch"
+    }
+  },
+  "qos_profiles": {
+    "fast_access": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "high_speed": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "low_speed": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "n3_access": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "n3_transport": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    },
+    "slow_access": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    }
+  },
+  "slices": [
+    {
+      "endpoints": [
+        "h1",
+        "h3"
+      ],
+      "name": "urllc-gaming",
+      "sla": {
+        "latency_max": 5.0,
+        "priority": 65000,
+        "vlan": 10
+      },
+      "type": "mesh"
+    }
+  ],
+  "spec": {
+    "vlan": true
+  }
+}

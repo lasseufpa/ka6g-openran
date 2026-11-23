@@ -265,6 +265,7 @@ def test_two_radios_on_one_node_get_their_own_preparation() -> None:
             "namespace": "ran-2",
             "node": "ka6g-dev-wk05",
             "core": "core1",
+            "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
                 "plmn": "00101",
                 "tac": 1,

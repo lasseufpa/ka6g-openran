@@ -1,0 +1,3072 @@
+{
+  "metadata": {
+    "name": "germany-six-gnbs-core38",
+    "version": "2.6.0"
+  },
+  "spec": {
+    "vlan": false,
+    "extensions": {
+      "source": "files/germany.gml",
+      "stage": "transport-only",
+      "gateways_configured": false,
+      "capacity_unit": "Mbit/s",
+      "delay_unit": "ms",
+      "units_are_emulation_assumptions": true,
+      "intent_scope": "declared-slices",
+      "attachment_points": {
+        "gnb0": "s27",
+        "gnb1": "s29",
+        "gnb2": "s11",
+        "gnb3": "s45",
+        "gnb4": "s9",
+        "gnbphy": "s34",
+        "core": "s38"
+      },
+      "derived_from": "ka6g-germany-live.json (tp-net/mininet-topology, 2026-11-23)",
+      "derived_note": "host nodes and their links removed: they were the endpoints of the hand-deployed setup (5 simulated gNBs, the physical gNB and the core gateway). The runner adds one gateway host per attachment point itself, so keeping them would duplicate their addresses (172.21.6.200/172.21.8.200) and their interface names."
+    }
+  },
+  "qos_profiles": {
+    "germany-000": {
+      "bw": 175,
+      "delay": "0.526815ms",
+      "loss": 0
+    },
+    "germany-001": {
+      "bw": 190,
+      "delay": "1.217627ms",
+      "loss": 0
+    },
+    "germany-002": {
+      "bw": 175,
+      "delay": "0.826638ms",
+      "loss": 0
+    },
+    "germany-003": {
+      "bw": 165,
+      "delay": "0.983575ms",
+      "loss": 0
+    },
+    "germany-004": {
+      "bw": 200,
+      "delay": "1.221562ms",
+      "loss": 0
+    },
+    "germany-005": {
+      "bw": 155,
+      "delay": "0.618505ms",
+      "loss": 0
+    },
+    "germany-006": {
+      "bw": 185,
+      "delay": "1.379666ms",
+      "loss": 0
+    },
+    "germany-007": {
+      "bw": 160,
+      "delay": "1.206817ms",
+      "loss": 0
+    },
+    "germany-008": {
+      "bw": 210,
+      "delay": "0.633890ms",
+      "loss": 0
+    },
+    "germany-009": {
+      "bw": 140,
+      "delay": "1.407303ms",
+      "loss": 0
+    },
+    "germany-010": {
+      "bw": 135,
+      "delay": "1.261243ms",
+      "loss": 0
+    },
+    "germany-011": {
+      "bw": 150,
+      "delay": "1.429187ms",
+      "loss": 0
+    },
+    "germany-012": {
+      "bw": 170,
+      "delay": "1.434614ms",
+      "loss": 0
+    },
+    "germany-013": {
+      "bw": 195,
+      "delay": "1.336880ms",
+      "loss": 0
+    },
+    "germany-014": {
+      "bw": 130,
+      "delay": "1.382993ms",
+      "loss": 0
+    },
+    "germany-015": {
+      "bw": 205,
+      "delay": "1.485098ms",
+      "loss": 0
+    },
+    "germany-016": {
+      "bw": 180,
+      "delay": "0.601790ms",
+      "loss": 0
+    },
+    "germany-017": {
+      "bw": 155,
+      "delay": "1.035137ms",
+      "loss": 0
+    },
+    "germany-018": {
+      "bw": 165,
+      "delay": "0.646083ms",
+      "loss": 0
+    },
+    "germany-019": {
+      "bw": 175,
+      "delay": "1.136899ms",
+      "loss": 0
+    },
+    "germany-020": {
+      "bw": 190,
+      "delay": "0.807808ms",
+      "loss": 0
+    },
+    "germany-021": {
+      "bw": 145,
+      "delay": "0.915834ms",
+      "loss": 0
+    },
+    "germany-022": {
+      "bw": 160,
+      "delay": "1.010439ms",
+      "loss": 0
+    },
+    "germany-023": {
+      "bw": 200,
+      "delay": "1.312033ms",
+      "loss": 0
+    },
+    "germany-024": {
+      "bw": 155,
+      "delay": "1.037820ms",
+      "loss": 0
+    },
+    "germany-025": {
+      "bw": 185,
+      "delay": "1.276326ms",
+      "loss": 0
+    },
+    "germany-026": {
+      "bw": 160,
+      "delay": "0.742012ms",
+      "loss": 0
+    },
+    "germany-027": {
+      "bw": 210,
+      "delay": "1.200902ms",
+      "loss": 0
+    },
+    "germany-028": {
+      "bw": 140,
+      "delay": "0.551747ms",
+      "loss": 0
+    },
+    "germany-029": {
+      "bw": 135,
+      "delay": "1.122280ms",
+      "loss": 0
+    },
+    "germany-030": {
+      "bw": 150,
+      "delay": "1.451004ms",
+      "loss": 0
+    },
+    "germany-031": {
+      "bw": 170,
+      "delay": "1.250174ms",
+      "loss": 0
+    },
+    "germany-032": {
+      "bw": 195,
+      "delay": "0.573865ms",
+      "loss": 0
+    },
+    "germany-033": {
+      "bw": 130,
+      "delay": "0.862266ms",
+      "loss": 0
+    },
+    "germany-034": {
+      "bw": 205,
+      "delay": "0.698454ms",
+      "loss": 0
+    },
+    "germany-035": {
+      "bw": 180,
+      "delay": "1.333560ms",
+      "loss": 0
+    },
+    "germany-036": {
+      "bw": 155,
+      "delay": "1.409587ms",
+      "loss": 0
+    },
+    "germany-037": {
+      "bw": 165,
+      "delay": "1.077833ms",
+      "loss": 0
+    },
+    "germany-038": {
+      "bw": 175,
+      "delay": "0.588945ms",
+      "loss": 0
+    },
+    "germany-039": {
+      "bw": 190,
+      "delay": "1.463753ms",
+      "loss": 0
+    },
+    "germany-040": {
+      "bw": 145,
+      "delay": "1.410519ms",
+      "loss": 0
+    },
+    "germany-041": {
+      "bw": 160,
+      "delay": "0.634366ms",
+      "loss": 0
+    },
+    "germany-042": {
+      "bw": 200,
+      "delay": "0.965672ms",
+      "loss": 0
+    },
+    "germany-043": {
+      "bw": 155,
+      "delay": "1.432747ms",
+      "loss": 0
+    },
+    "germany-044": {
+      "bw": 185,
+      "delay": "1.129081ms",
+      "loss": 0
+    },
+    "germany-045": {
+      "bw": 160,
+      "delay": "0.790879ms",
+      "loss": 0
+    },
+    "germany-046": {
+      "bw": 210,
+      "delay": "0.591709ms",
+      "loss": 0
+    },
+    "germany-047": {
+      "bw": 140,
+      "delay": "1.268559ms",
+      "loss": 0
+    },
+    "germany-048": {
+      "bw": 135,
+      "delay": "0.697071ms",
+      "loss": 0
+    },
+    "germany-049": {
+      "bw": 150,
+      "delay": "0.514090ms",
+      "loss": 0
+    },
+    "germany-050": {
+      "bw": 170,
+      "delay": "0.504956ms",
+      "loss": 0
+    },
+    "germany-051": {
+      "bw": 195,
+      "delay": "0.855099ms",
+      "loss": 0
+    },
+    "germany-052": {
+      "bw": 130,
+      "delay": "0.812179ms",
+      "loss": 0
+    },
+    "germany-053": {
+      "bw": 205,
+      "delay": "0.813218ms",
+      "loss": 0
+    },
+    "germany-054": {
+      "bw": 180,
+      "delay": "1.390600ms",
+      "loss": 0
+    },
+    "germany-055": {
+      "bw": 155,
+      "delay": "0.690998ms",
+      "loss": 0
+    },
+    "germany-056": {
+      "bw": 165,
+      "delay": "0.670738ms",
+      "loss": 0
+    },
+    "germany-057": {
+      "bw": 175,
+      "delay": "0.921516ms",
+      "loss": 0
+    },
+    "germany-058": {
+      "bw": 190,
+      "delay": "0.571053ms",
+      "loss": 0
+    },
+    "germany-059": {
+      "bw": 145,
+      "delay": "0.715023ms",
+      "loss": 0
+    },
+    "germany-060": {
+      "bw": 160,
+      "delay": "1.408295ms",
+      "loss": 0
+    },
+    "germany-061": {
+      "bw": 200,
+      "delay": "1.222580ms",
+      "loss": 0
+    },
+    "germany-062": {
+      "bw": 155,
+      "delay": "0.855343ms",
+      "loss": 0
+    },
+    "germany-063": {
+      "bw": 185,
+      "delay": "1.126212ms",
+      "loss": 0
+    },
+    "germany-064": {
+      "bw": 160,
+      "delay": "1.432150ms",
+      "loss": 0
+    },
+    "germany-065": {
+      "bw": 210,
+      "delay": "0.809801ms",
+      "loss": 0
+    },
+    "germany-066": {
+      "bw": 140,
+      "delay": "1.087488ms",
+      "loss": 0
+    },
+    "germany-067": {
+      "bw": 155,
+      "delay": "0.834704ms",
+      "loss": 0
+    },
+    "germany-068": {
+      "bw": 150,
+      "delay": "0.901264ms",
+      "loss": 0
+    },
+    "germany-069": {
+      "bw": 170,
+      "delay": "1.478344ms",
+      "loss": 0
+    },
+    "germany-070": {
+      "bw": 195,
+      "delay": "0.801630ms",
+      "loss": 0
+    },
+    "germany-071": {
+      "bw": 130,
+      "delay": "0.754900ms",
+      "loss": 0
+    },
+    "germany-072": {
+      "bw": 205,
+      "delay": "0.788097ms",
+      "loss": 0
+    },
+    "germany-073": {
+      "bw": 180,
+      "delay": "1.440846ms",
+      "loss": 0
+    },
+    "germany-074": {
+      "bw": 155,
+      "delay": "0.575351ms",
+      "loss": 0
+    },
+    "germany-075": {
+      "bw": 165,
+      "delay": "1.109189ms",
+      "loss": 0
+    },
+    "germany-076": {
+      "bw": 215,
+      "delay": "0.840079ms",
+      "loss": 0
+    },
+    "germany-077": {
+      "bw": 190,
+      "delay": "1.053689ms",
+      "loss": 0
+    },
+    "germany-078": {
+      "bw": 175,
+      "delay": "0.700608ms",
+      "loss": 0
+    },
+    "germany-079": {
+      "bw": 160,
+      "delay": "1.294408ms",
+      "loss": 0
+    },
+    "germany-080": {
+      "bw": 200,
+      "delay": "0.733499ms",
+      "loss": 0
+    },
+    "germany-081": {
+      "bw": 155,
+      "delay": "1.068036ms",
+      "loss": 0
+    },
+    "germany-082": {
+      "bw": 185,
+      "delay": "1.063510ms",
+      "loss": 0
+    },
+    "germany-083": {
+      "bw": 160,
+      "delay": "0.577652ms",
+      "loss": 0
+    },
+    "germany-084": {
+      "bw": 210,
+      "delay": "1.383478ms",
+      "loss": 0
+    },
+    "germany-085": {
+      "bw": 180,
+      "delay": "0.631348ms",
+      "loss": 0
+    },
+    "germany-086": {
+      "bw": 195,
+      "delay": "1.417014ms",
+      "loss": 0
+    },
+    "germany-087": {
+      "bw": 250,
+      "delay": "0.569833ms",
+      "loss": 0
+    },
+    "attachment": {
+      "bw": 10000,
+      "delay": "0ms",
+      "loss": 0
+    }
+  },
+  "controllers": {
+    "c0": {
+      "controller_class": "RemoteController",
+      "ip": "onos-service.tp-net.svc.cluster.local",
+      "port": 6653
+    }
+  },
+  "nodes": {
+    "s0": {
+      "type": "switch",
+      "dpid": "0000000000000001",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "0"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "0",
+          "label": "0",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s1": {
+      "type": "switch",
+      "dpid": "0000000000000002",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "1"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "1",
+          "label": "1",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s2": {
+      "type": "switch",
+      "dpid": "0000000000000003",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "2"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "2",
+          "label": "2",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s3": {
+      "type": "switch",
+      "dpid": "0000000000000004",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "3"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "3",
+          "label": "3",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s4": {
+      "type": "switch",
+      "dpid": "0000000000000005",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "4"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "4",
+          "label": "4",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s5": {
+      "type": "switch",
+      "dpid": "0000000000000006",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "5"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "5",
+          "label": "5",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s6": {
+      "type": "switch",
+      "dpid": "0000000000000007",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "6"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "6",
+          "label": "6",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s7": {
+      "type": "switch",
+      "dpid": "0000000000000008",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "7"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "7",
+          "label": "7",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s8": {
+      "type": "switch",
+      "dpid": "0000000000000009",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "8"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "8",
+          "label": "8",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s9": {
+      "type": "switch",
+      "dpid": "000000000000000a",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "9",
+        "attachment_for": "gnb4"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "9",
+          "label": "9",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s10": {
+      "type": "switch",
+      "dpid": "000000000000000b",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "10"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "10",
+          "label": "10",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s11": {
+      "type": "switch",
+      "dpid": "000000000000000c",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "11",
+        "attachment_for": "gnb2"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "11",
+          "label": "11",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s12": {
+      "type": "switch",
+      "dpid": "000000000000000d",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "12"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "12",
+          "label": "12",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s13": {
+      "type": "switch",
+      "dpid": "000000000000000e",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "13"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "13",
+          "label": "13",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s14": {
+      "type": "switch",
+      "dpid": "000000000000000f",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "14"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "14",
+          "label": "14",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s15": {
+      "type": "switch",
+      "dpid": "0000000000000010",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "15"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "15",
+          "label": "15",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s16": {
+      "type": "switch",
+      "dpid": "0000000000000011",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "16"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "16",
+          "label": "16",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s17": {
+      "type": "switch",
+      "dpid": "0000000000000012",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "17"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "17",
+          "label": "17",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s18": {
+      "type": "switch",
+      "dpid": "0000000000000013",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "18"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "18",
+          "label": "18",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s19": {
+      "type": "switch",
+      "dpid": "0000000000000014",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "19"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "19",
+          "label": "19",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s20": {
+      "type": "switch",
+      "dpid": "0000000000000015",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "20"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "20",
+          "label": "20",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s21": {
+      "type": "switch",
+      "dpid": "0000000000000016",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "21"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "21",
+          "label": "21",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s22": {
+      "type": "switch",
+      "dpid": "0000000000000017",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "22"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "22",
+          "label": "22",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s23": {
+      "type": "switch",
+      "dpid": "0000000000000018",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "23"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "23",
+          "label": "23",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s24": {
+      "type": "switch",
+      "dpid": "0000000000000019",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "24"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "24",
+          "label": "24",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s25": {
+      "type": "switch",
+      "dpid": "000000000000001a",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "25"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "25",
+          "label": "25",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s26": {
+      "type": "switch",
+      "dpid": "000000000000001b",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "26"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "26",
+          "label": "26",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s27": {
+      "type": "switch",
+      "dpid": "000000000000001c",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "27",
+        "attachment_for": "gnb0"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "27",
+          "label": "27",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s28": {
+      "type": "switch",
+      "dpid": "000000000000001d",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "28"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "28",
+          "label": "28",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s29": {
+      "type": "switch",
+      "dpid": "000000000000001e",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "29",
+        "attachment_for": "gnb1"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "29",
+          "label": "29",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s30": {
+      "type": "switch",
+      "dpid": "000000000000001f",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "30"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "30",
+          "label": "30",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s31": {
+      "type": "switch",
+      "dpid": "0000000000000020",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "31"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "31",
+          "label": "31",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s32": {
+      "type": "switch",
+      "dpid": "0000000000000021",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "32"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "32",
+          "label": "32",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s33": {
+      "type": "switch",
+      "dpid": "0000000000000022",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "33"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "33",
+          "label": "33",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s34": {
+      "type": "switch",
+      "dpid": "0000000000000023",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "34",
+        "attachment_for": "gnbphy"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "34",
+          "label": "34",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s35": {
+      "type": "switch",
+      "dpid": "0000000000000024",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "35"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "35",
+          "label": "35",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s36": {
+      "type": "switch",
+      "dpid": "0000000000000025",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "36"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "36",
+          "label": "36",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s37": {
+      "type": "switch",
+      "dpid": "0000000000000026",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "37"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "37",
+          "label": "37",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s38": {
+      "type": "switch",
+      "dpid": "0000000000000027",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "38",
+        "attachment_for": "core"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "38",
+          "label": "38",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s39": {
+      "type": "switch",
+      "dpid": "0000000000000028",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "39"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "39",
+          "label": "39",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s40": {
+      "type": "switch",
+      "dpid": "0000000000000029",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "40"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "40",
+          "label": "40",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s41": {
+      "type": "switch",
+      "dpid": "000000000000002a",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "41"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "41",
+          "label": "41",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s42": {
+      "type": "switch",
+      "dpid": "000000000000002b",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "42"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "42",
+          "label": "42",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s43": {
+      "type": "switch",
+      "dpid": "000000000000002c",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "43"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "43",
+          "label": "43",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s44": {
+      "type": "switch",
+      "dpid": "000000000000002d",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "44"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "44",
+          "label": "44",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s45": {
+      "type": "switch",
+      "dpid": "000000000000002e",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "45",
+        "attachment_for": "gnb3"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "45",
+          "label": "45",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s46": {
+      "type": "switch",
+      "dpid": "000000000000002f",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "46"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "46",
+          "label": "46",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s47": {
+      "type": "switch",
+      "dpid": "0000000000000030",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "47"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "47",
+          "label": "47",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s48": {
+      "type": "switch",
+      "dpid": "0000000000000031",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "48"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "48",
+          "label": "48",
+          "queueSize": "32"
+        }
+      }
+    },
+    "s49": {
+      "type": "switch",
+      "dpid": "0000000000000032",
+      "protocol": "OpenFlow13",
+      "labels": {
+        "germany_id": "49"
+      },
+      "extensions": {
+        "source_attributes": {
+          "id": "49",
+          "label": "49",
+          "queueSize": "32"
+        }
+      }
+    }
+  },
+  "links": [
+    {
+      "link_id": "germany-000",
+      "src": "s0",
+      "dst": "s29",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-000",
+      "extensions": {
+        "source_attributes": {
+          "source": "0",
+          "target": "29",
+          "key": "0",
+          "capacity": "175",
+          "port": "0",
+          "weight": "1",
+          "id": "0",
+          "delay": "0.526815"
+        }
+      }
+    },
+    {
+      "link_id": "germany-001",
+      "src": "s0",
+      "dst": "s46",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-001",
+      "extensions": {
+        "source_attributes": {
+          "source": "0",
+          "target": "46",
+          "key": "0",
+          "capacity": "190",
+          "port": "2",
+          "weight": "1",
+          "id": "1",
+          "delay": "1.217627"
+        }
+      }
+    },
+    {
+      "link_id": "germany-002",
+      "src": "s1",
+      "dst": "s47",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-002",
+      "extensions": {
+        "source_attributes": {
+          "source": "1",
+          "target": "47",
+          "key": "0",
+          "capacity": "175",
+          "port": "0",
+          "weight": "1",
+          "id": "2",
+          "delay": "0.826638"
+        }
+      }
+    },
+    {
+      "link_id": "germany-003",
+      "src": "s1",
+      "dst": "s34",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-003",
+      "extensions": {
+        "source_attributes": {
+          "source": "1",
+          "target": "34",
+          "key": "0",
+          "capacity": "165",
+          "port": "1",
+          "weight": "1",
+          "id": "3",
+          "delay": "0.983575"
+        }
+      }
+    },
+    {
+      "link_id": "germany-004",
+      "src": "s2",
+      "dst": "s31",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-004",
+      "extensions": {
+        "source_attributes": {
+          "source": "2",
+          "target": "31",
+          "key": "0",
+          "capacity": "200",
+          "port": "0",
+          "weight": "1",
+          "id": "4",
+          "delay": "1.221562"
+        }
+      }
+    },
+    {
+      "link_id": "germany-005",
+      "src": "s2",
+      "dst": "s37",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-005",
+      "extensions": {
+        "source_attributes": {
+          "source": "2",
+          "target": "37",
+          "key": "0",
+          "capacity": "155",
+          "port": "2",
+          "weight": "1",
+          "id": "5",
+          "delay": "0.618505"
+        }
+      }
+    },
+    {
+      "link_id": "germany-006",
+      "src": "s3",
+      "dst": "s31",
+      "src_port": 1,
+      "dst_port": 2,
+      "profile": "germany-006",
+      "extensions": {
+        "source_attributes": {
+          "source": "3",
+          "target": "31",
+          "key": "0",
+          "capacity": "185",
+          "port": "0",
+          "weight": "1",
+          "id": "6",
+          "delay": "1.379666"
+        }
+      }
+    },
+    {
+      "link_id": "germany-007",
+      "src": "s3",
+      "dst": "s11",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-007",
+      "extensions": {
+        "source_attributes": {
+          "source": "3",
+          "target": "11",
+          "key": "0",
+          "capacity": "160",
+          "port": "1",
+          "weight": "1",
+          "id": "7",
+          "delay": "1.206817"
+        }
+      }
+    },
+    {
+      "link_id": "germany-008",
+      "src": "s3",
+      "dst": "s43",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-008",
+      "extensions": {
+        "source_attributes": {
+          "source": "3",
+          "target": "43",
+          "key": "0",
+          "capacity": "210",
+          "port": "2",
+          "weight": "1",
+          "id": "8",
+          "delay": "0.633890"
+        }
+      }
+    },
+    {
+      "link_id": "germany-009",
+      "src": "s3",
+      "dst": "s32",
+      "src_port": 4,
+      "dst_port": 1,
+      "profile": "germany-009",
+      "extensions": {
+        "source_attributes": {
+          "source": "3",
+          "target": "32",
+          "key": "0",
+          "capacity": "140",
+          "port": "3",
+          "weight": "1",
+          "id": "9",
+          "delay": "1.407303"
+        }
+      }
+    },
+    {
+      "link_id": "germany-010",
+      "src": "s3",
+      "dst": "s20",
+      "src_port": 5,
+      "dst_port": 1,
+      "profile": "germany-010",
+      "extensions": {
+        "source_attributes": {
+          "source": "3",
+          "target": "20",
+          "key": "0",
+          "capacity": "135",
+          "port": "4",
+          "weight": "1",
+          "id": "10",
+          "delay": "1.261243"
+        }
+      }
+    },
+    {
+      "link_id": "germany-011",
+      "src": "s4",
+      "dst": "s35",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-011",
+      "extensions": {
+        "source_attributes": {
+          "source": "4",
+          "target": "35",
+          "key": "0",
+          "capacity": "150",
+          "port": "0",
+          "weight": "1",
+          "id": "11",
+          "delay": "1.429187"
+        }
+      }
+    },
+    {
+      "link_id": "germany-012",
+      "src": "s4",
+      "dst": "s44",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-012",
+      "extensions": {
+        "source_attributes": {
+          "source": "4",
+          "target": "44",
+          "key": "0",
+          "capacity": "170",
+          "port": "1",
+          "weight": "1",
+          "id": "12",
+          "delay": "1.434614"
+        }
+      }
+    },
+    {
+      "link_id": "germany-013",
+      "src": "s4",
+      "dst": "s22",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-013",
+      "extensions": {
+        "source_attributes": {
+          "source": "4",
+          "target": "22",
+          "key": "0",
+          "capacity": "195",
+          "port": "2",
+          "weight": "1",
+          "id": "13",
+          "delay": "1.336880"
+        }
+      }
+    },
+    {
+      "link_id": "germany-014",
+      "src": "s4",
+      "dst": "s5",
+      "src_port": 4,
+      "dst_port": 1,
+      "profile": "germany-014",
+      "extensions": {
+        "source_attributes": {
+          "source": "4",
+          "target": "5",
+          "key": "0",
+          "capacity": "130",
+          "port": "3",
+          "weight": "1",
+          "id": "14",
+          "delay": "1.382993"
+        }
+      }
+    },
+    {
+      "link_id": "germany-015",
+      "src": "s5",
+      "dst": "s32",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-015",
+      "extensions": {
+        "source_attributes": {
+          "source": "5",
+          "target": "32",
+          "key": "0",
+          "capacity": "205",
+          "port": "1",
+          "weight": "1",
+          "id": "15",
+          "delay": "1.485098"
+        }
+      }
+    },
+    {
+      "link_id": "germany-016",
+      "src": "s5",
+      "dst": "s21",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-016",
+      "extensions": {
+        "source_attributes": {
+          "source": "5",
+          "target": "21",
+          "key": "0",
+          "capacity": "180",
+          "port": "2",
+          "weight": "1",
+          "id": "16",
+          "delay": "0.601790"
+        }
+      }
+    },
+    {
+      "link_id": "germany-017",
+      "src": "s5",
+      "dst": "s22",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-017",
+      "extensions": {
+        "source_attributes": {
+          "source": "5",
+          "target": "22",
+          "key": "0",
+          "capacity": "155",
+          "port": "3",
+          "weight": "1",
+          "id": "17",
+          "delay": "1.035137"
+        }
+      }
+    },
+    {
+      "link_id": "germany-018",
+      "src": "s5",
+      "dst": "s25",
+      "src_port": 5,
+      "dst_port": 1,
+      "profile": "germany-018",
+      "extensions": {
+        "source_attributes": {
+          "source": "5",
+          "target": "25",
+          "key": "0",
+          "capacity": "165",
+          "port": "4",
+          "weight": "1",
+          "id": "18",
+          "delay": "0.646083"
+        }
+      }
+    },
+    {
+      "link_id": "germany-019",
+      "src": "s6",
+      "dst": "s38",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-019",
+      "extensions": {
+        "source_attributes": {
+          "source": "6",
+          "target": "38",
+          "key": "0",
+          "capacity": "175",
+          "port": "0",
+          "weight": "1",
+          "id": "19",
+          "delay": "1.136899"
+        }
+      }
+    },
+    {
+      "link_id": "germany-020",
+      "src": "s6",
+      "dst": "s22",
+      "src_port": 2,
+      "dst_port": 3,
+      "profile": "germany-020",
+      "extensions": {
+        "source_attributes": {
+          "source": "6",
+          "target": "22",
+          "key": "0",
+          "capacity": "190",
+          "port": "2",
+          "weight": "1",
+          "id": "20",
+          "delay": "0.807808"
+        }
+      }
+    },
+    {
+      "link_id": "germany-021",
+      "src": "s7",
+      "dst": "s6",
+      "src_port": 1,
+      "dst_port": 3,
+      "profile": "germany-021",
+      "extensions": {
+        "source_attributes": {
+          "source": "7",
+          "target": "6",
+          "key": "0",
+          "capacity": "145",
+          "port": "0",
+          "weight": "1",
+          "id": "21",
+          "delay": "0.915834"
+        }
+      }
+    },
+    {
+      "link_id": "germany-022",
+      "src": "s7",
+      "dst": "s15",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-022",
+      "extensions": {
+        "source_attributes": {
+          "source": "7",
+          "target": "15",
+          "key": "0",
+          "capacity": "160",
+          "port": "1",
+          "weight": "1",
+          "id": "22",
+          "delay": "1.010439"
+        }
+      }
+    },
+    {
+      "link_id": "germany-023",
+      "src": "s8",
+      "dst": "s11",
+      "src_port": 1,
+      "dst_port": 2,
+      "profile": "germany-023",
+      "extensions": {
+        "source_attributes": {
+          "source": "8",
+          "target": "11",
+          "key": "0",
+          "capacity": "200",
+          "port": "1",
+          "weight": "1",
+          "id": "23",
+          "delay": "1.312033"
+        }
+      }
+    },
+    {
+      "link_id": "germany-024",
+      "src": "s8",
+      "dst": "s13",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-024",
+      "extensions": {
+        "source_attributes": {
+          "source": "8",
+          "target": "13",
+          "key": "0",
+          "capacity": "155",
+          "port": "2",
+          "weight": "1",
+          "id": "24",
+          "delay": "1.037820"
+        }
+      }
+    },
+    {
+      "link_id": "germany-025",
+      "src": "s8",
+      "dst": "s2",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-025",
+      "extensions": {
+        "source_attributes": {
+          "source": "8",
+          "target": "2",
+          "key": "0",
+          "capacity": "185",
+          "port": "0",
+          "weight": "1",
+          "id": "25",
+          "delay": "1.276326"
+        }
+      }
+    },
+    {
+      "link_id": "germany-026",
+      "src": "s9",
+      "dst": "s16",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-026",
+      "extensions": {
+        "source_attributes": {
+          "source": "9",
+          "target": "16",
+          "key": "0",
+          "capacity": "160",
+          "port": "0",
+          "weight": "1",
+          "id": "26",
+          "delay": "0.742012"
+        }
+      }
+    },
+    {
+      "link_id": "germany-027",
+      "src": "s9",
+      "dst": "s33",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-027",
+      "extensions": {
+        "source_attributes": {
+          "source": "9",
+          "target": "33",
+          "key": "0",
+          "capacity": "210",
+          "port": "1",
+          "weight": "1",
+          "id": "27",
+          "delay": "1.200902"
+        }
+      }
+    },
+    {
+      "link_id": "germany-028",
+      "src": "s9",
+      "dst": "s23",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-028",
+      "extensions": {
+        "source_attributes": {
+          "source": "9",
+          "target": "23",
+          "key": "0",
+          "capacity": "140",
+          "port": "2",
+          "weight": "1",
+          "id": "28",
+          "delay": "0.551747"
+        }
+      }
+    },
+    {
+      "link_id": "germany-029",
+      "src": "s10",
+      "dst": "s14",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-029",
+      "extensions": {
+        "source_attributes": {
+          "source": "10",
+          "target": "14",
+          "key": "0",
+          "capacity": "135",
+          "port": "0",
+          "weight": "1",
+          "id": "29",
+          "delay": "1.122280"
+        }
+      }
+    },
+    {
+      "link_id": "germany-030",
+      "src": "s10",
+      "dst": "s35",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-030",
+      "extensions": {
+        "source_attributes": {
+          "source": "10",
+          "target": "35",
+          "key": "0",
+          "capacity": "150",
+          "port": "1",
+          "weight": "1",
+          "id": "30",
+          "delay": "1.451004"
+        }
+      }
+    },
+    {
+      "link_id": "germany-031",
+      "src": "s10",
+      "dst": "s44",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-031",
+      "extensions": {
+        "source_attributes": {
+          "source": "10",
+          "target": "44",
+          "key": "0",
+          "capacity": "170",
+          "port": "2",
+          "weight": "1",
+          "id": "31",
+          "delay": "1.250174"
+        }
+      }
+    },
+    {
+      "link_id": "germany-032",
+      "src": "s10",
+      "dst": "s25",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-032",
+      "extensions": {
+        "source_attributes": {
+          "source": "10",
+          "target": "25",
+          "key": "0",
+          "capacity": "195",
+          "port": "3",
+          "weight": "1",
+          "id": "32",
+          "delay": "0.573865"
+        }
+      }
+    },
+    {
+      "link_id": "germany-033",
+      "src": "s11",
+      "dst": "s31",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-033",
+      "extensions": {
+        "source_attributes": {
+          "source": "11",
+          "target": "31",
+          "key": "0",
+          "capacity": "130",
+          "port": "2",
+          "weight": "1",
+          "id": "33",
+          "delay": "0.862266"
+        }
+      }
+    },
+    {
+      "link_id": "germany-034",
+      "src": "s11",
+      "dst": "s13",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-034",
+      "extensions": {
+        "source_attributes": {
+          "source": "11",
+          "target": "13",
+          "key": "0",
+          "capacity": "205",
+          "port": "3",
+          "weight": "1",
+          "id": "34",
+          "delay": "0.698454"
+        }
+      }
+    },
+    {
+      "link_id": "germany-035",
+      "src": "s12",
+      "dst": "s14",
+      "src_port": 1,
+      "dst_port": 2,
+      "profile": "germany-035",
+      "extensions": {
+        "source_attributes": {
+          "source": "12",
+          "target": "14",
+          "key": "0",
+          "capacity": "180",
+          "port": "0",
+          "weight": "1",
+          "id": "35",
+          "delay": "1.333560"
+        }
+      }
+    },
+    {
+      "link_id": "germany-036",
+      "src": "s12",
+      "dst": "s29",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-036",
+      "extensions": {
+        "source_attributes": {
+          "source": "12",
+          "target": "29",
+          "key": "0",
+          "capacity": "155",
+          "port": "1",
+          "weight": "1",
+          "id": "36",
+          "delay": "1.409587"
+        }
+      }
+    },
+    {
+      "link_id": "germany-037",
+      "src": "s13",
+      "dst": "s31",
+      "src_port": 3,
+      "dst_port": 4,
+      "profile": "germany-037",
+      "extensions": {
+        "source_attributes": {
+          "source": "13",
+          "target": "31",
+          "key": "0",
+          "capacity": "165",
+          "port": "2",
+          "weight": "1",
+          "id": "37",
+          "delay": "1.077833"
+        }
+      }
+    },
+    {
+      "link_id": "germany-038",
+      "src": "s13",
+      "dst": "s25",
+      "src_port": 4,
+      "dst_port": 3,
+      "profile": "germany-038",
+      "extensions": {
+        "source_attributes": {
+          "source": "13",
+          "target": "25",
+          "key": "0",
+          "capacity": "175",
+          "port": "3",
+          "weight": "1",
+          "id": "38",
+          "delay": "0.588945"
+        }
+      }
+    },
+    {
+      "link_id": "germany-039",
+      "src": "s13",
+      "dst": "s49",
+      "src_port": 5,
+      "dst_port": 1,
+      "profile": "germany-039",
+      "extensions": {
+        "source_attributes": {
+          "source": "13",
+          "target": "49",
+          "key": "0",
+          "capacity": "190",
+          "port": "4",
+          "weight": "1",
+          "id": "39",
+          "delay": "1.463753"
+        }
+      }
+    },
+    {
+      "link_id": "germany-040",
+      "src": "s14",
+      "dst": "s48",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-040",
+      "extensions": {
+        "source_attributes": {
+          "source": "14",
+          "target": "48",
+          "key": "0",
+          "capacity": "145",
+          "port": "2",
+          "weight": "1",
+          "id": "40",
+          "delay": "1.410519"
+        }
+      }
+    },
+    {
+      "link_id": "germany-041",
+      "src": "s15",
+      "dst": "s27",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-041",
+      "extensions": {
+        "source_attributes": {
+          "source": "15",
+          "target": "27",
+          "key": "0",
+          "capacity": "160",
+          "port": "1",
+          "weight": "1",
+          "id": "41",
+          "delay": "0.634366"
+        }
+      }
+    },
+    {
+      "link_id": "germany-042",
+      "src": "s16",
+      "dst": "s28",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-042",
+      "extensions": {
+        "source_attributes": {
+          "source": "16",
+          "target": "28",
+          "key": "0",
+          "capacity": "200",
+          "port": "1",
+          "weight": "1",
+          "id": "42",
+          "delay": "0.965672"
+        }
+      }
+    },
+    {
+      "link_id": "germany-043",
+      "src": "s16",
+      "dst": "s19",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-043",
+      "extensions": {
+        "source_attributes": {
+          "source": "16",
+          "target": "19",
+          "key": "0",
+          "capacity": "155",
+          "port": "2",
+          "weight": "1",
+          "id": "43",
+          "delay": "1.432747"
+        }
+      }
+    },
+    {
+      "link_id": "germany-044",
+      "src": "s16",
+      "dst": "s18",
+      "src_port": 4,
+      "dst_port": 1,
+      "profile": "germany-044",
+      "extensions": {
+        "source_attributes": {
+          "source": "16",
+          "target": "18",
+          "key": "0",
+          "capacity": "185",
+          "port": "3",
+          "weight": "1",
+          "id": "44",
+          "delay": "1.129081"
+        }
+      }
+    },
+    {
+      "link_id": "germany-045",
+      "src": "s17",
+      "dst": "s24",
+      "src_port": 1,
+      "dst_port": 1,
+      "profile": "germany-045",
+      "extensions": {
+        "source_attributes": {
+          "source": "17",
+          "target": "24",
+          "key": "0",
+          "capacity": "160",
+          "port": "0",
+          "weight": "1",
+          "id": "45",
+          "delay": "0.790879"
+        }
+      }
+    },
+    {
+      "link_id": "germany-046",
+      "src": "s17",
+      "dst": "s30",
+      "src_port": 2,
+      "dst_port": 1,
+      "profile": "germany-046",
+      "extensions": {
+        "source_attributes": {
+          "source": "17",
+          "target": "30",
+          "key": "0",
+          "capacity": "210",
+          "port": "1",
+          "weight": "1",
+          "id": "46",
+          "delay": "0.591709"
+        }
+      }
+    },
+    {
+      "link_id": "germany-047",
+      "src": "s18",
+      "dst": "s25",
+      "src_port": 2,
+      "dst_port": 4,
+      "profile": "germany-047",
+      "extensions": {
+        "source_attributes": {
+          "source": "18",
+          "target": "25",
+          "key": "0",
+          "capacity": "140",
+          "port": "1",
+          "weight": "1",
+          "id": "47",
+          "delay": "1.268559"
+        }
+      }
+    },
+    {
+      "link_id": "germany-048",
+      "src": "s18",
+      "dst": "s19",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-048",
+      "extensions": {
+        "source_attributes": {
+          "source": "18",
+          "target": "19",
+          "key": "0",
+          "capacity": "135",
+          "port": "2",
+          "weight": "1",
+          "id": "48",
+          "delay": "0.697071"
+        }
+      }
+    },
+    {
+      "link_id": "germany-049",
+      "src": "s18",
+      "dst": "s49",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-049",
+      "extensions": {
+        "source_attributes": {
+          "source": "18",
+          "target": "49",
+          "key": "0",
+          "capacity": "150",
+          "port": "3",
+          "weight": "1",
+          "id": "49",
+          "delay": "0.514090"
+        }
+      }
+    },
+    {
+      "link_id": "germany-050",
+      "src": "s19",
+      "dst": "s44",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-050",
+      "extensions": {
+        "source_attributes": {
+          "source": "19",
+          "target": "44",
+          "key": "0",
+          "capacity": "170",
+          "port": "2",
+          "weight": "1",
+          "id": "50",
+          "delay": "0.504956"
+        }
+      }
+    },
+    {
+      "link_id": "germany-051",
+      "src": "s19",
+      "dst": "s25",
+      "src_port": 4,
+      "dst_port": 5,
+      "profile": "germany-051",
+      "extensions": {
+        "source_attributes": {
+          "source": "19",
+          "target": "25",
+          "key": "0",
+          "capacity": "195",
+          "port": "3",
+          "weight": "1",
+          "id": "51",
+          "delay": "0.855099"
+        }
+      }
+    },
+    {
+      "link_id": "germany-052",
+      "src": "s20",
+      "dst": "s43",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-052",
+      "extensions": {
+        "source_attributes": {
+          "source": "20",
+          "target": "43",
+          "key": "0",
+          "capacity": "130",
+          "port": "1",
+          "weight": "1",
+          "id": "52",
+          "delay": "0.812179"
+        }
+      }
+    },
+    {
+      "link_id": "germany-053",
+      "src": "s21",
+      "dst": "s43",
+      "src_port": 2,
+      "dst_port": 3,
+      "profile": "germany-053",
+      "extensions": {
+        "source_attributes": {
+          "source": "21",
+          "target": "43",
+          "key": "0",
+          "capacity": "205",
+          "port": "1",
+          "weight": "1",
+          "id": "53",
+          "delay": "0.813218"
+        }
+      }
+    },
+    {
+      "link_id": "germany-054",
+      "src": "s21",
+      "dst": "s27",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-054",
+      "extensions": {
+        "source_attributes": {
+          "source": "21",
+          "target": "27",
+          "key": "0",
+          "capacity": "180",
+          "port": "2",
+          "weight": "1",
+          "id": "54",
+          "delay": "1.390600"
+        }
+      }
+    },
+    {
+      "link_id": "germany-055",
+      "src": "s21",
+      "dst": "s22",
+      "src_port": 4,
+      "dst_port": 4,
+      "profile": "germany-055",
+      "extensions": {
+        "source_attributes": {
+          "source": "21",
+          "target": "22",
+          "key": "0",
+          "capacity": "155",
+          "port": "3",
+          "weight": "1",
+          "id": "55",
+          "delay": "0.690998"
+        }
+      }
+    },
+    {
+      "link_id": "germany-056",
+      "src": "s22",
+      "dst": "s39",
+      "src_port": 5,
+      "dst_port": 1,
+      "profile": "germany-056",
+      "extensions": {
+        "source_attributes": {
+          "source": "22",
+          "target": "39",
+          "key": "0",
+          "capacity": "165",
+          "port": "4",
+          "weight": "1",
+          "id": "56",
+          "delay": "0.670738"
+        }
+      }
+    },
+    {
+      "link_id": "germany-057",
+      "src": "s23",
+      "dst": "s28",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-057",
+      "extensions": {
+        "source_attributes": {
+          "source": "23",
+          "target": "28",
+          "key": "0",
+          "capacity": "175",
+          "port": "1",
+          "weight": "1",
+          "id": "57",
+          "delay": "0.921516"
+        }
+      }
+    },
+    {
+      "link_id": "germany-058",
+      "src": "s23",
+      "dst": "s42",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-058",
+      "extensions": {
+        "source_attributes": {
+          "source": "23",
+          "target": "42",
+          "key": "0",
+          "capacity": "190",
+          "port": "2",
+          "weight": "1",
+          "id": "58",
+          "delay": "0.571053"
+        }
+      }
+    },
+    {
+      "link_id": "germany-059",
+      "src": "s23",
+      "dst": "s24",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-059",
+      "extensions": {
+        "source_attributes": {
+          "source": "23",
+          "target": "24",
+          "key": "0",
+          "capacity": "145",
+          "port": "3",
+          "weight": "1",
+          "id": "59",
+          "delay": "0.715023"
+        }
+      }
+    },
+    {
+      "link_id": "germany-060",
+      "src": "s24",
+      "dst": "s33",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-060",
+      "extensions": {
+        "source_attributes": {
+          "source": "24",
+          "target": "33",
+          "key": "0",
+          "capacity": "160",
+          "port": "2",
+          "weight": "1",
+          "id": "60",
+          "delay": "1.408295"
+        }
+      }
+    },
+    {
+      "link_id": "germany-061",
+      "src": "s24",
+      "dst": "s42",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-061",
+      "extensions": {
+        "source_attributes": {
+          "source": "24",
+          "target": "42",
+          "key": "0",
+          "capacity": "200",
+          "port": "3",
+          "weight": "1",
+          "id": "61",
+          "delay": "1.222580"
+        }
+      }
+    },
+    {
+      "link_id": "germany-062",
+      "src": "s24",
+      "dst": "s45",
+      "src_port": 5,
+      "dst_port": 1,
+      "profile": "germany-062",
+      "extensions": {
+        "source_attributes": {
+          "source": "24",
+          "target": "45",
+          "key": "0",
+          "capacity": "155",
+          "port": "4",
+          "weight": "1",
+          "id": "62",
+          "delay": "0.855343"
+        }
+      }
+    },
+    {
+      "link_id": "germany-063",
+      "src": "s26",
+      "dst": "s30",
+      "src_port": 1,
+      "dst_port": 2,
+      "profile": "germany-063",
+      "extensions": {
+        "source_attributes": {
+          "source": "26",
+          "target": "30",
+          "key": "0",
+          "capacity": "185",
+          "port": "0",
+          "weight": "1",
+          "id": "63",
+          "delay": "1.126212"
+        }
+      }
+    },
+    {
+      "link_id": "germany-064",
+      "src": "s26",
+      "dst": "s34",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-064",
+      "extensions": {
+        "source_attributes": {
+          "source": "26",
+          "target": "34",
+          "key": "0",
+          "capacity": "160",
+          "port": "1",
+          "weight": "1",
+          "id": "64",
+          "delay": "1.432150"
+        }
+      }
+    },
+    {
+      "link_id": "germany-065",
+      "src": "s27",
+      "dst": "s43",
+      "src_port": 3,
+      "dst_port": 4,
+      "profile": "germany-065",
+      "extensions": {
+        "source_attributes": {
+          "source": "27",
+          "target": "43",
+          "key": "0",
+          "capacity": "210",
+          "port": "2",
+          "weight": "1",
+          "id": "65",
+          "delay": "0.809801"
+        }
+      }
+    },
+    {
+      "link_id": "germany-066",
+      "src": "s28",
+      "dst": "s29",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-066",
+      "extensions": {
+        "source_attributes": {
+          "source": "28",
+          "target": "29",
+          "key": "0",
+          "capacity": "140",
+          "port": "2",
+          "weight": "1",
+          "id": "66",
+          "delay": "1.087488"
+        }
+      }
+    },
+    {
+      "link_id": "germany-067",
+      "src": "s28",
+      "dst": "s44",
+      "src_port": 4,
+      "dst_port": 4,
+      "profile": "germany-067",
+      "extensions": {
+        "source_attributes": {
+          "source": "28",
+          "target": "44",
+          "key": "0",
+          "capacity": "155",
+          "port": "3",
+          "weight": "1",
+          "id": "67",
+          "delay": "0.834704"
+        }
+      }
+    },
+    {
+      "link_id": "germany-068",
+      "src": "s28",
+      "dst": "s46",
+      "src_port": 5,
+      "dst_port": 2,
+      "profile": "germany-068",
+      "extensions": {
+        "source_attributes": {
+          "source": "28",
+          "target": "46",
+          "key": "0",
+          "capacity": "150",
+          "port": "4",
+          "weight": "1",
+          "id": "68",
+          "delay": "0.901264"
+        }
+      }
+    },
+    {
+      "link_id": "germany-069",
+      "src": "s30",
+      "dst": "s45",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-069",
+      "extensions": {
+        "source_attributes": {
+          "source": "30",
+          "target": "45",
+          "key": "0",
+          "capacity": "170",
+          "port": "2",
+          "weight": "1",
+          "id": "69",
+          "delay": "1.478344"
+        }
+      }
+    },
+    {
+      "link_id": "germany-070",
+      "src": "s32",
+      "dst": "s31",
+      "src_port": 3,
+      "dst_port": 5,
+      "profile": "germany-070",
+      "extensions": {
+        "source_attributes": {
+          "source": "32",
+          "target": "31",
+          "key": "0",
+          "capacity": "195",
+          "port": "2",
+          "weight": "1",
+          "id": "70",
+          "delay": "0.801630"
+        }
+      }
+    },
+    {
+      "link_id": "germany-071",
+      "src": "s34",
+      "dst": "s40",
+      "src_port": 3,
+      "dst_port": 1,
+      "profile": "germany-071",
+      "extensions": {
+        "source_attributes": {
+          "source": "34",
+          "target": "40",
+          "key": "0",
+          "capacity": "130",
+          "port": "2",
+          "weight": "1",
+          "id": "71",
+          "delay": "0.754900"
+        }
+      }
+    },
+    {
+      "link_id": "germany-072",
+      "src": "s34",
+      "dst": "s37",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-072",
+      "extensions": {
+        "source_attributes": {
+          "source": "34",
+          "target": "37",
+          "key": "0",
+          "capacity": "205",
+          "port": "3",
+          "weight": "1",
+          "id": "72",
+          "delay": "0.788097"
+        }
+      }
+    },
+    {
+      "link_id": "germany-073",
+      "src": "s34",
+      "dst": "s41",
+      "src_port": 5,
+      "dst_port": 1,
+      "profile": "germany-073",
+      "extensions": {
+        "source_attributes": {
+          "source": "34",
+          "target": "41",
+          "key": "0",
+          "capacity": "180",
+          "port": "4",
+          "weight": "1",
+          "id": "73",
+          "delay": "1.440846"
+        }
+      }
+    },
+    {
+      "link_id": "germany-074",
+      "src": "s35",
+      "dst": "s39",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-074",
+      "extensions": {
+        "source_attributes": {
+          "source": "35",
+          "target": "39",
+          "key": "0",
+          "capacity": "155",
+          "port": "2",
+          "weight": "1",
+          "id": "74",
+          "delay": "0.575351"
+        }
+      }
+    },
+    {
+      "link_id": "germany-075",
+      "src": "s36",
+      "dst": "s48",
+      "src_port": 1,
+      "dst_port": 2,
+      "profile": "germany-075",
+      "extensions": {
+        "source_attributes": {
+          "source": "36",
+          "target": "48",
+          "key": "0",
+          "capacity": "165",
+          "port": "0",
+          "weight": "1",
+          "id": "75",
+          "delay": "1.109189"
+        }
+      }
+    },
+    {
+      "link_id": "germany-076",
+      "src": "s36",
+      "dst": "s38",
+      "src_port": 2,
+      "dst_port": 2,
+      "profile": "germany-076",
+      "extensions": {
+        "source_attributes": {
+          "source": "36",
+          "target": "38",
+          "key": "0",
+          "capacity": "215",
+          "port": "1",
+          "weight": "1",
+          "id": "76",
+          "delay": "0.840079"
+        }
+      }
+    },
+    {
+      "link_id": "germany-077",
+      "src": "s37",
+      "dst": "s49",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-077",
+      "extensions": {
+        "source_attributes": {
+          "source": "37",
+          "target": "49",
+          "key": "0",
+          "capacity": "190",
+          "port": "2",
+          "weight": "1",
+          "id": "77",
+          "delay": "1.053689"
+        }
+      }
+    },
+    {
+      "link_id": "germany-078",
+      "src": "s37",
+      "dst": "s41",
+      "src_port": 4,
+      "dst_port": 2,
+      "profile": "germany-078",
+      "extensions": {
+        "source_attributes": {
+          "source": "37",
+          "target": "41",
+          "key": "0",
+          "capacity": "175",
+          "port": "3",
+          "weight": "1",
+          "id": "78",
+          "delay": "0.700608"
+        }
+      }
+    },
+    {
+      "link_id": "germany-079",
+      "src": "s38",
+      "dst": "s48",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-079",
+      "extensions": {
+        "source_attributes": {
+          "source": "38",
+          "target": "48",
+          "key": "0",
+          "capacity": "160",
+          "port": "2",
+          "weight": "1",
+          "id": "79",
+          "delay": "1.294408"
+        }
+      }
+    },
+    {
+      "link_id": "germany-080",
+      "src": "s38",
+      "dst": "s39",
+      "src_port": 4,
+      "dst_port": 3,
+      "profile": "germany-080",
+      "extensions": {
+        "source_attributes": {
+          "source": "38",
+          "target": "39",
+          "key": "0",
+          "capacity": "200",
+          "port": "3",
+          "weight": "1",
+          "id": "80",
+          "delay": "0.733499"
+        }
+      }
+    },
+    {
+      "link_id": "germany-081",
+      "src": "s40",
+      "dst": "s41",
+      "src_port": 2,
+      "dst_port": 3,
+      "profile": "germany-081",
+      "extensions": {
+        "source_attributes": {
+          "source": "40",
+          "target": "41",
+          "key": "0",
+          "capacity": "155",
+          "port": "1",
+          "weight": "1",
+          "id": "81",
+          "delay": "1.068036"
+        }
+      }
+    },
+    {
+      "link_id": "germany-082",
+      "src": "s43",
+      "dst": "s32",
+      "src_port": 5,
+      "dst_port": 4,
+      "profile": "germany-082",
+      "extensions": {
+        "source_attributes": {
+          "source": "43",
+          "target": "32",
+          "key": "0",
+          "capacity": "185",
+          "port": "4",
+          "weight": "1",
+          "id": "82",
+          "delay": "1.063510"
+        }
+      }
+    },
+    {
+      "link_id": "germany-083",
+      "src": "s45",
+      "dst": "s47",
+      "src_port": 3,
+      "dst_port": 2,
+      "profile": "germany-083",
+      "extensions": {
+        "source_attributes": {
+          "source": "45",
+          "target": "47",
+          "key": "0",
+          "capacity": "160",
+          "port": "2",
+          "weight": "1",
+          "id": "83",
+          "delay": "0.577652"
+        }
+      }
+    },
+    {
+      "link_id": "germany-084",
+      "src": "s46",
+      "dst": "s42",
+      "src_port": 3,
+      "dst_port": 3,
+      "profile": "germany-084",
+      "extensions": {
+        "source_attributes": {
+          "source": "46",
+          "target": "42",
+          "key": "0",
+          "capacity": "210",
+          "port": "2",
+          "weight": "1",
+          "id": "84",
+          "delay": "1.383478"
+        }
+      }
+    },
+    {
+      "link_id": "germany-085",
+      "src": "s48",
+      "dst": "s0",
+      "src_port": 4,
+      "dst_port": 3,
+      "profile": "germany-085",
+      "extensions": {
+        "source_attributes": {
+          "source": "48",
+          "target": "0",
+          "key": "0",
+          "capacity": "180",
+          "port": "0",
+          "weight": "1",
+          "id": "85",
+          "delay": "0.631348"
+        }
+      }
+    },
+    {
+      "link_id": "germany-086",
+      "src": "s49",
+      "dst": "s45",
+      "src_port": 4,
+      "dst_port": 4,
+      "profile": "germany-086",
+      "extensions": {
+        "source_attributes": {
+          "source": "49",
+          "target": "45",
+          "key": "0",
+          "capacity": "195",
+          "port": "4",
+          "weight": "1",
+          "id": "86",
+          "delay": "1.417014"
+        }
+      }
+    },
+    {
+      "link_id": "germany-087",
+      "src": "s49",
+      "dst": "s1",
+      "src_port": 5,
+      "dst_port": 3,
+      "profile": "germany-087",
+      "extensions": {
+        "source_attributes": {
+          "source": "49",
+          "target": "1",
+          "key": "0",
+          "capacity": "250",
+          "port": "0",
+          "weight": "1",
+          "id": "87",
+          "delay": "0.569833"
+        }
+      }
+    }
+  ],
+  "slices": [
+    {
+      "name": "gnb0-to-core",
+      "type": "hub-and-spoke",
+      "endpoints": [
+        "gnb0",
+        "core"
+      ],
+      "sla": {
+        "priority": 55000
+      }
+    },
+    {
+      "name": "gnb1-to-core",
+      "type": "hub-and-spoke",
+      "endpoints": [
+        "gnb1",
+        "core"
+      ],
+      "sla": {
+        "priority": 55000
+      }
+    },
+    {
+      "name": "gnb2-to-core",
+      "type": "hub-and-spoke",
+      "endpoints": [
+        "gnb2",
+        "core"
+      ],
+      "sla": {
+        "priority": 55000
+      }
+    },
+    {
+      "name": "gnb3-to-core",
+      "type": "hub-and-spoke",
+      "endpoints": [
+        "gnb3",
+        "core"
+      ],
+      "sla": {
+        "priority": 55000
+      }
+    },
+    {
+      "name": "gnb4-to-core",
+      "type": "hub-and-spoke",
+      "endpoints": [
+        "gnb4",
+        "core"
+      ],
+      "sla": {
+        "priority": 55000
+      }
+    },
+    {
+      "name": "gnbphy-to-core",
+      "type": "hub-and-spoke",
+      "endpoints": [
+        "gnbphy",
+        "core"
+      ],
+      "sla": {
+        "priority": 55000
+      }
+    }
+  ]
+}

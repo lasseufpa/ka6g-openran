@@ -162,13 +162,20 @@ def render(
 
 
 def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
-    """The two N2/N3 NetworkAttachmentDefinitions for this gNB."""
+    """The two N2/N3 NetworkAttachmentDefinitions for this gNB.
+
+    Each plane is rendered independently: one that the config attached to a
+    switch gets the emulated-access address and a route through its gateway, one
+    that says ``direct`` sits on the core's own subnet with no gateway at all.
+    Mixing the two on one gNB is legal -- a control plane can be emulated while
+    the user plane is not -- which is why this is not one mode flag.
+    """
     testbed = plan.testbed
     gnb = pair.pair.gnb
     master = testbed.cni_iface(gnb.node)
     gnb_profile = profile(gnb.kind)
 
-    if pair.uses_transport:
+    if pair.uses_transport_n2:
         n2 = _nad(
             name=gnb_profile.nad_n2,
             namespace=gnb.namespace,
@@ -179,24 +186,24 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
                 {"dst": WIDE_ROUTE, "gw": pair.gnb_access_n2_gw},
             ],
         )
-        n3_routes = [
-            {"dst": pair.n3_block, "gw": pair.gnb_access_n3_gw},
-        ]
-        n3 = _nad(
-            name=gnb_profile.nad_n3,
-            namespace=gnb.namespace,
-            master=master,
-            address=pair.gnb_access_n3_ip,
-            routes=n3_routes,
-        )
     else:
-        # Direct mode: the gNB sits on the core's own subnets, no gateways.
+        # Direct: the gNB sits on the core's own subnet, no gateway.
         n2 = _nad(
             name=gnb_profile.nad_n2,
             namespace=gnb.namespace,
             master=master,
             address=pair.gnb_direct_n2_ip,
         )
+
+    if pair.uses_transport_n3:
+        n3 = _nad(
+            name=gnb_profile.nad_n3,
+            namespace=gnb.namespace,
+            master=master,
+            address=pair.gnb_access_n3_ip,
+            routes=[{"dst": pair.n3_block, "gw": pair.gnb_access_n3_gw}],
+        )
+    else:
         n3 = _nad(
             name=gnb_profile.nad_n3,
             namespace=gnb.namespace,

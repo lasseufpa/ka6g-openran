@@ -1,8 +1,25 @@
 .venv
 .vscode
 
-# Local testbed description: site specific, never committed.
-testbed.yaml
+# Local testbed description: site specific, never committed.  ONLY the templates
+# are versioned.  The ignore is a glob so a copy under any other name
+# (`testbed.lab.yaml`, `testbed.germany.yaml`, ...) is covered too, and the two
+# negations are what keep the examples trackable — later patterns win, so the
+# order of these three lines matters.
+#
+#   testbed.yaml               ignored  (the live site config)
+#   testbed.example.yaml       tracked  (reference template)
+#   testbed.mixed.example.yaml tracked  (the real+simulated template)
+testbed*.yaml
+!testbed.example.yaml
+!testbed.mixed.example.yaml
+
+# Topology documents are inputs, not site config, so the two the examples name
+# are versioned: ka6g-reference.json (generic, seven switches) and
+# ka6g-germany-fabric.json (this testbed's fabric as the runner needs it: its 50
+# switches and links, with no hosts — the runner adds one gateway host per
+# attachment).  A document that still carries hosts is NOT interchangeable with
+# it; see `runner/README.md` "Known limitations".
 
 # Generated helm values, NADs and topology.  Regenerate with:
 #   python -m runner render

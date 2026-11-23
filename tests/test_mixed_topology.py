@@ -74,10 +74,9 @@ def test_topology_has_one_host_pair_per_core_and_one_host_per_radio(
 
 
 def test_mininet_pod_gets_one_interface_set_per_entity(mixed_core_plan) -> None:
-    annotation = mininet_render.render(mixed_core_plan)["podAnnotations"][
-        "k8s.v1.cni.cncf.io/networks"
-    ]
-    interfaces = [json.loads(x)["interface"] for x in re.findall(r"\{[^}]*\}", annotation)]
+    from tests.conftest import exposed_interfaces
+
+    interfaces = [name for _, name, _ in exposed_interfaces(mixed_core_plan)]
 
     # 2 core-side (one per core) + 2 radio-side per radio.
     assert len(interfaces) == 2 * 2 + 3 * 2
