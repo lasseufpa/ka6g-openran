@@ -40,7 +40,7 @@ def render_all(
     core are both `ueransim-<core>` and their values must be kept apart by
     namespace (see `ueransim.Release.values_path`).
     """
-    from . import argo, core, gnb, mininet, nic, nori, ptp, ueransim, xapps
+    from . import argo, core, gnb, mininet, nic, nori, ptp, rapps, ueransim, xapps
 
     testbed = plan.testbed
     out: dict[str, Any] = {}
@@ -82,6 +82,12 @@ def render_all(
 
     if testbed.xapps:
         out["xapps/descriptors.json"] = xapps.render(plan, influx=influx)
+
+    if testbed.rapps:
+        # One manifest, not one file per patched source file: the rApp is a CSAR
+        # that must be built from a patched COPY of its repository, so the step
+        # gets the whole patch set (and the paths it belongs at) in one place.
+        out["rapps/manifest.json"] = rapps.render(plan)
 
     if testbed.nori.enabled:
         # Plain manifest, not a chart: NORI ships as a Deployment and the E2

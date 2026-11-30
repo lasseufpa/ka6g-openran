@@ -111,6 +111,11 @@ _SIMS = _argument_pattern("sims")
 #: it takes to keep the loop from checking (and, as an acting loop, restarting)
 #: an xApp the config never deploys.
 _CCC_GATE = _argument_pattern("cccGate")
+#: The rApp.  On only when the scenario lists one in `rapps`: the rAppManager
+#: and its chart are outside this repository, so a scenario without one must not
+#: carry a permanent red row (and an acting loop must not restart a Deployment
+#: the ACM never created).
+_RAPP_GATE = _argument_pattern("rappGate")
 #: The per-run ceiling, present in BOTH files (the template's spec and the
 #: CronWorkflow's workflowSpec).  It is duplicated by design -- the cron copy is
 #: the one visible on a real Workflow object -- so both are patched together.
@@ -198,6 +203,20 @@ def render_workflow_template(plan: AddressPlan) -> str:
             f"deploy CCC would still be gated on it."
         )
 
+    rapp_gate = "true" if plan.testbed.rapps else "false"
+
+    def _replace_rapp_gate(match: re.Match[str]) -> str:
+        return f"{match.group('lead')}- name: rappGate\n{match.group('ind')}value: \"{rapp_gate}\""
+
+    rendered, rapp_gate_count = _RAPP_GATE.subn(_replace_rapp_gate, rendered)
+    if rapp_gate_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: rappGate` argument to fill "
+            f"in, found {rapp_gate_count}. Without it a scenario that deploys an "
+            f"rApp would never have it checked, and one that does not would be "
+            f"gated on a Deployment the ACM never created."
+        )
+
     try:
         parsed = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:  # pragma: no cover - defensive
@@ -224,6 +243,11 @@ def render_workflow_template(plan: AddressPlan) -> str:
         raise RenderError(
             f"{path}: rendered cccGate is {parameters['cccGate']!r}, "
             f"expected {ccc_gate!r}"
+        )
+    if parameters["rappGate"] != rapp_gate:
+        raise RenderError(
+            f"{path}: rendered rappGate is {parameters['rappGate']!r}, "
+            f"expected {rapp_gate!r}"
         )
     return _apply_deadline(rendered, path, plan)
 

@@ -137,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "apply":
             return _apply(plan, sh, outdir, args)
         if args.command == "destroy":
-            return _destroy(plan, sh, args)
+            return _destroy(plan, sh, args, outdir)
         if args.command == "status":
             return _status(sh, args)
         if args.command == "images":
@@ -191,6 +191,11 @@ def _validate(plan) -> int:
                 f"      simulated UEs: {pair.ue_start_imsi} x{pair.ue_count} "
                 f"({pair.ue_pod_size} per pod)"
             )
+    if testbed.rapps:
+        print(
+            f"    rApps: {', '.join(testbed.rapps)} "
+            f"(rAppManager in the non-Rt RIC namespace)"
+        )
     for core_plan in plan.cores:
         print(
             f"    core {core_plan.core.id}: AMF via "
@@ -218,6 +223,7 @@ def _plan(plan, sh: Runner, *, offline: bool) -> int:
 
     tmp = Path(tempfile.mkdtemp(prefix="ka6g-plan-"))
     e2term, e2port, influx = (None, preflight.E2TERM_PORT, None) if offline else _resolve_runtime(plan, sh)
+    rapp_url = None if offline else _rappmanager_url(plan, sh)
     rendered = render_all(
         plan, e2term_addr=e2term, e2term_port=e2port, influx=influx
     )
@@ -233,6 +239,8 @@ def _plan(plan, sh: Runner, *, offline: bool) -> int:
         e2term_addr=e2term,
         e2term_port=e2port,
         descriptors=rendered.get("xapps/descriptors.json"),
+        rapps_manifest=rendered.get("rapps/manifest.json"),
+        rappmanager_url=rapp_url,
     )
     print("\nSteps")
     _print_steps(deploy)
@@ -328,6 +336,8 @@ def _apply(plan, sh: Runner, outdir: Path, args) -> int:
         e2term_addr=e2term,
         e2term_port=e2port,
         descriptors=rendered.get("xapps/descriptors.json"),
+        rapps_manifest=rendered.get("rapps/manifest.json"),
+        rappmanager_url=_rappmanager_url(plan, sh),
     )
     for warning in deploy.warnings:
         print(f"warning: {warning}")
@@ -336,8 +346,8 @@ def _apply(plan, sh: Runner, outdir: Path, args) -> int:
     return 0
 
 
-def _destroy(plan, sh: Runner, args) -> int:
-    deploy = build_destroy(plan)
+def _destroy(plan, sh: Runner, args, outdir: Path) -> int:
+    deploy = build_destroy(plan, outdir, rappmanager_url=_rappmanager_url(plan, sh))
     print("Teardown plan (reverse order; namespaces and PVCs that hold data are kept)")
     _print_steps(deploy)
     execute(deploy, sh, only=args.only, confirm=not args.yes)
@@ -400,6 +410,26 @@ def _try_influx(sh: Runner, bucket: str | None = None):
         return None
 
 
+def _rappmanager_url(plan, sh: Runner) -> str | None:
+    """The rAppManager endpoint on this cluster, or ``None``.
+
+    Read-only and only when an rApp is enabled.  When it cannot be resolved the
+    step falls back to ``rappctl``'s own discovery, so the run degrades to the
+    tool's behaviour rather than failing here.
+    """
+    if not plan.testbed.rapps:
+        return None
+    node_port, detail = preflight.resolve_rappmanager(sh)
+    if node_port is None:
+        print(
+            f"warning: rAppManager endpoint not resolved ({detail}); rappctl will "
+            f"try its own Service discovery",
+            file=sys.stderr,
+        )
+        return None
+    return f"http://{plan.testbed.cluster.access_ip}:{node_port}"
+
+
 def _print_header(plan) -> None:
     testbed = plan.testbed
     cluster = testbed.cluster
@@ -413,6 +443,7 @@ def _print_header(plan) -> None:
     )
     print(f"  transport     : {mode}")
     print(f"  xApps         : {', '.join(testbed.xapps) or 'none'}")
+    print(f"  rApps         : {', '.join(testbed.rapps) or 'none'}")
     print(f"  Argo          : {'enabled' if testbed.argo_enabled else 'disabled'}")
 
 

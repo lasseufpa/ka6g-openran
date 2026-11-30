@@ -27,6 +27,12 @@ cluster:
   # admin account's default bucket, not the metrics bucket, and mirroring it
   # sends every KPI somewhere nothing reads.
   influx_bucket: ran_metrics
+  # ChartMuseum NodePort (default: 32085).  Only read when an rApp is enabled:
+  # the rApp package names this address as the artifact repository the
+  # rAppManager publishes to and the ACM deploys from.  It must be the
+  # ChartMuseum of this cluster (``components.chartmuseum.node_port`` in the
+  # ``infra`` config when that installer built it).
+  chartmuseum_port: 32085
 
 # Hardware facts, declared ONCE per node.  Instances reference a node by name.
 # Only what is genuinely per MACHINE is here.  A radio's fronthaul hardware
@@ -380,6 +386,26 @@ gnbs:
 # KPM metrics), so the order is normalised automatically.
 # -----------------------------------------------------------------------------
 xapps: [kpm, ccc]
+
+# -----------------------------------------------------------------------------
+# rApps.  SINGLETON, deployed after every xApp.
+#
+# An rApp is not a Helm release this runner applies: it is a TOSCA CSAR that the
+# Non-Rt RIC **rAppManager** onboards, primes and deploys through ONAP ACM, into
+# the `nonrtric` namespace.  The rAppManager and ChartMuseum belong to the
+# Non-Rt RIC install, so they must already be running; `preflight` checks both.
+#
+# The runner packages the rApp repo (``rapps/<name>``) into a CSAR, patching the
+# three places that carry site data -- the chart's image repository, the
+# descriptor's artifact URL and the ACM instance's namespace/repository -- from
+# `cluster.registry`, `cluster.access_ip` and `cluster.chartmuseum_port`.
+#
+#   slicing   rapps/slicing-rapp: turns SLA input into A1 policy type 20008 on
+#             the near-RT RIC.  The consumer is the CCC xApp, hence the order.
+#
+# Enable one with e.g. `rapps: [slicing]`.
+# -----------------------------------------------------------------------------
+rapps: []
 
 # -----------------------------------------------------------------------------
 # NORI — the ns-3 simulator acting as a RAN.  OPTIONAL and SINGLETON.

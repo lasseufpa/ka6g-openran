@@ -5,7 +5,7 @@ site-specific file. It replaces the hand-run `helm`/`kubectl` sequences in the
 component READMEs with a declarative description of *what* should be running.
 
 ```
-transport (optional, one) -> cores (1..n) -> gNBs (1..n) -> xApps (one set) -> Argo (one)
+transport (optional, one) -> cores (1..n) -> gNBs (1..n) -> xApps (one set) -> rApps (one set) -> Argo (one)
 ```
 
 Only the **cores** and the **gNBs** can have multiple instances. The transport
@@ -43,8 +43,9 @@ Useful flags: `--config PATH`, `--out DIR`, `--only STEP` (repeatable),
 `--dry-run`, `--yes`, `--skip-preflight`, `--offline` (no cluster queries).
 
 `apply` starts with an `images` step. It checks the registry for each
-scenario-owned image (the ops tooling image when needed, NORI when enabled, and
-each enabled xApp) and builds/pushes only tags that are not present. Registry
+scenario-owned image (the ops tooling image when needed, NORI when enabled,
+each enabled xApp, and each enabled rApp) and builds/pushes only tags that are
+not present. Registry
 errors other than a confirmed missing manifest stop the step; they are not
 treated as permission to overwrite or rebuild. Run `python -m runner images`
 to perform this step separately.
@@ -59,6 +60,7 @@ Only what is genuinely site specific:
 | `cluster.access_ip` | Address users reach NodePorts on. Defaults to the registry host |
 | `cluster.argo_node` | Node that runs the Argo step pods |
 | `cluster.influx_bucket` | InfluxDB bucket the xApps write to (default `ran_metrics`). Stated, not discovered — see the note below |
+| `cluster.chartmuseum_port` | ChartMuseum NodePort (default `32085`). Only read when an rApp is enabled: the rApp package names it as the artifact repository the rAppManager publishes to |
 | `nodes.<name>` | Hardware facts, **once per node**: `cni_iface`, and `nics` (host NIC prep and PTP, keyed by PF — below). Radio hardware is **not** here |
 | `nodes.<name>.nics.<iface>.ptp` | Makes **that interface** a PTP port: `role`, `domain`, `transport`, `profile`, `clock_class` (transmitter only), `offset_limit_ns` (receiver only), `ntp_assist`. Deployed as a `ptp-<node>` step before the gNB (below) |
 | `transport.enabled` | Deploy Mininet + ONOS. `false` removes the step entirely and makes every plane direct |
@@ -68,6 +70,7 @@ Only what is genuinely site specific:
 | `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, **`attach`** (where N2/N3 enter the fabric, or `direct`), and the selectors `kind` / `split` / `radio.frontend` (see below) |
 | `gnbs[].kind: ueransim` | A **simulated** fleet: `count` gNBs (ids `<id>-1` … `<id>-N`), `ues` (`count` per gNB, `podSize`), optional `traffic`. No radio hardware, no `gnb_id`/`pci`/`frontend` |
 | `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
+| `rapps` | rApps packaged and deployed through the Non-Rt RIC rAppManager, e.g. `[slicing]`. Empty by default (below) |
 | `nori` | Optional ns-3 radio: `enabled`, `namespace` (default `ran`), `node`, `command`/`args` (the scenario invocation) |
 | `argo.enabled` / `.cron` | Install the ops loop; enable the reconcile loop |
 | `argo.schedule` | How often the loop runs. Cron: `"*/10 * * * *"` (default), `"0 * * * *"`, or `@hourly` / `@every 10m` |
@@ -88,6 +91,81 @@ reported an error — the xApp gate reads `XAPP_HEALTH` from the pod log, which
 is bucket-agnostic. The bucket is now stated here (default `ran_metrics`), and
 `resolve()` never reads it from the release values. Override per run with
 `KA6G_INFLUX_BUCKET`.
+
+### rApps (`rapps`)
+
+An rApp is not a Helm release the runner applies. It is a **TOSCA CSAR** that the
+Non-Rt RIC **rAppManager** onboards, primes and deploys through ONAP ACM into the
+`nonrtric` namespace, on the other side of the A1 interface from the xApps. So
+enabling one is one line, and the runner does what it can derive:
+
+```yaml
+rapps: [slicing]      # rapps/slicing-rapp
+```
+
+A **`rapps` step** is added after `xapps` and before `argo`: an rApp publishes A1
+policies for a consumer, and the consumer here is the CCC xApp, so it must exist
+first. The step runs the rApp repository's own `rappctl` — `uninstall` (failure
+ignored, so a first deploy works) then `install` — rather than re-implementing
+the rAppManager API here, for the same reason the xApps use `dms_cli`: the tool
+owns the resume state. Three things around it are not the tool's:
+
+| Command | Why |
+| --- | --- |
+| `rappctl uninstall` (failure ignored) | the normal removal path |
+| **absence guard** | `rappctl uninstall` aborts the whole chain when UNDEPLOY fails, and UNDEPLOY fails on an instance a *failed* deploy left UNDEPLOYED — so the package (and the ACM instance behind it, which holds its element UUID) survives and every later install is refused. The guard deletes the instance, deprimes, deletes the package and **verifies** the 404 |
+| `rappctl install` (retried) | the rAppManager primes the ACM definition asynchronously (202) and creates the instance immediately, so on a cold definition the ACM answers 400 `ServiceTemplate.state "PRIMING" INVALID`, ~1 s before the participants' `PRIME_ACK`. `rappctl` resumes from its state file, so the retry continues at the deploy |
+| Deployment wait | readiness is `rollout status` on the Deployment the ACM creates (after waiting for it to exist). `rappctl install --wait` is **not** usable: it greps for a `status` field while the API answers `state` |
+
+Three files in the package carry site data, and all three are rendered from the
+config before packaging — leaving them alone is how an rApp deploys perfectly on
+the machine it was written on and nowhere else:
+
+| File | Patched from |
+| --- | --- |
+| chart `values.yaml` (`image.repository`) | `cluster.registry` |
+| `Definitions/asd.yaml` (`target_server_uri`, artifact file) | `cluster.access_ip` + `cluster.chartmuseum_port` |
+| `Files/Acm/instances/k8s-instance.json` (namespace, chart repo) | the same, plus the chart name/version read from `Chart.yaml` |
+| `Files/Acm/instances/k8s-instance.json` (**element UUID**) | **derived** from the rApp id |
+
+The element UUID matters: the ACM keys automation-composition elements by a
+UUID that is unique **cluster-wide**, and rApp packages generated from the same
+template carry the same constant. That is not hypothetical — every deploy of
+this rApp failed with `UUID already used` because the stock `rapp-hello-world`
+(deployed earlier) had claimed `d7be552e-…`. The id is therefore derived
+(`uuid5` over a fixed namespace and the rApp id): stable across re-renders, and
+never shared between rApps.
+
+The chart archive name is derived from `Chart.yaml` in the same render, so
+bumping the chart version cannot leave the descriptor pointing at a file that
+`helm package` no longer produces.
+
+The patch is applied to a **staged copy** under `<out>/rapps/<id>/` (with
+`rappctl` copied alongside), never to the submodule. That directory is also
+where `.rappctl-state` lives: it holds the instance id `install` created, and it
+is what lets `destroy` undeploy the instance before deleting the package — the
+rAppManager refuses to delete an rApp that still has one.
+
+Prerequisites are **not** deployed by this runner, and `preflight` checks them
+read-only: an rAppManager Service in `nonrtric` (found by the port it exposes,
+see below), ChartMuseum at `cluster.access_ip:cluster.chartmuseum_port`, and the
+host tools `rappctl` shells out to (`zip`, `curl`, `jq`, plus `helm`).
+
+Once deployed, the ops loop verifies it: **`rappGate`** (rendered from `rapps`)
+turns on `verify-rapp.sh`, which checks the rAppManager and PMS, the
+ACM-created Deployment, and — the part nothing else covers — that the rApp's A1
+loop is actually updating policies. It appears in the final assertion alongside
+the other gates. See `ops/README.md`.
+
+No `kubectl rollout status` follows the install, unlike the xApps: the ACM
+creates the Helm release a moment after `install` returns, so the step waits for
+the Deployment to exist and only then watches it (see the table above).
+
+On this cluster the manager is `nonrtric/rappmanager` (NodePort 31292), **not**
+the `rappmanager-exposed` name `rappctl` looks for — and `dmeparticipant` in the
+same namespace also exposes port 8080. The endpoint is therefore resolved by
+name family + NodePort (`preflight.resolve_rappmanager`) and passed as
+`--base-url`; without it the tool would fall back to `:8080` and fail.
 
 ### gNB flavours: `kind`, `split`, `radio.frontend`
 
@@ -775,7 +853,7 @@ runner/
   config.py       schema + cross-reference validation
   addressing.py   the address/link/port/IMSI allocator
   fabric.py       resolves and reads the topology document (transport.topology)
-  render/         topology, mininet, core, gNB, ueransim, xApps -> plain dicts
+  render/         topology, mininet, core, gNB, ueransim, xApps, rApps -> plain dicts
   observability.py InfluxDB resolution
   steps.py        ordered command plan (shared by plan/apply/destroy)
   preflight.py    read-only cluster checks

@@ -106,9 +106,22 @@ def cron_interval_seconds(schedule: str) -> int | None:
 
 SUPPORTED_XAPPS = ("kpm", "ccc")
 
+#: rApps this runner can package and hand to the Non-RT RIC rAppManager.  They
+#: are listed separately from the xApps because they live on the other side of
+#: the A1 interface: an xApp is installed by ``dms_cli`` into the near-RT RIC, an
+#: rApp is a CSAR the rAppManager deploys as a Helm release.
+SUPPORTED_RAPPS = ("slicing",)
+
 #: Bucket the xApps write to when ``cluster.influx_bucket`` is not stated.
 #: Must match the bucket the InfluxDB initScripts create (48h retention).
 DEFAULT_INFLUX_BUCKET = "ran_metrics"
+
+#: NodePort the local ChartMuseum answers on.  An rApp package names an absolute
+#: artifact repository (the rAppManager pulls the chart from there), so the
+#: address is rendered into the package from this port and
+#: ``cluster.access_ip``.  Must match ``components.chartmuseum.node_port`` in the
+#: ``infra`` config when that installer built the cluster.
+DEFAULT_CHARTMUSEUM_PORT = 32085
 
 #: Per-radio defaults.  They reproduce the reference deployment exactly.
 DEFAULT_PLMN = "00101"
@@ -169,6 +182,9 @@ class Cluster:
     #: ``adminUser.bucket`` is the admin account's default bucket (``default``),
     #: not the metrics bucket, and mirroring it silently sent every KPI there.
     influx_bucket: str = "ran_metrics"
+    #: ChartMuseum NodePort, used only to render the artifact repository of an
+    #: rApp package (see ``DEFAULT_CHARTMUSEUM_PORT``).
+    chartmuseum_port: int = DEFAULT_CHARTMUSEUM_PORT
 
     @property
     def registry_host(self) -> str:
@@ -546,6 +562,9 @@ class Testbed:
     gnbs: tuple[Gnb, ...]
     nori: Nori
     xapps: tuple[str, ...] = ()
+    #: rApp ids, deployed through the Non-Rt RIC rAppManager.  Kept after the
+    #: xApps: an rApp publishes A1 policies, so its consumer must exist first.
+    rapps: tuple[str, ...] = ()
     argo_enabled: bool = True
     argo_cron: bool = False
     argo_schedule: str = DEFAULT_ARGO_SCHEDULE
@@ -682,7 +701,9 @@ def _as_cron(value: Any, where: str) -> str:
 def _parse_cluster(raw: Any) -> Cluster:
     data = _require_mapping(raw, "cluster")
     _reject_unknown(
-        data, {"registry", "access_ip", "argo_node", "influx_bucket"}, "cluster"
+        data,
+        {"registry", "access_ip", "argo_node", "influx_bucket", "chartmuseum_port"},
+        "cluster",
     )
     registry = _as_str(_require(data, "registry", "cluster"), "cluster.registry")
     if ":" not in registry:
@@ -705,11 +726,22 @@ def _parse_cluster(raw: Any) -> Cluster:
         if bucket_raw is None
         else _as_str(bucket_raw, "cluster.influx_bucket")
     )
+    chartmuseum_raw = data.get("chartmuseum_port")
+    chartmuseum_port = (
+        DEFAULT_CHARTMUSEUM_PORT
+        if chartmuseum_raw is None
+        else _as_int(chartmuseum_raw, "cluster.chartmuseum_port")
+    )
+    if not 1 <= chartmuseum_port <= 65535:
+        raise ConfigError(
+            f"cluster.chartmuseum_port: {chartmuseum_port} is not a TCP port"
+        )
     return Cluster(
         registry=registry,
         access_ip=access_ip,
         argo_node=_as_str(argo_node, "cluster.argo_node") if argo_node else None,
         influx_bucket=influx_bucket,
+        chartmuseum_port=chartmuseum_port,
     )
 
 
@@ -1822,6 +1854,31 @@ def _parse_xapps(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _parse_rapps(raw: Any) -> tuple[str, ...]:
+    """rApps to package and deploy through the Non-RT RIC rAppManager.
+
+    Order is kept as written: an rApp is deployed after every xApp (its A1
+    policies need a consumer), but among themselves they have no dependency, and
+    a future one that does will want its own order.
+    """
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ConfigError("rapps: expected a list such as [slicing]")
+    out: list[str] = []
+    for index, item in enumerate(raw):
+        name = _as_str(item, f"rapps[{index}]")
+        if name not in SUPPORTED_RAPPS:
+            raise ConfigError(
+                f"rapps[{index}]: unsupported rApp {name!r}. "
+                f"Supported: {', '.join(SUPPORTED_RAPPS)}."
+            )
+        if name in out:
+            raise ConfigError(f"rapps[{index}]: {name!r} listed twice")
+        out.append(name)
+    return tuple(out)
+
+
 def _parse_argo(raw: Any) -> tuple[bool, bool, str, int]:
     if raw is None:
         return True, False, DEFAULT_ARGO_SCHEDULE, ARGO_RUN_CEILING_SECONDS
@@ -1935,6 +1992,7 @@ TOP_LEVEL_KEYS = {
     "cores",
     "gnbs",
     "xapps",
+    "rapps",
     "nori",
     "argo",
 }
@@ -1952,6 +2010,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     gnbs = _parse_gnbs(data.get("gnbs"), nodes, transport)
     nori = _parse_nori(data.get("nori"))
     xapps = _parse_xapps(data.get("xapps"))
+    rapps = _parse_rapps(data.get("rapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))
 
     testbed = Testbed(
@@ -1962,6 +2021,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
         gnbs=gnbs,
         nori=nori,
         xapps=xapps,
+        rapps=rapps,
         argo_enabled=argo_enabled,
         argo_cron=argo_cron,
         argo_schedule=argo_schedule,
@@ -1977,6 +2037,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
         gnbs=testbed.gnbs,
         nori=testbed.nori,
         xapps=testbed.xapps,
+        rapps=testbed.rapps,
         argo_enabled=testbed.argo_enabled,
         argo_cron=testbed.argo_cron,
         argo_schedule=testbed.argo_schedule,

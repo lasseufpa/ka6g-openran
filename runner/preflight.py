@@ -30,6 +30,12 @@ from .sh import Runner
 RIC_NAMESPACE = "ricplt"
 E2TERM_SERVICE = "service-ricplt-e2term-sctp-alpha"
 
+#: The port the rAppManager API listens on inside its pod.  The Service in front
+#: of it is a NodePort, and its NAME differs between installs (`rappmanager` on
+#: the live cluster, `rappmanager-exposed` in the upstream examples), so it is
+#: found by the port it exposes rather than by name.
+RAPP_MANAGER_PORT = 8080
+
 #: The SCTP service port used when the Service cannot be read.  It is a
 #: FALLBACK, not the truth: a RIC reinstall can move this port (36421 -> 36422
 #: between ric-dep releases) and a gNB dialling the old one comes up with an E2
@@ -70,6 +76,65 @@ def resolve_e2term(sh: Runner) -> tuple[str | None, str]:
     addr = _field("{.spec.clusterIP}")
     port = _field("{.spec.ports[0].port}") or E2TERM_PORT
     return addr, port
+
+
+def resolve_rappmanager(sh: Runner) -> tuple[str | None, str]:
+    """The rAppManager's NodePort, or why it could not be found.
+
+    ``rappctl`` would look for a Service literally called ``rappmanager-exposed``
+    and silently fall back to ``http://<host>:8080`` when it is named otherwise --
+    which is exactly what happens on this cluster (``nonrtric/rappmanager``,
+    NodePort 31292).  A fallback that dials the wrong port fails with a bare
+    connection error minutes later, so the port is derived here and passed to the
+    tool explicitly.
+    """
+    # Imported here, not at module level: `runner.render` imports this module
+    # for E2TERM_PORT, so a top-level import would be a cycle.
+    from .render import rapps as rapps_render
+
+    raw = sh.capture(
+        ["kubectl", "-n", rapps_render.RAPP_NAMESPACE, "get", "service", "-o", "json"],
+        check=False,
+    )
+    if not raw:
+        return None, f"could not list Services in {rapps_render.RAPP_NAMESPACE}"
+    try:
+        items = json.loads(raw).get("items", [])
+    except json.JSONDecodeError:
+        return None, f"unparsable Service list in {rapps_render.RAPP_NAMESPACE}"
+
+    # Several Services in `nonrtric` expose port 8080 (`dmeparticipant` does
+    # too), so the name decides first and the NodePort only breaks ties within a
+    # name family: a ClusterIP `dmeparticipant` must never win over the
+    # rAppManager's NodePort.
+    candidates: list[tuple[tuple[int, int, str], str, str]] = []
+    for item in items:
+        name = str(item.get("metadata", {}).get("name", ""))
+        for port in (item.get("spec") or {}).get("ports") or []:
+            if port.get("port") != RAPP_MANAGER_PORT:
+                continue
+            node_port = str(port.get("nodePort") or "")
+            lowered = name.lower()
+            if lowered == "rappmanager-exposed":
+                family = 0
+            elif "rappmanager" in lowered:
+                family = 1
+            else:
+                family = 2
+            candidates.append(((family, 0 if node_port else 1, name), name, node_port))
+    if not candidates:
+        return None, (
+            f"no Service in {rapps_render.RAPP_NAMESPACE} exposes port "
+            f"{RAPP_MANAGER_PORT} (is the Non-Rt RIC rAppManager installed?)"
+        )
+    _, name, node_port = sorted(candidates)[0]
+    if not node_port:
+        return None, (
+            f"{rapps_render.RAPP_NAMESPACE}/{name} is a ClusterIP Service; the "
+            f"runner reaches the rAppManager from the host, so it needs a "
+            f"NodePort"
+        )
+    return node_port, f"{rapps_render.RAPP_NAMESPACE}/{name} -> nodePort {node_port}"
 
 
 @dataclass
@@ -113,6 +178,16 @@ def run(plan: AddressPlan, sh: Runner) -> Preflight:
             shutil.which("dms_cli") is not None,
             "needed to onboard/install the xApps",
         )
+    if testbed.rapps:
+        # `rappctl` is a bash script, but it shells out to these: zip and helm to
+        # build the CSAR, curl to drive the rAppManager API, jq to read the
+        # instance id back out of the create-instance response.
+        for tool, why in (
+            ("zip", "generate.sh packs the CSAR"),
+            ("curl", "rappctl calls the rAppManager API"),
+            ("jq", "rappctl reads rappInstanceId from the response"),
+        ):
+            result.add(f"tool:{tool}", shutil.which(tool) is not None, why)
 
     # -- nodes ------------------------------------------------------------ //
     for name in sorted({*_referenced_nodes(plan)}):
@@ -169,6 +244,20 @@ def run(plan: AddressPlan, sh: Runner) -> Preflight:
         f"{result.e2term_addr or 'not found'}:{result.e2term_port}",
     )
 
+    # -- rApp prerequisites (Non-Rt RIC + ChartMuseum, neither ours) -------- //
+    if testbed.rapps:
+        node_port, detail = resolve_rappmanager(sh)
+        result.add("rapp:rappmanager", node_port is not None, detail)
+        # The rAppManager publishes the rApp chart to ChartMuseum and the ACM
+        # deploys from that same URL, so an unreachable ChartMuseum fails the
+        # deploy later with an opaque ACM error. Check the rendered address.
+        portal = (
+            f"http://{testbed.cluster.access_ip}:"
+            f"{testbed.cluster.chartmuseum_port}/api/charts"
+        )
+        reachable, detail = _http_answers(portal)
+        result.add("rapp:chartmuseum", reachable, detail)
+
     # -- observability ---------------------------------------------------- //
     try:
         influx = resolve_influx(sh, bucket=plan.testbed.cluster.influx_bucket)
@@ -204,6 +293,17 @@ def _registry_reachable(registry: str) -> tuple[bool, str]:
     except urllib.error.HTTPError as exc:
         # A 401 still proves the registry answers.
         return True, f"{url} -> HTTP {exc.code} (registry answering)"
+    except Exception as exc:  # noqa: BLE001 - any network error is a failure
+        return False, f"{url} -> {exc}"
+
+
+def _http_answers(url: str) -> tuple[bool, str]:
+    """Does *something* answer at this URL?  An error status still counts."""
+    try:
+        with urllib.request.urlopen(url, timeout=4) as response:  # noqa: S310
+            return True, f"{url} -> {response.status}"
+    except urllib.error.HTTPError as exc:
+        return True, f"{url} -> HTTP {exc.code} (answering)"
     except Exception as exc:  # noqa: BLE001 - any network error is a failure
         return False, f"{url} -> {exc}"
 

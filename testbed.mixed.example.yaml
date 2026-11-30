@@ -196,6 +196,11 @@ gnbs:
 
 xapps: [kpm, ccc]
 
+# rApps are packaged into a CSAR and deployed by the Non-Rt RIC rAppManager
+# (namespace `nonrtric`), which is part of the Non-Rt RIC install, not of this
+# runner. Empty by default; `[slicing]` deploys rapps/slicing-rapp.
+# rapps: [slicing]
+
 nori:
   enabled: false
 

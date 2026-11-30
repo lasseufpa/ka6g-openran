@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .addressing import AddressPlan
 from .errors import StepError
-from .render import nic, nori, xapps
+from .render import nic, nori, rapps, xapps
 from .sh import Runner
 
 REPO = Path(__file__).resolve().parents[1]
@@ -66,6 +66,18 @@ def image_builds(plan: AddressPlan) -> tuple[ImageBuild, ...]:
             ImageBuild(
                 reference=descriptors[name]["image"],
                 context=xapps.xapps_root() / XAPP_DIRS[name],
+                network_host=True,
+            )
+        )
+
+    # rApps are built from their repository root (the Dockerfile copies `src/`),
+    # and the image name comes from the chart, so the same render that patches
+    # the package also names the image that package will pull.
+    for entry in rapps.render(plan).values():
+        builds.append(
+            ImageBuild(
+                reference=entry["image"],
+                context=Path(entry["source"]),
                 network_host=True,
             )
         )

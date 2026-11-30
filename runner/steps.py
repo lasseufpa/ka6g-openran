@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import secrets
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -31,6 +32,7 @@ from .config import PtpRole
 from .errors import ConfigError, StepError
 from .preflight import E2TERM_PORT
 from .render import nic, ptp
+from .render import rapps as rapps_render
 from .render.gnb import profile as gnb_profile_for
 from .sh import Runner
 
@@ -66,6 +68,64 @@ ONOS_TIMEOUT = "10m"
 #: `kubectl rollout status` for an xApp.  Short on purpose: a pod that cannot
 #: pull its image is not going to recover by waiting.
 XAPP_ROLLOUT_TIMEOUT = "300s"
+
+#: The rApp deploy races the ACM's asynchronous prime: the rAppManager creates
+#: the composition instance while the definition is still PRIMING, which the ACM
+#: answers with 400 (~1 s early, measured).  ``rappctl`` resumes from its state
+#: file, so re-running it retries the deploy alone; two extra attempts over a
+#: minute cover the prime with a wide margin.
+RAPP_INSTALL_RETRIES = 2
+RAPP_INSTALL_RETRY_DELAY = 20.0
+
+#: Waits for the rApp's Deployment to exist and become available.  `$1` is the
+#: namespace, `$2` the release name.  It cannot be a bare `kubectl rollout
+#: status`: the Helm release is created by the ACM a moment after the
+#: rAppManager returns, so the object may not exist yet and `rollout status`
+#: fails instantly on NotFound.  `rappctl install --wait` is not a substitute:
+#: it greps for a `status` field while the API answers `state` (verified live),
+#: so it times out even when the rApp deployed.
+_RAPP_READY_QUERY = """
+ns=$1; name=$2
+i=0
+while [ "$i" -lt 36 ]; do
+  if kubectl -n "$ns" get deployment "$name" >/dev/null 2>&1; then
+    kubectl -n "$ns" rollout status "deployment/$name" --timeout=120s && exit 0
+    break
+  fi
+  i=$((i + 1)); sleep 5
+done
+echo "rApp Deployment $ns/$name did not become ready; the ACM may have refused the chart:" >&2
+kubectl -n "$ns" get deployment,pods >&2 || true
+exit 1
+"""
+
+#: Makes the rApp absent, whatever state a previous run left it in.  `$1` base
+#: URL, `$2` rApp id, `$3` instance id (may be empty).
+#:
+#: `rappctl uninstall` alone is not enough: it aborts the whole chain when the
+#: UNDEPLOY call fails, and UNDEPLOY fails on an instance left UNDEPLOYED by a
+#: failed deploy -- so the package (and the ACM instance behind it, which holds
+#: its element UUID) is never deleted and every later install is rejected.  This
+#: guard deletes the instance, deprimes and deletes the package, then VERIFIES.
+_RAPP_ABSENT_QUERY = """
+base=$1; rapp=$2; iid=$3
+code=$(curl -s -o /dev/null -w '%{http_code}' "$base/rapps/$rapp" || true)
+if [ "$code" = "404" ] || [ "$code" = "000" ]; then
+  echo "$rapp: not present"
+  exit 0
+fi
+[ -n "$iid" ] && curl -s -o /dev/null -X DELETE "$base/rapps/$rapp/instance/$iid" || true
+curl -s -o /dev/null -X PUT -H 'Content-Type: application/json' \
+  --data '{"primeOrder":"DEPRIME"}' "$base/rapps/$rapp" || true
+curl -s -o /dev/null -X DELETE "$base/rapps/$rapp" || true
+final=$(curl -s -o /dev/null -w '%{http_code}' "$base/rapps/$rapp" || true)
+if [ "$final" = "404" ]; then
+  echo "$rapp: removed"
+  exit 0
+fi
+echo "could not remove rApp $rapp (HTTP $final); remove its instance in the rAppManager or ACM first" >&2
+exit 1
+"""
 
 #: The ptp4l container inside the PTP pod, named ``<chart>-ptp4l`` by the chart.
 #: Named explicitly because the pod has a second container and `kubectl exec`
@@ -108,6 +168,12 @@ class Command:
     cwd: Path | None = None
     env: Mapping[str, str] = field(default_factory=dict)
     ignore_failure: bool = False
+    #: How many times to re-run this command after a failure, and how long to
+    #: wait between attempts.  Only for commands that RESUME rather than restart
+    #: (``rappctl`` continues from its state file), because a retry of anything
+    #: else could duplicate the work it already did.
+    retries: int = 0
+    retry_delay: float = 20.0
     #: True when an argument holds a freshly generated credential: it is real
     #: when executed but redacted when printed.
     secret: bool = False
@@ -152,6 +218,8 @@ def build_deploy(
     e2term_addr: str | None = None,
     e2term_port: str = E2TERM_PORT,
     descriptors: dict[str, Any] | None = None,
+    rapps_manifest: dict[str, Any] | None = None,
+    rappmanager_url: str | None = None,
 ) -> DeployPlan:
     testbed = plan.testbed
     steps: list[Step] = []
@@ -161,6 +229,7 @@ def build_deploy(
         testbed.argo_enabled
         or testbed.nori.enabled
         or testbed.xapps
+        or testbed.rapps
         or tuple(nic.targets(plan))
     ):
         steps.append(_images_step(plan))
@@ -200,6 +269,16 @@ def build_deploy(
         )
     if testbed.xapps:
         steps.append(_xapps_step(plan, outdir, descriptors=descriptors))
+    # rApps come after the xApps: an rApp publishes A1 policies for a consumer
+    # to enforce, and the consumer is the CCC xApp.  The rAppManager that
+    # deploys them belongs to the Non-Rt RIC install (`infra`), so it is a
+    # precondition of this step, not something the runner brings up.
+    if testbed.rapps:
+        steps.append(
+            _rapps_step(
+                plan, outdir, rapps=rapps_manifest, base_url=rappmanager_url
+            )
+        )
     if testbed.argo_enabled:
         steps.append(_argo_step(testbed.argo_cron, testbed.argo_schedule, outdir))
 
@@ -228,10 +307,19 @@ def _images_step(plan: AddressPlan) -> Step:
     )
 
 
-def build_destroy(plan: AddressPlan) -> DeployPlan:
+def build_destroy(
+    plan: AddressPlan,
+    outdir: Path | None = None,
+    *,
+    rappmanager_url: str | None = None,
+) -> DeployPlan:
     """Teardown, in reverse order.  Namespaces are kept (PVCs hold data)."""
     testbed = plan.testbed
     steps: list[Step] = []
+    # Only the rApp teardown needs generated files: the lifecycle tool lives in
+    # the staged tree, and the instance id it recorded is what lets the removal
+    # undeploy before deleting the package.
+    outdir = outdir or outdir_default()
 
     if testbed.argo_enabled:
         steps.append(
@@ -248,6 +336,67 @@ def build_destroy(plan: AddressPlan) -> DeployPlan:
                 ),
             )
         )
+
+    if testbed.rapps:
+        # Reverse of the deploy order: the rApp goes before the xApp that
+        # consumes its policies, so nothing is left publishing A1 policies into
+        # a near-RT RIC that is already being torn down behind it.
+        entries = rapps_render.render(plan)
+        for name in reversed(testbed.rapps):
+            entry = entries[name]
+            stage = rapps_render.stage(entry, outdir)
+            instance_id = rapps_render.state_value(entry, outdir, "instance_id")
+            argv = [
+                "bash",
+                str(stage / "rappctl"),
+                "uninstall",
+                "--rapp-id",
+                entry["rapp_id"],
+                "--app-dir",
+                str(stage / entry["package"]),
+            ]
+            if instance_id:
+                argv += ["--instance-id", instance_id]
+            if rappmanager_url:
+                argv += ["--base-url", rappmanager_url]
+            teardown = [
+                Command(
+                    argv=tuple(argv),
+                    cwd=stage,
+                    env={"RAPP_MANAGER_HOST": testbed.cluster.access_ip},
+                    ignore_failure=True,
+                )
+            ]
+            if rappmanager_url:
+                # `rappctl uninstall` aborts at UNDEPLOY when the previous deploy
+                # failed half-way, leaving the package (and its ACM instance)
+                # behind; the guard removes it and verifies.
+                teardown.append(
+                    Command(
+                        argv=(
+                            "bash",
+                            "-c",
+                            _RAPP_ABSENT_QUERY,
+                            "rapp-absent",
+                            rappmanager_url,
+                            entry["rapp_id"],
+                            instance_id or "",
+                        ),
+                        ignore_failure=True,
+                        note="fall back to deleting it through the API when "
+                        "undeploy refuses a half-failed deploy",
+                    )
+                )
+            steps.append(
+                Step(
+                    name=f"rapp-{name}",
+                    title=(
+                        f"rApp {name}: undeploy, delete the instance and the "
+                        f"package ({entry['rapp_id']})"
+                    ),
+                    commands=tuple(teardown),
+                )
+            )
 
     if testbed.xapps:
         # dms_cli takes the *xApp* name from the descriptor ("hw-python"), not
@@ -911,6 +1060,159 @@ def _xapps_step(
     )
 
 
+def _rapps_step(
+    plan: AddressPlan,
+    outdir: Path,
+    *,
+    rapps: dict[str, Any] | None = None,
+    base_url: str | None = None,
+) -> Step:
+    """Package each rApp and hand it to the rAppManager.
+
+    Two commands per rApp, the same shape as the xApp step: an ``uninstall``
+    whose absence is not an error, then an ``install`` that packages the patched
+    tree into a CSAR, uploads it, primes it, creates an instance and deploys it.
+    A third command then waits for the Deployment the ACM creates.
+
+    The lifecycle is driven by the rApp repo's own ``rappctl`` rather than by
+    re-implementing the rAppManager API here, for the same reason the xApps use
+    ``dms_cli``: the tool owns the resume state, and a hand-rolled sequence
+    would be a second implementation to keep in step with the API.
+
+    The ``uninstall`` first is not just tidiness: the rAppManager's deploy CREATES
+    an automation-composition instance in the ACM, and a deploy that fails leaves
+    it behind holding the element UUID, so the next attempt is rejected with
+    ``UUID already used`` (hit live).  Removing the rApp deletes the ACM instance
+    and makes the cycle repeatable.
+
+    ``rappctl install`` is retried because the ACM primes the composition
+    definition asynchronously (202) and the rAppManager creates the instance
+    immediately: on a cold definition the ACM answers 400
+    ``ServiceTemplate.state "PRIMING" INVALID``.
+
+    ``base_url`` is the manager endpoint resolved from the cluster (see
+    :func:`runner.preflight.resolve_rappmanager`).  It is passed explicitly
+    because ``rappctl``'s own discovery looks for a Service named
+    ``rappmanager-exposed`` and falls back to ``:<port 8080>`` when the install
+    spells it ``rappmanager`` instead -- a fallback that dials the wrong port.
+    """
+    manifest: dict[str, Any] = (
+        rapps
+        if rapps is not None
+        else json.loads(
+            (outdir / "rapps" / "manifest.json").read_text(encoding="utf-8")
+        )
+    )
+    commands: list[Command] = []
+    manager_env = {"RAPP_MANAGER_HOST": plan.testbed.cluster.access_ip}
+    for name in plan.testbed.rapps:
+        entry = manifest[name]
+        # Staged (not the submodule): the patched values live next to a copy of
+        # `rappctl`, which keeps its resume state inside that same directory.
+        stage = rapps_render.stage(entry, outdir)
+        package = stage / entry["package"]
+        lifecycle = ("bash", str(stage / "rappctl"))
+        # An instance id recorded by an earlier run is what lets `uninstall`
+        # undeploy before deleting; the rAppManager refuses to delete an rApp
+        # that still has one.
+        instance_id = rapps_render.state_value(entry, outdir, "instance_id")
+
+        uninstall = [
+            *lifecycle,
+            "uninstall",
+            "--rapp-id",
+            entry["rapp_id"],
+            "--app-dir",
+            str(package),
+        ]
+        if instance_id:
+            uninstall += ["--instance-id", instance_id]
+        if base_url:
+            uninstall += ["--base-url", base_url]
+        commands.append(
+            Command(
+                argv=tuple(uninstall),
+                cwd=stage,
+                env=manager_env,
+                ignore_failure=True,
+                note=f"{name}: remove a previous deployment of {entry['rapp_id']}",
+            )
+        )
+        if base_url:
+            commands.append(
+                Command(
+                    argv=(
+                        "bash",
+                        "-c",
+                        _RAPP_ABSENT_QUERY,
+                        "rapp-absent",
+                        base_url,
+                        entry["rapp_id"],
+                        instance_id or "",
+                    ),
+                    # No `ignore_failure`: if the package cannot be removed the
+                    # install below cannot succeed either, and a clear message
+                    # here beats an "already exists" from rappctl.
+                    note=f"{name}: make sure the package is gone (works from a "
+                    f"half-failed deploy too)",
+                )
+            )
+        install = [
+            *lifecycle,
+            "install",
+            "--rapp-id",
+            entry["rapp_id"],
+            "--app-dir",
+            str(package),
+        ]
+        if base_url:
+            install += ["--base-url", base_url]
+        commands.append(
+            Command(
+                argv=tuple(install),
+                cwd=stage,
+                env=manager_env,
+                note=(
+                    f"{name}: package {entry['package']}.csar, upload, prime and deploy "
+                    f"(chart {entry['chart']} {entry['version']}, image {entry['image']})"
+                ),
+                # The rAppManager primes the ACM definition ASYNCHRONOUSLY (202)
+                # and then creates the composition instance immediately, so on a
+                # cold definition the ACM answers 400 `ServiceTemplate.state
+                # "PRIMING" INVALID` -- observed live, ~1 s before the
+                # participants' PRIME_ACK.  `rappctl` resumes from its state
+                # file, so a retry picks up exactly at the deploy step instead of
+                # re-uploading anything.
+                retries=RAPP_INSTALL_RETRIES,
+                retry_delay=RAPP_INSTALL_RETRY_DELAY,
+            )
+        )
+        commands.append(
+            Command(
+                argv=(
+                    "bash",
+                    "-c",
+                    _RAPP_READY_QUERY,
+                    "rapp-ready",
+                    entry["namespace"],
+                    entry["release"],
+                ),
+                note=(
+                    f"{name}: wait for the Deployment the ACM creates "
+                    f"({entry['namespace']}/{entry['release']})"
+                ),
+            )
+        )
+    return Step(
+        name="rapps",
+        title=(
+            f"rApps: {', '.join(plan.testbed.rapps)} via the Non-Rt RIC "
+            f"rAppManager in {rapps_render.RAPP_NAMESPACE}"
+        ),
+        commands=tuple(commands),
+    )
+
+
 def _nori_step(
     plan: AddressPlan,
     outdir: Path,
@@ -1053,16 +1355,29 @@ def execute(
         if step.warning:
             print(f"  WARNING: {step.warning}")
         for command in step.commands:
-            try:
-                sh.run(
-                    command.argv,
-                    note=command.note or None,
-                    check=not command.ignore_failure,
-                    env=command.env or None,
-                    cwd=command.cwd,
-                )
-            except StepError as exc:
-                raise StepError(f"[{step.name}] {exc}") from exc
+            attempt = 0
+            while True:
+                try:
+                    sh.run(
+                        command.argv,
+                        note=command.note or None,
+                        check=not command.ignore_failure,
+                        env=command.env or None,
+                        cwd=command.cwd,
+                    )
+                    break
+                except StepError as exc:
+                    attempt += 1
+                    if attempt > command.retries:
+                        raise StepError(f"[{step.name}] {exc}") from exc
+                    # Only commands that RESUME are given retries, so a delay is
+                    # always productive; dry runs never sleep.
+                    print(
+                        f"  attempt {attempt}/{command.retries} failed; "
+                        f"retrying in {command.retry_delay:g}s: {exc}"
+                    )
+                    if not sh.dry_run:
+                        time.sleep(command.retry_delay)
 
 
 def _select(deploy: DeployPlan, only: list[str] | None) -> list[Step]:
