@@ -25,6 +25,27 @@ The RIC platform and the xApps run in `ricplt` / `ricxapp` (section 4).
 
 ---
 
+## Build the platform (once per cluster)
+
+`runner/` deploys a scenario **onto** a platform: a Kubernetes cluster, a
+container registry, ChartMuseum (the RIC charts), InfluxDB (the xApp metrics),
+the two RICs and, optionally, the NVIDIA GPU operator with one or more vLLM
+instances. `infra/` builds that platform from bare machines.
+
+```bash
+python -m infra validate -c infra/clusters/ka6g-lab.yaml   # read-only
+python -m infra plan     -c infra/clusters/ka6g-lab.yaml   # read-only
+python -m infra apply    -c infra/clusters/ka6g-lab.yaml
+```
+
+The cluster description (`infra/clusters/*.yaml`) is the only file you edit: it
+holds the machines, the pinned Kubernetes version, and where each component may
+run. The kubespray inventory is generated from it, including the one that
+describes the running cluster. Details, safety model and troubleshooting:
+[`infra/README.md`](infra/README.md).
+
+---
+
 ## Deploy a scenario — the primary path
 
 Everything below this section is the **manual reference**: it is what the

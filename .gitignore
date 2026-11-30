@@ -25,6 +25,13 @@ testbed*.yaml
 #   python -m runner render
 runner/generated/
 
+# Platform installer output: the per-cluster kubeconfig, the scoped Helm
+# repository/cache, the rendered values and manifests, and the kubespray venv.
+# The kubespray *inventory* is NOT here -- it is written to
+# k8s/inventory/<cluster.name>/ and tracked, so a reinstall is reviewable.
+#   python -m infra render -c infra/clusters/<name>.yaml
+infra/generated/
+
 # Tool caches
 __pycache__/
 .pytest_cache/

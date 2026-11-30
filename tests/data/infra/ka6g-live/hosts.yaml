@@ -1,0 +1,61 @@
+all:
+  hosts:
+    ka6g-dev-cp00:
+      ansible_host: 10.10.61.41
+      ip: 10.10.61.41
+      access_ip: 10.10.61.41
+    ka6g-dev-wk00:
+      ansible_host: 10.10.61.213
+      ip: 10.10.61.213
+      access_ip: 10.10.61.213
+    ka6g-dev-wk01:
+      ansible_host: 10.10.61.69
+      ip: 10.10.61.69
+      access_ip: 10.10.61.69
+    ka6g-dev-wk02:
+      ansible_host: 10.10.61.206
+      ip: 10.10.61.206
+      access_ip: 10.10.61.206
+    ka6g-dev-wk03:
+      ansible_host: 10.10.61.80
+      ip: 10.10.61.80
+      access_ip: 10.10.61.80
+        #ka6g-dev-wk04:
+      #ansible_host: 10.10.61.64
+        #ip: 10.10.61.64
+        #access_ip: 10.10.61.64
+    ka6g-dev-wk05:
+      ansible_host: 10.10.61.4
+      ip: 10.10.61.4
+      access_ip: 10.10.61.4
+    ka6g-dev-wk06:
+      ansible_host: 10.10.80.33
+      ip: 10.10.80.33
+      access_ip: 10.10.80.33
+    ka6g-dev-wk07:
+      ansible_host: 10.10.61.55
+      ip: 10.10.61.55
+      access_ip: 10.10.61.55
+  children:
+    kube_control_plane:
+      hosts:
+        ka6g-dev-cp00:
+    kube_node:
+      hosts:
+        ka6g-dev-wk00:
+        ka6g-dev-wk01:
+        ka6g-dev-wk02:
+        ka6g-dev-wk03:
+          #ka6g-dev-wk04:
+        ka6g-dev-wk05:
+        ka6g-dev-wk06:
+        ka6g-dev-wk07:
+    etcd:
+      hosts:
+        ka6g-dev-cp00:
+    k8s_cluster:
+      children:
+        kube_control_plane:
+        kube_node:
+    calico_rr:
+      hosts: {}

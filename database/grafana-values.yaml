@@ -1,3 +1,5 @@
+# Reference: the values the live cluster was installed with.  `python -m infra`
+# renders its own copy from the cluster config (infra/render/influx.py).
 service:
   type: NodePort
   port: 3000

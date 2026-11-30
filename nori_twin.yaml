@@ -1,0 +1,137 @@
+# =============================================================================
+# ka6g-testbed — "nori twin": the real gNB and the ns-3 simulator, NO transport.
+#
+# One physical OCUDU gNB and NORI sharing one core, with no emulated network in
+# between — the gNB and the core talk over the node NICs, and NORI reaches the RIC
+# over its Service (it has no N2/N3 at all).
+#
+#   gnb1   ran/     real OCUDU on wk05   -> core1 (direct, no fabric)
+#   nori   ran/     ns-3 simulating a RAN -> near-RT RIC (E2 only)
+#   core1  core/    Open5GS in one namespace, both halves on wk00
+#   xapps  ricxapp/ KPM only — CCC is deliberately absent from this scenario
+#
+# Why this shape: NORI and the real gNB are two E2 nodes on one RIC, which is what
+# you want to test when the radio itself must not be in the loop (no O-RU, no PTP,
+# no switch config). Without a transport, every plane is direct and the runner
+# deploys no Mininet/ONOS at all — so a fault here is a core, gNB, RIC or xApp
+# fault, never a fabric one.
+#
+#   python -m runner --config nori_twin.yaml plan      # read-only
+#   python -m runner --config nori_twin.yaml apply
+#
+# `argo.cron` is on from the start? No: it was off for the first deploy and
+# enabled once one manual pass was green — see the `argo:` block at the bottom.
+# =============================================================================
+
+cluster:
+  registry: 10.10.61.41:32000
+  access_ip: 10.10.61.41
+  argo_node: ka6g-dev-wk01
+  influx_bucket: ran_metrics
+
+nodes:
+  # Carries the core (and is the node NORI and the fleet would run on).
+  ka6g-dev-wk00:
+    cni_iface: ens18
+
+  # Carries the radio: SR-IOV VF for the O-RU fronthaul and PTP.
+  ka6g-dev-wk05:
+    cni_iface: eno1
+    nics:
+      enp23s0f1np1:
+        ring: { rx: 8160, tx: 8160 }
+        vfs:
+          # VF 0 is the O-RU fronthaul; OCUDU tags in software, so `vlan: 0`.
+          - { index: 0, mac: "02:00:00:42:AC:11", vlan: 0, spoofchk: false, trust: true, mtu: 9216 }
+        ptp:
+          role: receiver
+          domain: 24
+          transport: L2
+          profile: G.8275.x
+          offset_limit_ns: 25
+          ntp_assist: false
+
+# -----------------------------------------------------------------------------
+# NO TRANSPORT.
+#
+# `enabled: false` means the runner renders no topology, deploys no Mininet/ONOS
+# and creates no step for them; `topology` is not required (and is ignored if
+# left in place). Every plane is direct: the AMF/UPF take addresses on their own
+# /22 over the node NIC, and the gNB sits on the same segment.
+#
+# The consequence to know about: gNB (wk05/eno1) and core (wk00/ens18) must be on
+# one L2 domain, because nothing routes between them any more. The runner warns
+# when the two halves are on different nodes for exactly this reason; here both
+# NICs are on the testbed's flat network, which is what the fabric gateways
+# already relied on.
+# -----------------------------------------------------------------------------
+transport:
+  enabled: false
+
+cores:
+  - id: core1
+    namespace: core
+    control_node: ka6g-dev-wk00
+    upf_node: ka6g-dev-wk00
+
+gnbs:
+  # The real radio only. No `attach`: with the transport disabled every plane is
+  # direct, so there is no switch to name.
+  - id: gnb1
+    namespace: ran
+    node: ka6g-dev-wk05
+    core: core1
+    kind: ocudu
+    split: monolithic
+    radio:
+      frontend: oran
+      plmn: "00101"
+      tac: 1
+      gnb_id: 411
+      pci: 1
+      slices: [1, 2, 3]
+      pf: enp23s0f1np1
+      vf_pci: "0000:17:06.1"
+      sriov_resource: openshift.io/ocududpdkresource
+      ru_mac: e8:c7:4f:25:83:b5
+
+# KPM only. The runner installs exactly what is listed, and the loop renders its
+# `cccGate` from this list — so leaving CCC out removes the xApp AND the steps
+# that check it, rather than leaving a permanent skipped/red row for one.
+xapps: [kpm]
+
+# -----------------------------------------------------------------------------
+# NORI — the ns-3 RAN. It speaks E2 (KPM v3, RC v3) to the same near-RT RIC as
+# the real gNB and needs nothing from the core: no N2/N3, no addressing. The
+# E2Term address is resolved from the RIC Service at deploy time and appended
+# last, so it is deliberately NOT in `args`.
+#
+# `--simTime=0` keeps the simulation running; a finite value would end ns-3, the
+# container would exit and restart, and the loop would read `gate:nori-e2` while
+# it settles.
+# -----------------------------------------------------------------------------
+nori:
+  enabled: true
+  namespace: ran
+  node: ka6g-dev-wk00
+  command: ["/bin/bash"]
+  args:
+    - -c
+    - >-
+      cd /home/developer/ns-3-dev &&
+      ./ns3 run nori-testbed-scenario --
+      --simTime=0
+
+argo:
+  enabled: true
+  # Was `false` for the first deploy: an acting loop restarts whatever looks
+  # unhealthy, and a stack that is still coming up looks exactly like that.  A
+  # manual pass is green now (`nori-twin-validate3`, 199 s), so the loop runs on
+  # a schedule like the other scenarios.
+  #
+  # The rendered template for this scenario gates NORI (noriGate=true) and NOT
+  # the KPM-only xApp set: `cccGate=false`, so the CCC chain does not run and
+  # `assert-healthy` does not check an xApp that is not deployed.
+  cron: true
+  schedule: "*/15 * * * *"
+  deadline_seconds: 780

@@ -1,3 +1,6 @@
+# Reference: the values the live cluster was installed with.  `python -m infra`
+# renders its own values from the cluster config (infra/render/mcp.py).  The two
+# RBAC manifests next to this file are still applied by the installer as-is.
 ingress:
   enabled: false
 

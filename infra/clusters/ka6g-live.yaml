@@ -1,0 +1,144 @@
+# =============================================================================
+# ka6g-live -- the RUNNING cluster, described so it can be rebuilt.
+#
+# This file is not an install target.  `protected: true` makes
+# `python -m infra apply` and `destroy` refuse it outright; only the read-only
+# commands work:
+#
+#   python -m infra validate -c infra/clusters/ka6g-live.yaml
+#   python -m infra plan     -c infra/clusters/ka6g-live.yaml
+#   python -m infra render   -c infra/clusters/ka6g-live.yaml
+#
+# `render` regenerates k8s/inventory/ka6g-cluster/ from this file.  That
+# directory is tracked on purpose: the point of describing the live cluster is
+# that the inventory stops being hand-maintained and becomes a build product,
+# and the diff on regeneration is the review of "what would a reinstall change".
+# =============================================================================
+
+cluster:
+  name: ka6g-live
+  kube_version: "1.35.1"
+
+  # Every NodePort on this cluster is published on cp00.
+  api_address: 10.10.61.41
+
+  # Never install over the running testbed.
+  protected: true
+
+  # Keep the hand-maintained location: this is the inventory the live cluster
+  # was built from, so regeneration must land exactly here.
+  inventory_dir: k8s/inventory/ka6g-cluster
+
+  # Rendering this file adds the three registry_* variables to the inventory, so
+  # a reinstall would publish kubespray's registry on NodePort 32000.  The live
+  # cluster still runs the old hand-made `docker-registry` Deployment on that
+  # port, so remove it first when you actually rebuild:
+  #   kubectl -n registry delete deployment docker-registry service docker-registry-service
+  registry:
+    node_port: 32000
+    storage_class: local-path
+    size: 50Gi
+
+ssh:
+  # Key-based access from the operator machine, NOPASSWD sudo on every node.
+  # No password and no key path: kubespray uses whatever ssh already offers.
+  user: k8s-admin
+
+nodes:
+  ka6g-dev-cp00:
+    address: 10.10.61.41
+    roles: [control_plane, etcd]
+    cni_iface: ens18
+
+  ka6g-dev-wk00:
+    address: 10.10.61.213
+    roles: [worker]
+    cni_iface: ens18
+
+  ka6g-dev-wk01:
+    address: 10.10.61.69
+    roles: [worker]
+    cni_iface: ens18
+
+  ka6g-dev-wk02:
+    address: 10.10.61.206
+    roles: [worker]
+    cni_iface: ens18
+
+  ka6g-dev-wk03:
+    address: 10.10.61.80
+    roles: [worker]
+    cni_iface: ens18
+
+  ka6g-dev-wk05:
+    address: 10.10.61.4
+    roles: [worker]
+    cni_iface: eno1
+
+  # On a different /24 than the rest; kept as-is.
+  ka6g-dev-wk06:
+    address: 10.10.80.33
+    roles: [worker]
+    gpu: true
+    cni_iface: ens18
+
+  ka6g-dev-wk07:
+    address: 10.10.61.55
+    roles: [worker]
+    cni_iface: ens18
+
+kubernetes:
+  network_plugin: kube-ovn
+  service_cidr: 10.233.0.0/18
+  pod_cidr: 10.233.64.0/18
+  ovn_iface: "ens18,enp6s18,enp1s0,eno1"
+  # The only value kubespray can install (its readiness probes hit /healthz
+  # unauthenticated); see the note in ka6g-lab.yaml.
+  anonymous_auth: true
+  sysctl:
+    fs.inotify.max_user_instances: 1024
+
+# What the running cluster has.  Only relevant to `plan`/`render` here (apply is
+# refused), and it is what a future reinstall would converge to.
+components:
+  chartmuseum:
+    enabled: true
+    nodes: [ka6g-dev-wk00]
+    node_port: 32085
+    size: 8Gi
+
+  mcp_server:
+    enabled: false
+    nodes: [ka6g-dev-wk01]
+    # node_port: 32088
+
+  influxdb:
+    enabled: true
+    # The StatefulSet's node follows the local-path volume it was first
+    # scheduled on; left unconstrained rather than guessed.
+    nodes: []
+    node_port: 32086
+    org: lasse
+    admin_user: admin
+    admin_password: password
+    token: super-secret-auth-token
+    buckets: [ran_metrics, devices_ports]
+    retention: 48h
+    size: 10Gi
+
+  grafana:
+    enabled: false
+    node_port: 31000
+
+  near_rt_ric:
+    enabled: true
+    nodes: []
+
+  non_rt_ric:
+    enabled: true
+    nodes: []
+
+  gpu_operator:
+    enabled: true
+
+  vllm: []

@@ -52,6 +52,39 @@ spec:
                       timeout=5,
                   )
 
+              #: What the mediator reports back for a type.  It echoes only a
+              #: subset: measured against service-ricplt-a1mediator, a GET returns
+              #: `create_schema`, `name` and `description`, and drops
+              #: `downstream_schema`/`notify_schema` even though the PUT sent them.
+              #: A field missing from the stored copy therefore means "not reported",
+              #: never "differs".
+              REPORTED = ("name", "description", "create_schema")
+
+
+              def stored_type(url):
+                  """The type as the mediator currently holds it, or None."""
+                  try:
+                      with request(url) as response:
+                          return json.load(response)
+                  except urllib.error.HTTPError as err:
+                      if err.code == 404:
+                          return None
+                      raise
+
+
+              def unchanged(stored, wanted):
+                  """True when the stored type already is what we would install."""
+                  # create_schema is always reported and is what the policy instances
+                  # are validated against, so it decides on its own.
+                  if stored.get("create_schema") != wanted.get("create_schema"):
+                      return False
+                  return all(
+                      stored[field] == wanted[field]
+                      for field in REPORTED
+                      if field in stored
+                  )
+
+
               for _ in range(60):
                   try:
                       with request(health_url) as response:
@@ -73,12 +106,46 @@ spec:
                   policy_url = (
                       f"http://{host}:{port}/A1-P/v2/policytypes/{policy_type_id}"
                   )
-                  with request(policy_url, policy) as response:
-                      if response.status not in (200, 201, 202, 204):
-                          raise RuntimeError(
-                              f"PUT {policy_url} returned HTTP {response.status}"
+
+                  # A blind PUT is not repeatable: the mediator rejects a redefinition
+                  # of an existing type with "400" and an empty body, even when the
+                  # body is byte-identical to what it already stored.  Read first and
+                  # treat "already exactly this" as success, otherwise every re-run of
+                  # the installer fails here.
+                  stored = stored_type(policy_url)
+                  if stored is not None and unchanged(stored, policy):
+                      print(
+                          f"{filename}: policy type {policy_type_id} already installed, unchanged"
+                      )
+                      continue
+
+                  try:
+                      with request(policy_url, policy) as response:
+                          status = response.status
+                  except urllib.error.HTTPError as err:
+                      detail = err.read().decode("utf-8", "replace").strip() or "empty body"
+                      after = stored_type(policy_url)
+                      if after is not None and unchanged(after, policy):
+                          print(
+                              f"{filename}: policy type {policy_type_id} already installed "
+                              f"(mediator answered {err.code} to the PUT: {detail})"
                           )
-                  print(f"Installed {filename} as policy type {policy_type_id}")
+                          continue
+                      if after is not None:
+                          raise RuntimeError(
+                              f"policy type {policy_type_id} already exists with a different "
+                              f"definition and the mediator refused the update "
+                              f"(HTTP {err.code}: {detail})"
+                          ) from None
+                      raise RuntimeError(
+                          f"PUT {policy_url} returned HTTP {err.code}: {detail}"
+                      ) from None
+                  if status not in (200, 201, 202, 204):
+                      raise RuntimeError(f"PUT {policy_url} returned HTTP {status}")
+                  verb = "updated" if stored is not None else "created"
+                  print(
+                      f"{filename}: policy type {policy_type_id} {verb} (HTTP {status})"
+                  )
           volumeMounts:
             - name: policy-types
               mountPath: /policies

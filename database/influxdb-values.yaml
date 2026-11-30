@@ -1,3 +1,7 @@
+# Reference: the values the live cluster was installed with.  `python -m infra`
+# renders its own copy from the cluster config (infra/render/influx.py),
+# including the init script that creates the metrics buckets and the
+# ka6g-platform ConfigMap the runner discovers.
 service:
   type: NodePort
   port: 8086

@@ -1,4 +1,9 @@
 # Kubernetes manifest for ChartMuseum
+#
+# Reference: what the live cluster runs, applied by hand.  `python -m infra`
+# renders its own copy from the cluster config (infra/render/chartmuseum.py),
+# where the node, the NodePort and the size are configuration rather than
+# constants.  Keep this file only as the record of the live deployment.
 ---
 apiVersion: v1
 kind: Namespace

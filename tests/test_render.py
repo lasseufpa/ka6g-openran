@@ -148,6 +148,15 @@ def test_core_values_match_reference(reference_plan) -> None:
         "kubernetes.io/hostname": "ka6g-dev-wk00"
     }
 
+    # The provisioner Job is a pod like any other, and the chart's own default
+    # pins it to `ka6g-dev-wk00`.  The core step waits for it (`--wait-for-jobs`),
+    # so on any other site an un-pinned Job is unschedulable and the deploy hangs
+    # on a pod that can never start -- measured on ka6g-lab, where the Job sat
+    # Pending for 5 minutes on `0/3 nodes ... didn't match Pod's node affinity`.
+    assert values["subscriberJob"]["nodeSelector"] == {
+        "kubernetes.io/hostname": "ka6g-dev-wk00"
+    }
+
     subnets = [s["addr"] for s in values["open5gs"]["smf"]["config"]["subnetList"]]
     assert subnets == ["10.45.0.1/16", "10.46.0.1/16"]
     assert [s["dev"] for s in values["open5gs"]["upf"]["config"]["subnetList"]] == [

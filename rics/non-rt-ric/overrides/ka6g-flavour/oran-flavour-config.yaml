@@ -74,6 +74,32 @@ common:
     enabled: true
   minio:
     enabled: true
+    # MinIO moved its images off Docker Hub (`minio/minio` is now 404) and both
+    # `quay.io/minio/*` and the O-RAN/ONAP Nexus mirrors now refuse anonymous
+    # pulls.  The chart's own pin -- `minio/minio:RELEASE.2025-06-13T11-33-47Z`
+    # resolved against `nexus3.o-ran-sc.org:10001` -- therefore sits in
+    # ImagePullBackOff with `not found`: the o-ran-sc `minio/minio` repository
+    # exists but has ZERO tags, and the ONAP one only carries stale tag metadata
+    # whose manifests are gone (`MANIFEST_UNKNOWN`).
+    #
+    # `bitnamilegacy` is Bitnami's archive of the images they stopped publishing,
+    # it is anonymously pullable, and its entrypoint forwards the chart's
+    # `args: ["server", "--console-address", ":9001", "/data/0/"]` unchanged --
+    # verified: the pod reaches 1/1 and `/minio/health/{live,ready}` both answer
+    # 200.  minio is load-bearing here (the three `kafka-producer-pm-*` pods use
+    # it as their object store), so it is replaced rather than disabled.
+    #
+    # `nexusProxyRepo` is the registry prefix the chart prepends.  Set it on this
+    # subchart ONLY: setting `global.nexusProxyRepo` would move every SMO image
+    # to docker.io and break the dozens that only exist on o-ran-sc.
+    nexusProxyRepo: docker.io
+    image:
+      minio:
+        name: bitnamilegacy/minio
+        tag: 2025.7.23-debian-12-r5
+      minioclient:
+        name: bitnamilegacy/minio-client
+        tag: 2025.7.21-debian-12-r3
   opa:
     enabled: true
   opa-rule-db:

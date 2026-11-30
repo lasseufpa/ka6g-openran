@@ -1,0 +1,238 @@
+# =============================================================================
+# ka6g-lab -- a cluster built from bare Ubuntu VMs by `python -m infra apply`.
+#
+# This is the only file you edit to build a cluster.  Everything else -- the
+# kubespray inventory, the Helm values, the addon manifests -- is generated from
+# it into infra/generated/<cluster.name>/ and, for the inventory,
+# k8s/inventory/<cluster.name>/.
+#
+#   python -m infra validate -c infra/clusters/ka6g-lab.yaml   # read-only
+#   python -m infra plan     -c infra/clusters/ka6g-lab.yaml   # read-only
+#   python -m infra apply    -c infra/clusters/ka6g-lab.yaml   # builds everything
+#
+# `apply` only ever talks to the cluster this file describes: it fetches that
+# cluster's own kubeconfig into infra/generated/<name>/ and refuses any other.
+# =============================================================================
+
+cluster:
+  # Used as the kubeconfig context, the generated directory name, and the
+  # default inventory directory (k8s/inventory/<name>/).  DNS label.
+  name: ka6g-lab
+
+  # Pinned on purpose.  kubespray's default is "the first version in the
+  # checksum table", so without this a submodule update would silently change
+  # the cluster's Kubernetes version.  Must be a version this kubespray pin
+  # ships; `validate` checks it against the submodule.
+  kube_version: "1.35.1"
+
+  # The address the kubeconfig points at (and the address every NodePort is
+  # published on).  Defaults to the control-plane node's address; set it
+  # explicitly if you reach the API through a VIP.  A VIP must also be added to
+  # supplementary_addresses_in_ssl_keys -- the renderer does that for whatever
+  # is written here.
+  api_address: 10.10.61.235
+
+  # `true` makes apply/destroy refuse this file (validate/plan/render still
+  # work).  The live cluster's config sets it.
+  protected: false
+
+  # The registry kubespray deploys, replacing the old docker_registry/ manifest.
+  # It lands in namespace `registry` on the first control-plane node and is
+  # published as a NodePort, so every node reaches it on <api_address>:32000 --
+  # the same endpoint shape the images already reference.
+  registry:
+    node_port: 32000
+    # Empty storage class = emptyDir, and the images vanish with the pod.
+    storage_class: local-path
+    size: 50Gi
+
+ssh:
+  # Kubespray connects as this user and escalates with sudo.  Either a password
+  # or a key, not both.  A password is stored in clear text here: acceptable
+  # for lab VMs, use a key for anything that matters.
+  user: k8s-admin
+  password: lasse
+  # private_key: /home/you/.ssh/id_ed25519
+  #
+  # Defaults to `password`.  Only set it when sudo asks for a different secret.
+  become_password: lasse
+  # port: 22
+
+# Hardware facts, declared ONCE per node.  The key is the inventory hostname,
+# which kubespray makes the Kubernetes node name.  Components reference nodes by
+# this name.
+#
+# ---------------------------------------------------------------------------
+# STORAGE, MEASURED (2026-11-26, after the two slow disks were moved to SSD).
+#
+#   node    dd 200MB oflag=direct    4 KB fsync median     RAM
+#   .235    1.2 GB/s                 ~2 ms                 58 GB
+#   .215    1.0 GB/s                 18 ms                 32 GB
+#   .186    1.1 GB/s                 138 ms                15 GB
+#
+# Sequential throughput is now equivalent, so placement no longer has to be
+# driven by disk speed.  It is driven by CPU and RAM instead -- see the
+# component notes below.
+#
+# History: while .215 and .186 sat on a throttled datastore (2-6 MB/s, 4 KB
+# fsync 60-420 ms) etcd could not commit anywhere except .235, which is why the
+# control plane lives there.  etcd fsyncs its WAL on every commit with a ~5 s
+# timeout: on a 400 ms-fsync disk the control plane comes up and then dies with
+# `apply request took too long` / `slow fdatasync`, the API server returns 500
+# on /livez, and the CNI step fails with
+# `failed to allocate IP: etcdserver: request timed out`.
+#
+# .235 keeps the control plane because it has the lowest fsync latency (etcd is
+# sensitive to it, 18-138 ms is not good enough) and the most RAM.
+# ---------------------------------------------------------------------------
+nodes:
+  ka6g-lab-cp1:
+    # Control plane, etcd and the registry (local-path, so registry blobs land
+    # on this disk too) -- and nothing else, deliberately.  See non_rt_ric below.
+    address: 10.10.61.235
+    # kubespray does not taint the control plane, so workloads *can* land here;
+    # every component still pins itself somewhere explicitly.
+    roles: [control_plane, etcd, worker]
+    cni_iface: ens18
+
+  ka6g-lab-wk1:
+    address: 10.10.61.215
+    roles: [worker]
+    cni_iface: ens18
+
+  ka6g-lab-wk2:
+    address: 10.10.61.186
+    roles: [worker]
+    cni_iface: ens18
+
+  # Add the GPU machine here when you have one.  `gpu: true` is what allows a
+  # vLLM instance to be placed on it, and it is what makes the GPU operator
+  # meaningful:
+  #
+  # ka6g-lab-gpu1:
+  #   address: 10.10.61.xxx
+  #   roles: [worker]
+  #   gpu: true
+  #   node_labels:
+  #     ka6g.io/gpu-model: NVIDIA-RTX-A5000
+
+kubernetes:
+  # Only kube-ovn is rendered (Multus + geneve + ipvs, which the RAN scenario
+  # depends on).  Anything else is refused rather than half-supported.
+  network_plugin: kube-ovn
+  service_cidr: 10.233.0.0/18
+  pod_cidr: 10.233.64.0/18
+  # Prioritised list: Kube-OVN uses the first one that exists on the node.
+  ovn_iface: "ens18,enp6s18,enp1s0,eno1"
+
+  # Must stay true.  kubespray waits for the control plane with an
+  # unauthenticated GET /healthz that must return 200
+  # (roles/kubernetes/control-plane/handlers/main.yml); `false` makes every one
+  # of those probes 401 and cluster.yml fails *after* the API server is up.
+  # Access is still decided by RBAC, so this exposes only /healthz, /livez,
+  # /readyz and /version -- and `validate` refuses `false` rather than letting a
+  # 15-minute install die at the last control-plane step.
+  anonymous_auth: true
+
+  # Applied to every node by kubespray's preinstall role AND persisted in
+  # /etc/sysctl.d.  inotify instances are per-UID and the RIC's containers all
+  # run as root: at the default 128 a node runs out, every new e2term pod dies
+  # in ~1s with "Too many open files", and the Deployment hangs mid-rollout.
+  sysctl:
+    fs.inotify.max_user_instances: 1024
+
+components:
+  # ChartMuseum: the Helm repository the two RICs pull from.  Required by both.
+  # The installer also packages ric-common 3.3.2 out of the near-RT RIC's
+  # ric-dep submodule and pushes it here, which is what the official RIC
+  # installer has always needed and never installed by itself.
+  chartmuseum:
+    enabled: true
+    nodes: [ka6g-lab-wk2]
+    node_port: 32085
+    size: 8Gi
+
+  # Kubernetes MCP server, read-only, `core` toolset.  Exposed as a NodePort so
+  # an assistant outside the cluster can reach it; drop `node_port` for
+  # ClusterIP-only.
+  mcp_server:
+    enabled: true
+    nodes: [ka6g-lab-wk2]
+    node_port: 32088
+
+  # InfluxDB 2: the KPM xApp writes KPI records here, and `runner` discovers the
+  # endpoint from the ka6g-platform ConfigMap this installer publishes.
+  #
+  # Kept off the control plane so its write bursts cannot starve etcd, and off
+  # wk2 because a time-series store on a 2 MB/s disk is not a time-series store.
+  influxdb:
+    enabled: true
+    nodes: [ka6g-lab-wk1]
+    node_port: 32086
+    org: lasse
+    admin_user: admin
+    admin_password: password
+    token: super-secret-auth-token
+    # Created by the chart's init script on first boot.  `admin_user.bucket` is
+    # deliberately NOT used as the metrics bucket: it is the admin account's
+    # default bucket and pointing the xApp at it sends every KPI nowhere.
+    buckets: [ran_metrics, devices_ports]
+    retention: 48h
+    size: 10Gi
+
+  grafana:
+    enabled: false
+    nodes: [ka6g-lab-wk2]
+    node_port: 31000
+
+  # Near-RT RIC: ric-plt (ricplt/ricinfra/ricxapp/ricaux) plus the A1 policy
+  # TYPE 20008, pushed by a Job at the end of the install.  That Job is what
+  # makes the RIC usable with no manual step; policy INSTANCES are the scenario's
+  # business, not the platform's.
+  #
+  # On the small worker: the RIC is ~6 GB and CPU-light once running, and
+  # sharing with non_rt_ric would put two heavy stacks on one machine.
+  near_rt_ric:
+    enabled: true
+    nodes: [ka6g-lab-wk2]
+
+  # Non-RT RIC / SMO (ONAP + nonrtric + smo).  The shipped flavour already
+  # points A1 at the near-RT RIC's A1 mediator Service, so the pair is wired as
+  # soon as both exist.
+  #
+  # CPU, measured on this lab: ONAP is far and away the heaviest component (~18
+  # JVMs).  When it shared the control-plane node the two fought: load hit 150
+  # on 20 vCPU, the kube-apiserver liveness probe returned 500, kubelet restarted
+  # it, and the restart re-triggered the JVM storm -- a permanent deadlock.  It
+  # therefore gets a node of its own, on the machine with the most RAM (32 GB).
+  # etcd and the API server stay isolated on cp1 no matter what else changes.
+  non_rt_ric:
+    enabled: true
+    nodes: [ka6g-lab-wk1]
+
+  # GPU operator: enabled automatically when any vLLM instance is declared.
+  # It needs no placement of its own (it installs DaemonSets on every node).
+  gpu_operator:
+    enabled: false
+    # version: v25.3.0
+
+  # One entry per served model.  Each instance gets its own namespace
+  # (vllm-<name>) because the chart hardcodes its Deployment selector.
+  # Requires at least one node marked `gpu: true`.
+  vllm: []
+  # vllm:
+  #   - name: qwen3
+  #     nodes: [ka6g-lab-gpu1]
+  #     replicas: 1
+  #     model_id: Qwen/Qwen3-14B-AWQ
+  #     served_model_name: qwen3-14b-awq
+  #     quantization: awq
+  #     max_model_len: 32768
+  #     # Optional: read from the node's nvidia.com/gpu.product label at apply
+  #     # time.  State it only to render offline.
+  #     gpu_model: NVIDIA-RTX-A5000
+  #     storage: 70Gi
+  #     service_port: 8000
+  #     node_port: 32090
+  #     # Set for a gated model on the Hub; creates the chart's `hf-token` Secret.
+  #     # hf_token: hf_xxx

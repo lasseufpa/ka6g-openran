@@ -24,6 +24,13 @@ with `-i ../inventory/ka6g-cluster/`.
 > change the cluster. The upstream example inventories still live inside the
 > submodule (`k8s/kubespray/inventory/{sample,local}`) if you need a reference.
 
+> **The inventory is generated.** `inventory/ka6g-cluster/` is rendered from
+> `infra/clusters/ka6g-live.yaml` by `python -m infra render`, and the seven files
+> the installer owns (`hosts.yaml` and the `group_vars` it writes) carry a
+> `do not edit` header. Change the cluster description instead — see
+> [`../infra/README.md`](../infra/README.md). The manual procedure below still
+> works, and is exactly what the installer automates.
+
 ---
 
 ## 1. Prerequisites

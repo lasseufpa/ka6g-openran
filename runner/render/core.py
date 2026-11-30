@@ -123,7 +123,13 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
         "slices": [
             {"sst": sst, "default_indicator": index == 0}
             for index, sst in enumerate(slices)
-        ]
+        ],
+        # The provisioner Job is a pod like any other, and the chart's own default
+        # pins it to a hostname that only exists on the original testbed
+        # (`ka6g-dev-wk00`).  Without this the Job is unschedulable on every other
+        # site, and because the core step waits for it (`--wait-for-jobs`) the
+        # whole deploy hangs on a pod that can never start.
+        "nodeSelector": dict(node_selector_core),
     }
     if core_plan.sim_ue_count:
         # The simulated fleet is provisioned by the SAME Job that creates the
