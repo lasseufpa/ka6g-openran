@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import secrets
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -156,6 +157,14 @@ def build_deploy(
     steps: list[Step] = []
     warnings: list[str] = []
 
+    if (
+        testbed.argo_enabled
+        or testbed.nori.enabled
+        or testbed.xapps
+        or tuple(nic.targets(plan))
+    ):
+        steps.append(_images_step(plan))
+
     if plan.uses_transport:
         steps.append(_transport_step(plan, outdir))
     elif testbed.transport.enabled:
@@ -195,6 +204,28 @@ def build_deploy(
         steps.append(_argo_step(testbed.argo_cron, testbed.argo_schedule, outdir))
 
     return DeployPlan(steps=tuple(steps), warnings=tuple(warnings))
+
+
+def _images_step(plan: AddressPlan) -> Step:
+    config_path = (plan.testbed.source or Path("testbed.yaml")).expanduser().resolve()
+    return Step(
+        name="images",
+        title="scenario images: build and push missing registry images",
+        commands=(
+            Command(
+                argv=(
+                    sys.executable,
+                    "-m",
+                    "runner",
+                    "--config",
+                    str(config_path),
+                    "images",
+                ),
+                cwd=REPO,
+                note="only images whose tags are absent from the registry are built and pushed",
+            ),
+        ),
+    )
 
 
 def build_destroy(plan: AddressPlan) -> DeployPlan:

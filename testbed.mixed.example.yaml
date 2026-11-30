@@ -47,23 +47,23 @@
 # =============================================================================
 
 cluster:
-  registry: 10.10.61.41:32000
-  access_ip: 10.10.61.41
-  argo_node: ka6g-dev-wk01
+  registry: 192.0.2.10:32000
+  access_ip: 192.0.2.10
+  argo_node: worker-4
   influx_bucket: ran_metrics
 
 nodes:
   # The simulated fleet runs here.  A fleet is ONE Helm release and therefore
   # one node: everything in it shares the AMF address, the node and the macvlan
   # parent NIC.  A second node needs its own namespace (or its own core).
-  ka6g-dev-wk00:
+  worker-1:
     cni_iface: ens18
 
   # The real radio.
-  ka6g-dev-wk05:
+  worker-2:
     cni_iface: eno1
     nics:
-      enp23s0f1np1:
+      ens1f0:
         ring: { rx: 8160, tx: 8160 }
         vfs:
           # VF 0 is the O-RU fronthaul; OCUDU tags in software, so `vlan: 0`.
@@ -79,7 +79,7 @@ nodes:
 transport:
   enabled: true
   namespace: tp-net
-  node: ka6g-dev-wk00
+  node: worker-1
   # The fabric as the runner needs it: 50 switches and their switch-to-switch
   # links, with NO hosts — the runner adds one gateway host per attachment
   # below.  A document that still carries hosts of its own (the chart's
@@ -91,8 +91,8 @@ transport:
 cores:
   - id: core1
     namespace: core
-    control_node: ka6g-dev-wk00
-    upf_node: ka6g-dev-wk00
+    control_node: worker-1
+    upf_node: worker-1
     # The fabric's own `core` host is cabled to s38, so both halves join there.
     # Every RAN below enters elsewhere, which is what puts the emulated network
     # in the path between them.
@@ -107,7 +107,7 @@ gnbs:
   # separately.
   - id: gnb1
     namespace: ran
-    node: ka6g-dev-wk05
+    node: worker-2
     core: core1
     kind: ocudu
     split: monolithic
@@ -121,10 +121,10 @@ gnbs:
       gnb_id: 411
       pci: 1
       slices: [1, 2, 3]
-      pf: enp23s0f1np1
-      vf_pci: "0000:17:06.1"
+      pf: ens1f0
+      vf_pci: "0000:01:00.1"
       sriov_resource: openshift.io/ocududpdkresource
-      ru_mac: e8:c7:4f:25:83:b5
+      ru_mac: "02:00:00:00:00:01"
 
   # --- the simulated fleet, through the emulated network --------------------
   # `count: 2` deploys two simulated gNBs (sim-1, sim-2), each with 10 UEs in
@@ -148,7 +148,7 @@ gnbs:
   # numbers, so the simulator and the subscriber database cannot disagree.
   - id: sim
     namespace: sim
-    node: ka6g-dev-wk00
+    node: worker-1
     core: core1
     kind: ueransim
     count: 2
@@ -167,7 +167,7 @@ gnbs:
     # never starts masks whether attachment worked.
     # traffic:
     #   enabled: true
-    #   serverAddress: 10.10.61.69
+    #   serverAddress: 192.0.2.11
     #   serverPortBase: 5201
     #   bitrate: 100K
 
@@ -181,7 +181,7 @@ gnbs:
   # from the fleet above (001010000100020), derived by the runner.
   - id: sim-direct
     namespace: sim-direct
-    node: ka6g-dev-wk00
+    node: worker-1
     core: core1
     kind: ueransim
     count: 1

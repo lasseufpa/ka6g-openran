@@ -21,7 +21,7 @@ def base(**overrides) -> dict:
             "kube_version": "1.35.1",
             "api_address": "10.0.0.10",
         },
-        "ssh": {"user": "k8s-admin", "password": "secret"},
+        "ssh": {"user": "ansible", "password": "secret"},
         "nodes": {
             "cp1": {"address": "10.0.0.10", "roles": ["control_plane", "etcd", "worker"]},
             "wk1": {"address": "10.0.0.11", "roles": ["worker"]},

@@ -33,7 +33,7 @@ REFERENCE_TOPOLOGY = REPO / "tests" / "data" / "reference-topology.json"
 
 INFLUX = InfluxEndpoint(
     url="http://influxdb2.database.svc.cluster.local:8086",
-    org="lasse",
+    org="example-org",
     bucket="ran_metrics",
     token="test-token",
     source="test",
@@ -142,19 +142,19 @@ def test_core_values_match_reference(reference_plan) -> None:
     # the UPF wherever `cores[].upf_node` says (defaulting to the same node).
     # Nothing here may be inferred from the radio's node.
     assert values["open5gs"]["upf"]["nodeSelector"] == {
-        "kubernetes.io/hostname": "ka6g-dev-wk00"
+        "kubernetes.io/hostname": "worker-1"
     }
     assert values["open5gs"]["amf"]["nodeSelector"] == {
-        "kubernetes.io/hostname": "ka6g-dev-wk00"
+        "kubernetes.io/hostname": "worker-1"
     }
 
     # The provisioner Job is a pod like any other, and the chart's own default
-    # pins it to `ka6g-dev-wk00`.  The core step waits for it (`--wait-for-jobs`),
+    # pins it to `worker-1`.  The core step waits for it (`--wait-for-jobs`),
     # so on any other site an un-pinned Job is unschedulable and the deploy hangs
-    # on a pod that can never start -- measured on ka6g-lab, where the Job sat
+    # on a pod that can never start -- measured on a 3-node lab, where the Job sat
     # Pending for 5 minutes on `0/3 nodes ... didn't match Pod's node affinity`.
     assert values["subscriberJob"]["nodeSelector"] == {
-        "kubernetes.io/hostname": "ka6g-dev-wk00"
+        "kubernetes.io/hostname": "worker-1"
     }
 
     subnets = [s["addr"] for s in values["open5gs"]["smf"]["config"]["subnetList"]]
@@ -236,22 +236,22 @@ def test_core_placement_comes_from_the_config() -> None:
     from tests.conftest import reference_config
 
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk07"] = {"cni_iface": "eno9"}
+    raw["nodes"]["worker-8"] = {"cni_iface": "eno9"}
     raw["cores"][0] = {
         "id": "core1",
         "namespace": "core",
-        "control_node": "ka6g-dev-wk00",
-        "upf_node": "ka6g-dev-wk07",
+        "control_node": "worker-1",
+        "upf_node": "worker-8",
         "attach": {"amf": "s5", "upf": "s6"},
     }
     plan = addressing.build(config_mod.parse(raw))
     values = core_render.render(plan, plan.cores[0])
 
     assert values["open5gs"]["upf"]["nodeSelector"] == {
-        "kubernetes.io/hostname": "ka6g-dev-wk07"
+        "kubernetes.io/hostname": "worker-8"
     }
     assert values["open5gs"]["amf"]["nodeSelector"] == {
-        "kubernetes.io/hostname": "ka6g-dev-wk00"
+        "kubernetes.io/hostname": "worker-1"
     }
     # Each macvlan names a NIC of the node its pod runs on -- never the other's.
     assert values["multus"]["upf"]["master"] == "eno9"
@@ -259,7 +259,7 @@ def test_core_placement_comes_from_the_config() -> None:
     # Every other control-plane NF stays with the control node.
     for nf in ("smf", "nrf", "nssf", "ausf", "udm", "udr", "pcf", "webui"):
         assert values["open5gs"][nf]["nodeSelector"] == {
-            "kubernetes.io/hostname": "ka6g-dev-wk00"
+            "kubernetes.io/hostname": "worker-1"
         }, nf
 
 
@@ -267,12 +267,12 @@ def test_gnb_values_carry_node_hardware_and_e2(reference_plan) -> None:
     values = gnb_render.render(
         reference_plan, reference_plan.pairs[0], e2term_addr="10.233.21.173"
     )
-    assert values["nodeSelector"] == {"kubernetes.io/hostname": "ka6g-dev-wk05"}
+    assert values["nodeSelector"] == {"kubernetes.io/hostname": "worker-6"}
     assert values["sriovConfig"]["extendedResourceName"] == "openshift.io/ocududpdkresource"
 
     config = yaml.safe_load(values["config"]["gnb-config.yml"])
     assert config["hal"]["eal_args"] == (
-        "--lcores (0-15)@(4-19) --socket-mem=2048 -a 0000:17:06.1"
+        "--lcores (0-15)@(4-19) --socket-mem=2048 -a 0000:01:00.1"
     )
     assert config["e2"]["addr"] == "10.233.21.173"
     assert values["o1"]["netconfServer"]["service"]["nodePort"] == 30831
@@ -340,14 +340,14 @@ def test_mininet_values_expose_every_attachment_host(two_radio_plan) -> None:
     for interface in ("n2-amf-2", "n3-upf-2", "n2-gnb-2", "n3-gnb-2"):
         assert interface in interfaces
     assert "n3-upf2" not in interfaces
-    assert values["image"]["repository"] == "10.10.61.41:32000/twinlink-mininet"
+    assert values["image"]["repository"] == "192.0.2.10:32000/twinlink-mininet"
 
 
 def test_xapps_descriptor_is_patched(two_radio_plan) -> None:
     rendered = xapps_render.render(two_radio_plan, influx=INFLUX)
     kpm = rendered["kpm"]["document"]
 
-    assert kpm["containers"][0]["image"]["registry"] == "10.10.61.41:32000"
+    assert kpm["containers"][0]["image"]["registry"] == "192.0.2.10:32000"
     assert kpm["appenv"]["INFLUX_URL"] == INFLUX.url
     assert kpm["appenv"]["INFLUX_BUCKET"] == "ran_metrics"
     # Two radios: the per-node list must not exclude the second one.
@@ -433,6 +433,24 @@ def test_gnb_e2_block_follows_the_resolved_address(reference_plan) -> None:
     )
 
 
+def test_radio_hardware_is_patched_into_the_chart_config(two_radio_plan) -> None:
+    """The chart carries placeholders; the radio's own VF must reach every leaf.
+
+    `hal.eal_args` was patched but the OFH leaves were not, so a chart that
+    shipped site values made this work by accident and a generic chart would
+    deploy a gNB bound to a VF that does not exist on the host.
+    """
+    values = gnb_render.render(two_radio_plan, two_radio_plan.pairs[1])
+    config = values["config"]["gnb-config.yml"]
+
+    assert "network_interface: 0000:01:00.2" in config
+    assert "network_interface: 0000:01:00.1" not in config
+
+    o1 = values["o1Config"]["o1-config.xml"]
+    assert "<network_interface>0000:01:00.2</network_interface>" in o1
+    assert "<network_interface>0000:01:00.1</network_interface>" not in o1
+
+
 # --------------------------------------------------------------------------- #
 # Argo: the ops loop must iterate data, not hardcoded namespaces
 # --------------------------------------------------------------------------- #
@@ -494,12 +512,12 @@ def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> 
     from runner import config as config_mod
 
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
+    raw["nodes"]["worker-7"] = {"cni_iface": "eno1"}
     raw["gnbs"].append(
         {
             "id": "gnb2",
             "namespace": "ran-2",
-            "node": "ka6g-dev-wk06",
+            "node": "worker-7",
             "core": "core1",  # same core as gnb1
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -507,7 +525,7 @@ def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> 
                 "tac": 1,
                 "gnb_id": 412,
                 "pci": 2,
-                **radio_hw(vf_pci="0000:17:06.2"),
+                **radio_hw(vf_pci="0000:01:00.2"),
             },
         }
     )

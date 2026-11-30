@@ -11,11 +11,11 @@ from runner import addressing, config
 #: The extended resource every VF on this testbed is exposed as.
 SRIOV_RESOURCE = "openshift.io/ocududpdkresource"
 #: The NIC that carries the gNB fronthaul on the gNB machines.
-RADIO_PF = "enp23s0f1np1"
+RADIO_PF = "ens1f0"
 
 
 def radio_hw(
-    pf: str = RADIO_PF, vf_pci: str = "0000:17:06.1", **extra: Any
+    pf: str = RADIO_PF, vf_pci: str = "0000:01:00.1", **extra: Any
 ) -> dict[str, Any]:
     """The hardware fields one radio needs, to merge into a `radio:` block."""
     hw: dict[str, Any] = {
@@ -43,20 +43,20 @@ def reference_config() -> dict[str, Any]:
     """Exactly the deployment documented in the top-level README."""
     return {
         "cluster": {
-            "registry": "10.10.61.41:32000",
-            "access_ip": "10.10.61.41",
-            "argo_node": "ka6g-dev-wk01",
+            "registry": "192.0.2.10:32000",
+            "access_ip": "192.0.2.10",
+            "argo_node": "worker-2",
         },
         "nodes": {
-            "ka6g-dev-wk00": {"cni_iface": "ens18"},
-            "ka6g-dev-wk05": {
+            "worker-1": {"cni_iface": "ens18"},
+            "worker-6": {
                 "cni_iface": "eno1",
             },
         },
         "transport": {
             "enabled": True,
             "namespace": "tp-net",
-            "node": "ka6g-dev-wk00",
+            "node": "worker-1",
             # Mandatory: the runner does not generate a fabric of its own.  This
             # is the reference deployment's seven switches.
             "topology": "ka6g-reference.json",
@@ -65,7 +65,7 @@ def reference_config() -> dict[str, Any]:
             {
                 "id": "core1",
                 "namespace": "core",
-                "node": "ka6g-dev-wk00",
+                "node": "worker-1",
                 "attach": {"amf": "s5", "upf": "s6"},
             }
         ],
@@ -73,7 +73,7 @@ def reference_config() -> dict[str, Any]:
             {
                 "id": "gnb1",
                 "namespace": "ran",
-                "node": "ka6g-dev-wk05",
+                "node": "worker-6",
                 "core": "core1",
                 "attach": {"n2": "s1", "n3": "s2"},
                 "radio": {
@@ -82,7 +82,7 @@ def reference_config() -> dict[str, Any]:
                     "gnb_id": 411,
                     "pci": 1,
                     "slices": [1, 2, 3],
-                    **radio_hw(ru_mac="e8:c7:4f:25:83:b5"),
+                    **radio_hw(ru_mac="02:00:00:00:00:01"),
                 },
             }
         ],
@@ -93,12 +93,12 @@ def reference_config() -> dict[str, Any]:
 
 def two_radio_config() -> dict[str, Any]:
     cfg = reference_config()
-    cfg["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
+    cfg["nodes"]["worker-7"] = {"cni_iface": "eno1"}
     cfg["cores"].append(
         {
             "id": "core2",
             "namespace": "core-2",
-            "node": "ka6g-dev-wk00",
+            "node": "worker-1",
             "attach": {"amf": "s5", "upf": "s6"},
         }
     )
@@ -106,7 +106,7 @@ def two_radio_config() -> dict[str, Any]:
         {
             "id": "gnb2",
             "namespace": "ran-2",
-            "node": "ka6g-dev-wk06",
+            "node": "worker-7",
             "core": "core2",
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -115,7 +115,7 @@ def two_radio_config() -> dict[str, Any]:
                 "gnb_id": 412,
                 "pci": 2,
                 "slices": [1],
-                **radio_hw(vf_pci="0000:17:06.2"),
+                **radio_hw(vf_pci="0000:01:00.2"),
             },
         }
     )
@@ -129,12 +129,12 @@ def shared_core_config() -> dict[str, Any]:
     union (1/2/3/4) while each radio keeps its own emulated-access addressing.
     """
     cfg = reference_config()
-    cfg["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
+    cfg["nodes"]["worker-7"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "gnb2",
             "namespace": "ran-2",
-            "node": "ka6g-dev-wk06",
+            "node": "worker-7",
             "core": "core1",  # same core as gnb1
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -143,7 +143,7 @@ def shared_core_config() -> dict[str, Any]:
                 "gnb_id": 412,
                 "pci": 2,
                 "slices": [3, 4],
-                **radio_hw(vf_pci="0000:17:06.2"),
+                **radio_hw(vf_pci="0000:01:00.2"),
             },
         }
     )
@@ -162,17 +162,17 @@ def mixed_core_config() -> dict[str, Any]:
         {
             "id": "core2",
             "namespace": "core-2",
-            "node": "ka6g-dev-wk00",
+            "node": "worker-1",
             "attach": {"amf": "s5", "upf": "s6"},
         }
     )
-    for node in ("ka6g-dev-wk06", "ka6g-dev-wk07"):
+    for node in ("worker-7", "worker-8"):
         cfg["nodes"][node] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "gnb2",
             "namespace": "ran-2",
-            "node": "ka6g-dev-wk06",
+            "node": "worker-7",
             "core": "core1",  # shares core1 with gnb1
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -180,7 +180,7 @@ def mixed_core_config() -> dict[str, Any]:
                 "tac": 1,
                 "gnb_id": 412,
                 "pci": 2,
-                **radio_hw(vf_pci="0000:17:06.2"),
+                **radio_hw(vf_pci="0000:01:00.2"),
             },
         }
     )
@@ -188,7 +188,7 @@ def mixed_core_config() -> dict[str, Any]:
         {
             "id": "gnb3",
             "namespace": "ran-3",
-            "node": "ka6g-dev-wk07",
+            "node": "worker-8",
             "core": "core2",  # its own core
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -196,7 +196,7 @@ def mixed_core_config() -> dict[str, Any]:
                 "tac": 2,
                 "gnb_id": 413,
                 "pci": 3,
-                **radio_hw(vf_pci="0000:17:06.3"),
+                **radio_hw(vf_pci="0000:01:00.3"),
             },
         }
     )

@@ -2,7 +2,7 @@
 
 Rendered rather than applied from `k8s/chartmuseum/chartmuseum.yaml` so the node,
 the NodePort and the size come from the config instead of being hardcoded to
-`ka6g-dev-wk00` / 32085.  The live cluster still runs exactly what the static
+one machine and one port.  The live cluster still runs exactly what the static
 file describes; this is what a reinstall would produce.
 """
 

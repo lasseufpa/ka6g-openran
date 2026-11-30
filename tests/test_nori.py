@@ -24,7 +24,7 @@ E2TERM = "10.233.21.173"
 
 def _plan(**nori):
     raw = reference_config()
-    raw["nori"] = {"enabled": True, "node": "ka6g-dev-wk00", **nori}
+    raw["nori"] = {"enabled": True, "node": "worker-1", **nori}
     return addressing.build(config.parse(raw))
 
 
@@ -32,7 +32,7 @@ def _plan_without_xapps(**nori):
     """For the step tests: the xApp step reads rendered descriptors from disk."""
     raw = reference_config()
     raw["xapps"] = []
-    raw["nori"] = {"enabled": True, "node": "ka6g-dev-wk00", **nori}
+    raw["nori"] = {"enabled": True, "node": "worker-1", **nori}
     return addressing.build(config.parse(raw))
 
 
@@ -87,14 +87,14 @@ def test_placement_namespace_and_registry_come_from_the_config() -> None:
     raw["nori"] = {
         "enabled": True,
         "namespace": "ran-2",
-        "node": "ka6g-dev-wk05",
+        "node": "worker-6",
     }
     plan = addressing.build(config.parse(raw))
     manifest = render(plan, e2term_addr=E2TERM)
 
     assert manifest["metadata"]["namespace"] == "ran-2"
     pod = manifest["spec"]["template"]["spec"]
-    assert pod["nodeSelector"] == {"kubernetes.io/hostname": "ka6g-dev-wk05"}
+    assert pod["nodeSelector"] == {"kubernetes.io/hostname": "worker-6"}
     image = pod["containers"][0]["image"]
     assert image == f"{plan.testbed.cluster.registry}/nori:latest"
 
@@ -119,7 +119,7 @@ def test_the_scenario_comes_from_the_config() -> None:
 
 def test_the_default_invocation_matches_the_original_manifest() -> None:
     raw = reference_config()
-    raw["nori"] = {"enabled": True, "node": "ka6g-dev-wk00"}
+    raw["nori"] = {"enabled": True, "node": "worker-1"}
     plan = addressing.build(config.parse(raw))
     container = render(plan, e2term_addr=E2TERM)["spec"]["template"]["spec"][
         "containers"

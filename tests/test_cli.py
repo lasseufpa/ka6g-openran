@@ -66,7 +66,7 @@ def test_registry_prints_the_configured_value(monkeypatch, capsys, tmp_path) -> 
     rc = cli.main(["--config", str(_write_config(tmp_path)), "registry"])
 
     assert rc == 0
-    assert capsys.readouterr().out.strip() == "10.10.61.41:32000"
+    assert capsys.readouterr().out.strip() == "192.0.2.10:32000"
 
 
 def test_descriptor_accepts_the_image_name_and_carries_the_registry(
@@ -83,7 +83,7 @@ def test_descriptor_accepts_the_image_name_and_carries_the_registry(
     assert rc == 0
     document = json.loads(capsys.readouterr().out)
     assert document["name"] == "hw-python"
-    assert document["containers"][0]["image"]["registry"] == "10.10.61.41:32000"
+    assert document["containers"][0]["image"]["registry"] == "192.0.2.10:32000"
 
 
 def test_descriptor_names_the_enabled_xapps_when_asked_for_an_unknown_one(
@@ -105,6 +105,6 @@ def test_the_xapp_scripts_do_not_hardcode_the_registry() -> None:
     ]
     for script in scripts:
         text = script.read_text(encoding="utf-8")
-        assert "10.10.61.41" not in text, f"{script}: registry is hardcoded"
+        assert "192.0.2.10" not in text, f"{script}: registry is hardcoded"
         assert "testbed-env.sh" in text, f"{script}: does not source the helper"
         assert "testbed_registry" in text, f"{script}: does not ask for the registry"

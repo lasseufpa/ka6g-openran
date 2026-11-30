@@ -192,7 +192,7 @@ class McpServer(Placement):
 @dataclass(frozen=True)
 class InfluxDb(Placement):
     node_port: int = 32086
-    org: str = "lasse"
+    org: str = "ka6g"
     admin_user: str = "admin"
     admin_password: str = "password"
     token: str = "influxdbtoken"
@@ -633,7 +633,7 @@ def _parse_components(raw: Any) -> Components:
         enabled=influx_enabled,
         nodes=influx_nodes,
         node_port=_as_node_port(body.get("node_port", 32086), "components.influxdb.node_port"),
-        org=_as_str(body.get("org", "lasse"), "components.influxdb.org"),
+        org=_as_str(body.get("org", "ka6g"), "components.influxdb.org"),
         admin_user=_as_str(body.get("admin_user", "admin"), "components.influxdb.admin_user"),
         admin_password=_as_str(
             body.get("admin_password", "password"), "components.influxdb.admin_password"

@@ -52,7 +52,7 @@ testbed_runner() {
     ( cd "$TESTBED_ROOT" && "$TESTBED_PYTHON" -m runner --config "$TESTBED_CONFIG" "$@" )
 }
 
-# testbed_registry -- cluster.registry, e.g. 10.10.61.41:32000.
+# testbed_registry -- cluster.registry, e.g. 192.0.2.10:32000.
 testbed_registry() {
     testbed_runner registry
 }

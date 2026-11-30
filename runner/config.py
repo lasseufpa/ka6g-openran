@@ -687,7 +687,7 @@ def _parse_cluster(raw: Any) -> Cluster:
     registry = _as_str(_require(data, "registry", "cluster"), "cluster.registry")
     if ":" not in registry:
         raise ConfigError(
-            "cluster.registry: expected host:port (e.g. 10.10.61.41:32000), "
+            "cluster.registry: expected host:port (e.g. 192.0.2.10:32000), "
             f"got {registry!r}"
         )
     # Users reach NodePorts on one address; it is almost always the registry
@@ -748,7 +748,7 @@ def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
             if not pf_name.strip():
                 raise ConfigError(
                     f"{where}.nics: the key must be the PF interface name "
-                    f"(e.g. enp23s0f1np1), not an empty string"
+                    f"(e.g. ens1f0), not an empty string"
                 )
             nics[pf_name] = _parse_nic(block, f"{where}.nics.{pf_name}")
         nodes[name] = NodeFacts(

@@ -97,14 +97,14 @@ Control-plane and etcd nodes are changed with `cluster.yml`, as noted below.
    ```yaml
    all:
      hosts:
-       ka6g-dev-wk08:
-         ansible_host: 10.10.61.100
-         ip: 10.10.61.100
-         access_ip: 10.10.61.100
+       node-new:
+         ansible_host: 192.0.2.27
+         ip: 192.0.2.27
+         access_ip: 192.0.2.27
      children:
        kube_node:
          hosts:
-           ka6g-dev-wk08:
+           node-new:
    ```
 
 2. Run `scale.yml` from the Kubespray folder:
@@ -119,7 +119,7 @@ Control-plane and etcd nodes are changed with `cluster.yml`, as noted below.
 
    ```bash
    ansible-playbook -i ../inventory/ka6g-cluster/ playbooks/facts.yml -b
-   ansible-playbook -i ../inventory/ka6g-cluster/ scale.yml -b -v --limit ka6g-dev-wk08
+   ansible-playbook -i ../inventory/ka6g-cluster/ scale.yml -b -v --limit node-new
    ```
 
 ### Remove a worker node
@@ -129,7 +129,7 @@ Control-plane and etcd nodes are changed with `cluster.yml`, as noted below.
    ```bash
    cd k8s/kubespray
    ansible-playbook -i ../inventory/ka6g-cluster/ remove-node.yml -b -v \
-     -e node=ka6g-dev-wk08
+     -e node=node-new
    ```
 
    If the node is already offline, add
@@ -177,7 +177,7 @@ ansible-playbook -i ../inventory/ka6g-cluster/ upgrade-cluster.yml -b -v \
 
 # Or one node at a time
 ansible-playbook -i ../inventory/ka6g-cluster/ upgrade-cluster.yml -b -v \
-  -e kube_version=1.35.1 --limit ka6g-dev-wk08
+  -e kube_version=1.35.1 --limit node-new
 ```
 
 > To upgrade the **Kubespray version itself**, update the submodule checkout

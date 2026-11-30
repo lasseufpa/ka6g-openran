@@ -14,6 +14,11 @@ testbed*.yaml
 !testbed.example.yaml
 !testbed.mixed.example.yaml
 
+# The same rule for the other scenario files: the concrete one names site
+# hardware and addresses, so it stays local; `nori-twin.example.yaml` is the
+# versioned template.
+nori_twin.yaml
+
 # Topology documents are inputs, not site config, so the two the examples name
 # are versioned: ka6g-reference.json (generic, seven switches) and
 # ka6g-germany-fabric.json (this testbed's fabric as the runner needs it: its 50
@@ -31,6 +36,11 @@ runner/generated/
 # k8s/inventory/<cluster.name>/ and tracked, so a reinstall is reviewable.
 #   python -m infra render -c infra/clusters/<name>.yaml
 infra/generated/
+
+# kubespray credentials.  `kubeadm_certificate_key.creds` is a real cluster
+# secret: `python -m infra render` generates it into the inventory and reuses it
+# on every subsequent run, so it must never be committed.
+**/credentials/*.creds
 
 # Tool caches
 __pycache__/

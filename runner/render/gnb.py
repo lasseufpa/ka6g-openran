@@ -380,7 +380,41 @@ def _patch_gnb_text(
                 f"runner/render/gnb.py rather than deploying a wrong config."
             )
         patched = patched.replace(old, new, 1)
+
+    # Which VF the DU binds and which MAC the O-RU answers on are properties of
+    # the RADIO, not of the chart.  The chart ships placeholders, so without
+    # this the gNB binds a VF that does not exist on the host and addresses a
+    # MAC nobody owns: it comes up and carries nothing.
+    patched = _patch_ofh_hardware(patched, dpdk_pci, radio.ru_mac, where)
     return patched
+
+
+def _patch_ofh_hardware(
+    text: str, vf_pci: str, ru_mac: str | None, where: str
+) -> str:
+    """Point the OFH leaves at this radio's VF and O-RU MAC."""
+    iface = re.search(r"network_interface:\s*(\S+)", text)
+    if iface is None:
+        raise RenderError(
+            f"{where}: could not patch the non-O1 config (network_interface): "
+            f"no leaf found. The chart's layout changed - update "
+            f"runner/render/gnb.py rather than deploying a wrong config."
+        )
+    if iface.group(1) != vf_pci:
+        text = text[: iface.start(1)] + vf_pci + text[iface.end(1) :]
+
+    if ru_mac:
+        mac = re.search(r'ru_mac_addr:\s*"?([0-9A-Fa-f:]{17})"?', text)
+        if mac is None:
+            raise RenderError(
+                f"{where}: could not patch the non-O1 config (ru_mac_addr): "
+                f"no leaf found. The chart's layout changed - update "
+                f"runner/render/gnb.py rather than deploying a wrong config."
+            )
+        if mac.group(1).lower() != ru_mac.lower():
+            # Always re-quote: a bare MAC is a sexagesimal int in YAML 1.1.
+            text = text[: mac.start()] + f'ru_mac_addr: "{ru_mac}"' + text[mac.end() :]
+    return text
 
 
 def _patched_o1_config(pair: PairPlan) -> dict[str, str]:
@@ -419,7 +453,29 @@ def _patched_o1_config(pair: PairPlan) -> dict[str, str]:
             f"<remoteAddress>{_addr_only(pair.amf_n2_ip)}</remoteAddress>",
             "AMF address",
         ),
+        (
+            r"<network_interface>[^<]*</network_interface>",
+            f"<network_interface>{radio.vf_pci}</network_interface>",
+            "OFH device",
+        ),
+        (
+            r"(<eal_args>[^<]*?-a )([^ <]+)",
+            r"\g<1>" + radio.vf_pci,
+            "OFH EAL args",
+        ),
     ]
+
+    # Same reason as the non-O1 patch: the O-RU MAC is the radio's, and the
+    # chart only carries a placeholder.  Optional, so it is added only when the
+    # config states one.
+    if radio.ru_mac:
+        substitutions.append(
+            (
+                r"<ru_mac_addr>[^<]*</ru_mac_addr>",
+                f"<ru_mac_addr>{radio.ru_mac}</ru_mac_addr>",
+                "OFH RU MAC",
+            )
+        )
 
     counts = {label: 0 for _, _, label in substitutions}
     patched_files: dict[str, str] = {}

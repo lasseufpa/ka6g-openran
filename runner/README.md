@@ -20,6 +20,7 @@ cp testbed.example.yaml testbed.yaml     # then edit it for your cluster
 python -m runner validate                # parse + cross-check the file
 python -m runner plan                    # read-only: address plan + every command
 python -m runner preflight               # read-only: is it valid for THIS cluster
+python -m runner images                  # build/push scenario images missing from the registry
 python -m runner apply                   # converge the cluster
 python -m runner status                  # what Argo says
 ```
@@ -33,12 +34,20 @@ plan first and asks for confirmation unless `--yes` is given.
 | `plan` | no (prints only) | Derived addresses, artifacts and the exact command list |
 | `render` | local files | Write the generated values/NADs/topology to `runner/generated/` |
 | `preflight` | no | Config-vs-cluster checks (see below) |
+| `images` | **yes** | Build and push scenario-owned images only when their registry tags are missing |
 | `apply` | **yes** | Preflight, render, then execute the steps |
 | `status` | no | Argo workflow history and CronWorkflow state |
 | `destroy` | **yes** | Reverse-order teardown (namespaces and PVCs are kept) |
 
 Useful flags: `--config PATH`, `--out DIR`, `--only STEP` (repeatable),
 `--dry-run`, `--yes`, `--skip-preflight`, `--offline` (no cluster queries).
+
+`apply` starts with an `images` step. It checks the registry for each
+scenario-owned image (the ops tooling image when needed, NORI when enabled, and
+each enabled xApp) and builds/pushes only tags that are not present. Registry
+errors other than a confirmed missing manifest stop the step; they are not
+treated as permission to overwrite or rebuild. Run `python -m runner images`
+to perform this step separately.
 
 ## `testbed.yaml`
 
@@ -187,7 +196,7 @@ One entry describes a **fleet**, deployed from `ran-helm-charts/ka6g-ueransim`:
 gnbs:
   - id: sim
     namespace: sim
-    node: ka6g-dev-wk00
+    node: worker-1
     core: core1
     kind: ueransim
     count: 3                        # sim-1, sim-2, sim-3
@@ -287,8 +296,8 @@ is stated explicitly:
 cores:
   - id: core1
     namespace: core
-    control_node: ka6g-dev-wk00   # N2 anchor, required when a gNB points here
-    upf_node: ka6g-dev-wk00       # N3 anchor; defaults to control_node
+    control_node: worker-1   # N2 anchor, required when a gNB points here
+    upf_node: worker-1       # N3 anchor; defaults to control_node
 ```
 
 The UPF used to be pinned to the primary radio's node behind the scenes. That
@@ -314,7 +323,7 @@ both the Deployment and the loop's steps for it.
 nori:
   enabled: true
   namespace: ran
-  node: ka6g-dev-wk00
+  node: worker-1
   command: ["/bin/bash"]
   args:
     - -c
@@ -330,7 +339,7 @@ Deployment, not a chart, and it hardcodes what the runner now decides:
 | Hardcoded upstream | Source of truth here |
 | --- | --- |
 | `--ipE2TermRic=10.233.x.y` | the RIC Service ClusterIP, resolved at render time (`ricplt/service-ricplt-e2term-sctp-alpha`) |
-| `nodeSelector: ka6g-dev-wk00` | `nori.node` |
+| `nodeSelector: <node>` | `nori.node` |
 | `image: <registry>/nori` | `cluster.registry` |
 | `namespace: ran` | `nori.namespace` |
 | `--simTime` / which scenario | `nori.command` / `nori.args`, used verbatim |
@@ -381,9 +390,9 @@ machine may carry two radios on two NICs:
 
 ```yaml
 nodes:
-  ka6g-dev-wk05:
+  worker-2:
     nics:
-      enp23s0f1np1:                     # the PF carrying gnb1's fronthaul
+      ens1f0:                     # the PF carrying gnb1's fronthaul
         ring: { rx: 8160, tx: 8160 }
         vfs:
           - { index: 0, mac: "02:00:00:42:AC:11", vlan: 564, spoofchk: false, trust: true, mtu: 9216 }
@@ -430,10 +439,10 @@ not a hand-run command:
 
 ```yaml
 nodes:
-  ka6g-dev-wk05:
+  worker-2:
     cni_iface: eno1
     nics:
-      enp23s0f1np1:                # this NIC carries the fronthaul ...
+      ens1f0:                # this NIC carries the fronthaul ...
         ring: { rx: 8160, tx: 8160 }
         vfs: [ ... ]
         ptp:                       # ... and it is the PTP port

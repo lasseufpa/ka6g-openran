@@ -14,13 +14,13 @@ from runner import addressing, config
 #: Hardware one radio needs.  It is a property of the RADIO, not the machine:
 #: two gNBs on one node differ by `pf`/`vf_pci` and nothing else.
 HW = {
-    "pf": "enp23s0f1np1",
-    "vf_pci": "0000:17:06.1",
+    "pf": "ens1f0",
+    "vf_pci": "0000:01:00.1",
     "sriov_resource": "openshift.io/ocududpdkresource",
 }
 
 MINIMAL = {
-    "cluster": {"registry": "10.10.61.41:32000"},
+    "cluster": {"registry": "192.0.2.10:32000"},
     "nodes": {
         "wk00": {"cni_iface": "ens18"},
         "wk05": {"cni_iface": "eno1"},
@@ -95,7 +95,7 @@ def test_reference_addresses_are_reproduced() -> None:
 
 def _two_pair_config() -> dict:
     cfg = {
-        "cluster": {"registry": "10.10.61.41:32000"},
+        "cluster": {"registry": "192.0.2.10:32000"},
         "nodes": {
             "wk00": {"cni_iface": "ens18"},
             "wk05": {"cni_iface": "eno1"},
@@ -142,7 +142,7 @@ def _two_pair_config() -> dict:
                     "gnb_id": 412,
                     "pci": 2,
                     **HW,
-                    "vf_pci": "0000:17:06.2",
+                    "vf_pci": "0000:01:00.2",
                 },
             },
         ],
@@ -642,4 +642,4 @@ def test_compatible_deadline_and_tick_do_not_warn() -> None:
 
 def test_access_ip_defaults_to_registry_host() -> None:
     parsed = config.parse(MINIMAL)
-    assert parsed.cluster.access_ip == "10.10.61.41"
+    assert parsed.cluster.access_ip == "192.0.2.10"

@@ -9,18 +9,19 @@
 #   python -m runner plan        # read-only: prints the derived address plan
 #   python -m runner apply       # converges the cluster to this file
 #
-# The values below reproduce the reference (ka6g) deployment.
+# The values below are a complete, runnable example -- replace the addresses,
+# node names and radio hardware with your own.
 # =============================================================================
 
 cluster:
   # Local container registry the nodes pull images from (host:port).
-  registry: 10.10.61.41:32000
+  registry: 192.0.2.10:32000
   # Address users reach NodePorts on (InfluxDB UI, Argo UI, ONOS, WebUI).
   # Defaults to the registry host when omitted.
-  access_ip: 10.10.61.41
+  access_ip: 192.0.2.10
   # Node that runs the Argo step pods (they pull images; pin one to avoid
   # every node pulling the same image).
-  argo_node: ka6g-dev-wk01
+  argo_node: worker-4
   # InfluxDB bucket the xApps write their metrics to (default: ran_metrics).
   # Stated, not discovered: the influxdb2 chart's "adminUser.bucket" is the
   # admin account's default bucket, not the metrics bucket, and mirroring it
@@ -31,13 +32,13 @@ cluster:
 # Only what is genuinely per MACHINE is here.  A radio's fronthaul hardware
 # (which NIC, which VF, which O-RU MAC) lives on the gNB, further down.
 nodes:
-  ka6g-dev-wk00:
+  worker-1:
     # Host NIC a Multus macvlan attaches to when this node runs a core.  The AMF
     # (N2) and the UPF (N3) each take one, on the node they are placed on — see
     # `cores[].control_node` / `cores[].upf_node` below.
     cni_iface: ens18
 
-  ka6g-dev-wk05:
+  worker-2:
     cni_iface: eno1
 
     # Host NIC preparation for commercial radio units.  Optional; when present
@@ -71,7 +72,7 @@ nodes:
     # NIC to tag (OAI) needs `vlan: 564` here.  Both on one interface is QinQ,
     # which the radio drops.
     nics:
-      enp23s0f1np1:
+      ens1f0:
         ring: { rx: 8160, tx: 8160 }
         vfs:
           - { index: 0, mac: "02:00:00:42:AC:11", vlan: 564, spoofchk: false, trust: true, mtu: 9216 }
@@ -164,7 +165,7 @@ nodes:
 transport:
   enabled: true
   namespace: tp-net
-  node: ka6g-dev-wk00
+  node: worker-1
   topology: ka6g-reference.json
 
 # -----------------------------------------------------------------------------
@@ -207,8 +208,8 @@ transport:
 cores:
   - id: core1
     namespace: core
-    control_node: ka6g-dev-wk00
-    upf_node: ka6g-dev-wk00
+    control_node: worker-1
+    upf_node: worker-1
     attach:
       amf: s5
       upf: s6
@@ -264,7 +265,7 @@ cores:
 gnbs:
   - id: gnb1
     namespace: ran
-    node: ka6g-dev-wk05
+    node: worker-2
     core: core1
     kind: ocudu             # gNB software
     split: monolithic       # CU and DU in one process
@@ -283,10 +284,10 @@ gnbs:
       # `pf` is which NIC on the node carries this fronthaul.  It is per radio
       # so a node can host two gNBs on two NICs (or two VFs of one NIC): they
       # then differ here and in `vf_pci`, and nothing else changes.
-      pf: enp23s0f1np1
-      vf_pci: "0000:17:06.1"                       # VF bound to DPDK
+      pf: ens1f0
+      vf_pci: "0000:01:00.1"                       # VF bound to DPDK
       sriov_resource: openshift.io/ocududpdkresource # extended resource of that VF
-      ru_mac: e8:c7:4f:25:83:b5                    # MAC presented to the O-RU
+      ru_mac: "02:00:00:00:00:01"                  # MAC presented to the O-RU
 
   # Adding radios: BOTH shapes are supported and can be mixed in one file.
   #
@@ -296,17 +297,17 @@ gnbs:
   #
   # - id: gnb2
   #   namespace: ran-2
-  #   node: ka6g-dev-wk05
+  #   node: worker-2
   #   core: core1
   #   radio:
   #     plmn: "00101"
   #     tac: 1
   #     gnb_id: 412
   #     pci: 2
-  #     pf: enp23s0f1np1          # same NIC as gnb1: then it needs its own VF
-  #     vf_pci: "0000:17:06.2"
+  #     pf: ens1f0                # same NIC as gnb1: then it needs its own VF
+  #     vf_pci: "0000:01:00.2"
   #     sriov_resource: openshift.io/ocududpdkresource
-  #     ru_mac: e8:c7:4f:25:83:b6
+  #     ru_mac: "02:00:00:00:00:02"
   #
   # (b) a second radio with its OWN core -- add a `core2` under cores: and point
   #     the radio at it.  Only a core consumes blocks, so a second core starts at
@@ -315,7 +316,7 @@ gnbs:
   #
   # - id: gnb3
   #   namespace: ran-3
-  #   node: ka6g-dev-wk07
+  #   node: worker-3
   #   core: core2
   #   radio: {plmn: "00102", tac: 2, gnb_id: 413, pci: 3}
   #
@@ -354,7 +355,7 @@ gnbs:
   #
   # - id: sim
   #   namespace: sim
-  #   node: ka6g-dev-wk00
+  #   node: worker-1
   #   core: core1
   #   kind: ueransim
   #   count: 3                       # three simulated gNBs: sim-1, sim-2, sim-3
@@ -370,7 +371,7 @@ gnbs:
   #     podSize: 10                  # 2 UE pods per gNB
   #   # traffic:                     # needs the ka6g-iperf-server release
   #   #   enabled: true
-  #   #   serverAddress: 10.10.61.69
+  #   #   serverAddress: 192.0.2.11
   #   #   serverPortBase: 5201
   #   #   bitrate: 100K
 
@@ -412,7 +413,7 @@ xapps: [kpm, ccc]
 nori:
   enabled: true
   namespace: ran
-  node: ka6g-dev-wk00
+  node: worker-1
   command: ["/bin/bash"]
   args:
     - -c

@@ -28,3 +28,6 @@
 [submodule "rics/non-rt-ric/it-dep"]
 	path = rics/non-rt-ric/it-dep
 	url = https://github.com/o-ran-sc/it-dep.git
+[submodule "rapps/slicing-rapp"]
+	path = rapps/slicing-rapp
+	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/slicing-rapp.git

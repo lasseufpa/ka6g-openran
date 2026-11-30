@@ -83,7 +83,7 @@ def test_the_gnb_step_hands_the_port_to_the_post_renderer() -> None:
 def test_the_nori_step_reports_the_resolved_endpoint() -> None:
     raw = reference_config()
     raw["xapps"] = []
-    raw["nori"] = {"enabled": True, "node": "ka6g-dev-wk00"}
+    raw["nori"] = {"enabled": True, "node": "worker-1"}
     plan = addressing.build(config.parse(raw))
     deploy = build_deploy(
         plan, Path("/tmp/does-not-matter"), e2term_addr=ADDR, e2term_port=PORT

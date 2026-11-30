@@ -61,7 +61,7 @@ MAX_NAME = 63
 
 
 def slug(pf: str) -> str:
-    """A PF name as a DNS-1123 label fragment (``enp23s0f1np1``, ``eth0``)."""
+    """A PF name as a DNS-1123 label fragment (``ens1f0``, ``eth0``)."""
     return "".join(c if c.isalnum() else "-" for c in pf.lower()).strip("-")
 
 

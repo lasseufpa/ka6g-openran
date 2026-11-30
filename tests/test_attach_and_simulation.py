@@ -422,7 +422,7 @@ def _sim_config(**entry) -> dict:
     gnb = {
         "id": "sim",
         "namespace": "sim",
-        "node": "ka6g-dev-wk00",
+        "node": "worker-1",
         "core": "core1",
         "kind": "ueransim",
         "count": 3,
@@ -472,16 +472,16 @@ def test_a_second_core_starts_a_new_imsi_block() -> None:
         {
             "id": "core2",
             "namespace": "core-2",
-            "node": "ka6g-dev-wk00",
+            "node": "worker-1",
             "attach": {"amf": "s5", "upf": "s6"},
         }
     )
-    cfg["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
+    cfg["nodes"]["worker-7"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "sim2",
             "namespace": "sim-2",
-            "node": "ka6g-dev-wk06",
+            "node": "worker-7",
             "core": "core2",
             "kind": "ueransim",
             "attach": {"n2": "s3", "n3": "s7"},
@@ -562,7 +562,7 @@ def test_one_release_per_namespace_and_core() -> None:
         {
             "id": "lab",
             "namespace": "sim-b",
-            "node": "ka6g-dev-wk00",
+            "node": "worker-1",
             "core": "core1",
             "kind": "ueransim",
             "attach": {"n2": "s3", "n3": "s7"},
@@ -619,7 +619,7 @@ def test_derived_ids_and_release_names_are_unique() -> None:
             "a simulated gNB has no identity of its own",
         ),
         (
-            lambda g: g["radio"].update(vf_pci="0000:17:06.1"),
+            lambda g: g["radio"].update(vf_pci="0000:01:00.1"),
             "a simulated gNB has no SR-IOV VF",
         ),
         (lambda g: g.update(count=0), "needs at least one gNB"),
@@ -656,12 +656,12 @@ def test_a_real_gNB_cannot_declare_a_fleet() -> None:
 
 def test_one_release_cannot_span_two_nodes() -> None:
     cfg = _sim_config()
-    cfg["nodes"]["ka6g-dev-wk06"] = {"cni_iface": "eno1"}
+    cfg["nodes"]["worker-7"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "sim2",
             "namespace": "sim",
-            "node": "ka6g-dev-wk06",
+            "node": "worker-7",
             "core": "core1",
             "kind": "ueransim",
             "attach": {"n2": "s3", "n3": "s7"},

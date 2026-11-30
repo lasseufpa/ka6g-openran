@@ -43,7 +43,7 @@ class _Stub:
 
 INFLUX_VALUES = """
 adminUser:
-  organization: "lasse"
+  organization: "example-org"
   bucket: "default"
   token: "influxdbtoken"
 """
@@ -79,7 +79,7 @@ def test_without_a_stated_bucket_the_documented_default_is_used() -> None:
 def test_the_org_still_comes_from_the_release_values() -> None:
     endpoint = observability.resolve(_Stub(values=INFLUX_VALUES), bucket="ran_metrics")
 
-    assert endpoint.org == "lasse"
+    assert endpoint.org == "example-org"
 
 
 def test_the_environment_override_still_wins(monkeypatch) -> None:

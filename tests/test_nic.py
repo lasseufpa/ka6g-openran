@@ -29,12 +29,12 @@ NIC = {
 
 def _plan(**overrides):
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk05"]["nics"] = {RADIO_PF: {**NIC, **overrides}}
+    raw["nodes"]["worker-6"]["nics"] = {RADIO_PF: {**NIC, **overrides}}
     return addressing.build(config.parse(raw))
 
 
 def _node(plan):
-    return plan.testbed.nodes["ka6g-dev-wk05"]
+    return plan.testbed.nodes["worker-6"]
 
 
 def _target(plan, pf: str = RADIO_PF):
@@ -48,7 +48,7 @@ def _target(plan, pf: str = RADIO_PF):
 
 def test_nic_is_optional() -> None:
     plan = addressing.build(config.parse(reference_config()))
-    assert plan.testbed.nodes["ka6g-dev-wk05"].nics == {}
+    assert plan.testbed.nodes["worker-6"].nics == {}
 
 
 def test_nic_block_is_parsed() -> None:
@@ -64,7 +64,7 @@ def test_nic_block_is_parsed() -> None:
 def test_only_the_keys_present_are_set() -> None:
     """`None` means "leave it to the operator", not "unset it"."""
     raw = _plan(vfs=[{"index": 0, "mac": "02:00:00:42:ac:11"}])
-    v = raw.testbed.nodes["ka6g-dev-wk05"].nics[RADIO_PF].vfs[0]
+    v = raw.testbed.nodes["worker-6"].nics[RADIO_PF].vfs[0]
     assert (v.vlan, v.spoofchk, v.trust, v.mtu) == (None, None, None, None)
 
 
@@ -87,7 +87,7 @@ def test_only_the_keys_present_are_set() -> None:
 )
 def test_invalid_nic_block_is_rejected(block, expected) -> None:
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk05"]["nics"] = {RADIO_PF: {**NIC, **block}}
+    raw["nodes"]["worker-6"]["nics"] = {RADIO_PF: {**NIC, **block}}
     with pytest.raises(config.ConfigError) as excinfo:
         config.parse(raw)
     assert expected in str(excinfo.value)
@@ -95,7 +95,7 @@ def test_invalid_nic_block_is_rejected(block, expected) -> None:
 
 def test_an_empty_pf_key_is_rejected() -> None:
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk05"]["nics"] = {"": NIC}
+    raw["nodes"]["worker-6"]["nics"] = {"": NIC}
     with pytest.raises(config.ConfigError) as excinfo:
         config.parse(raw)
     # The PF name is the key, so an empty one has no honest meaning.
@@ -104,15 +104,15 @@ def test_an_empty_pf_key_is_rejected() -> None:
 
 def test_nic_on_a_node_without_a_gnb_only_warns() -> None:
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk00"]["nics"] = {"ens18": {"ring": {"rx": 1024}}}
+    raw["nodes"]["worker-1"]["nics"] = {"ens18": {"ring": {"rx": 1024}}}
     warnings = config.parse(raw).warnings
-    assert any("nics: declared but no gNB runs on ka6g-dev-wk00" in w for w in warnings)
+    assert any("nics: declared but no gNB runs on worker-1" in w for w in warnings)
 
 
 def test_a_radio_naming_an_undeclared_nic_warns() -> None:
     """A typo in `radio.pf` would otherwise silently skip host preparation."""
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk05"]["nics"] = {RADIO_PF: NIC}
+    raw["nodes"]["worker-6"]["nics"] = {RADIO_PF: NIC}
     raw["gnbs"][0]["radio"]["pf"] = "enp99s0f9np9"
     warnings = config.parse(raw).warnings
     assert any("enp99s0f9np9" in w and "will not be prepared" in w for w in warnings)
@@ -124,16 +124,16 @@ def test_the_old_node_level_spelling_still_works_for_one_node() -> None:
     radio = raw["gnbs"][0]["radio"]
     for key in ("pf", "vf_pci", "sriov_resource", "ru_mac"):
         radio.pop(key)
-    raw["nodes"]["ka6g-dev-wk05"].update(
-        dpdk_pci="0000:17:06.1",
+    raw["nodes"]["worker-6"].update(
+        dpdk_pci="0000:01:00.1",
         sriov_resource=SRIOV_RESOURCE,
-        ru_mac="e8:c7:4f:25:83:b5",
+        ru_mac="02:00:00:00:00:01",
         nics={RADIO_PF: NIC},
     )
     cfg = config.parse(raw)
-    assert cfg.gnbs[0].radio.vf_pci == "0000:17:06.1"
+    assert cfg.gnbs[0].radio.vf_pci == "0000:01:00.1"
     assert cfg.gnbs[0].radio.sriov_resource == SRIOV_RESOURCE
-    assert cfg.gnbs[0].radio.ru_mac == "e8:c7:4f:25:83:b5"
+    assert cfg.gnbs[0].radio.ru_mac == "02:00:00:00:00:01"
     # One declared NIC, so there is nothing to guess about which one it is.
     assert cfg.gnbs[0].radio.pf == RADIO_PF
     assert any("old spelling" in w for w in cfg.warnings)
@@ -142,8 +142,8 @@ def test_the_old_node_level_spelling_still_works_for_one_node() -> None:
 def test_stating_the_vf_in_both_places_is_refused() -> None:
     """Two sources for one value is how the UPF placement went wrong."""
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk05"].update(
-        dpdk_pci="0000:17:06.9", nics={RADIO_PF: NIC}
+    raw["nodes"]["worker-6"].update(
+        dpdk_pci="0000:01:00.9", nics={RADIO_PF: NIC}
     )
     with pytest.raises(config.ConfigError) as excinfo:
         config.parse(raw)
@@ -202,7 +202,7 @@ def test_the_script_key_and_the_command_agree() -> None:
     """A mismatch here is a CrashLoopBackOff, not a config error."""
     from runner.render import render_all
 
-    docs = render_all(_plan())[f"nic/ka6g-dev-wk05/{RADIO_PF}/manifest.yaml"]
+    docs = render_all(_plan())[f"nic/worker-6/{RADIO_PF}/manifest.yaml"]
     configmap, daemonset = docs
     key = next(iter(configmap["data"]))
     command = daemonset["spec"]["template"]["spec"]["containers"][0]["command"]
@@ -217,7 +217,7 @@ def test_the_script_key_and_the_command_agree() -> None:
 def test_renders_a_configmap_and_a_daemonset_for_real() -> None:
     from runner.render import render_all
 
-    docs = render_all(_plan())[f"nic/ka6g-dev-wk05/{RADIO_PF}/manifest.yaml"]
+    docs = render_all(_plan())[f"nic/worker-6/{RADIO_PF}/manifest.yaml"]
     assert [doc["kind"] for doc in docs] == ["ConfigMap", "DaemonSet"]
     # `write()` turns that list into a multi-document file.
     assert list(yaml.safe_load_all(yaml.safe_dump_all(docs))) == docs
@@ -226,13 +226,13 @@ def test_renders_a_configmap_and_a_daemonset_for_real() -> None:
 def test_daemonset_carries_the_privileges_it_needs_and_no_more() -> None:
     from runner.render import render_all
 
-    docs = render_all(_plan())[f"nic/ka6g-dev-wk05/{RADIO_PF}/manifest.yaml"]
+    docs = render_all(_plan())[f"nic/worker-6/{RADIO_PF}/manifest.yaml"]
     ds = docs[1]
     pod = ds["spec"]["template"]["spec"]
 
     # Same namespace as the radio it prepares, and pinned to its node.
     assert ds["metadata"]["namespace"] == "ran"
-    assert pod["nodeSelector"] == {"kubernetes.io/hostname": "ka6g-dev-wk05"}
+    assert pod["nodeSelector"] == {"kubernetes.io/hostname": "worker-6"}
     # hostNetwork to see the host's PF; privileged to write to it.  Nothing from
     # the host filesystem, which is what would make this the systemd route.
     assert pod["hostNetwork"] is True
@@ -255,15 +255,15 @@ def test_two_radios_on_one_node_get_their_own_preparation() -> None:
     from runner.render import render_all
 
     raw = reference_config()
-    raw["nodes"]["ka6g-dev-wk05"]["nics"] = {
+    raw["nodes"]["worker-6"]["nics"] = {
         RADIO_PF: NIC,
-        "enp24s0f1np1": {"ring": {"rx": 4096, "tx": 4096}, "vfs": [vf(2, vlan=0)]},
+        "ens1f1": {"ring": {"rx": 4096, "tx": 4096}, "vfs": [vf(2, vlan=0)]},
     }
     raw["gnbs"].append(
         {
             "id": "gnb2",
             "namespace": "ran-2",
-            "node": "ka6g-dev-wk05",
+            "node": "worker-6",
             "core": "core1",
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -272,9 +272,9 @@ def test_two_radios_on_one_node_get_their_own_preparation() -> None:
                 "gnb_id": 412,
                 "pci": 2,
                 **radio_hw(
-                    pf="enp24s0f1np1",
-                    vf_pci="0000:17:06.3",
-                    ru_mac="e8:c7:4f:25:83:b6",
+                    pf="ens1f1",
+                    vf_pci="0000:01:00.3",
+                    ru_mac="02:00:00:00:00:02",
                 ),
             },
         }
@@ -283,24 +283,24 @@ def test_two_radios_on_one_node_get_their_own_preparation() -> None:
 
     artifacts = [k for k in render_all(plan) if k.startswith("nic/")]
     assert artifacts == [
-        f"nic/ka6g-dev-wk05/{RADIO_PF}/manifest.yaml",
-        "nic/ka6g-dev-wk05/enp24s0f1np1/manifest.yaml",
+        f"nic/worker-6/{RADIO_PF}/manifest.yaml",
+        "nic/worker-6/ens1f1/manifest.yaml",
     ]
 
     names = sorted(t.name for t in nic.targets(plan))
     assert names == [
-        f"nic-prep-ka6g-dev-wk05-{RADIO_PF}",
-        "nic-prep-ka6g-dev-wk05-enp24s0f1np1",
+        f"nic-prep-worker-6-{RADIO_PF}",
+        "nic-prep-worker-6-ens1f1",
     ]
 
     # Each script writes to its own PF only.
-    second = nic.script(plan, _target(plan, "enp24s0f1np1"))
-    assert "PF='enp24s0f1np1'" in second
+    second = nic.script(plan, _target(plan, "ens1f1"))
+    assert "PF='ens1f1'" in second
     assert "vf 2 " in second
     assert RADIO_PF not in second
 
     # And the second radio's prep lands in its own namespace.
-    assert _target(plan, "enp24s0f1np1").namespace == "ran-2"
+    assert _target(plan, "ens1f1").namespace == "ran-2"
 
 
 def test_nic_step_runs_before_the_gnb_and_is_removed_last() -> None:
@@ -308,9 +308,9 @@ def test_nic_step_runs_before_the_gnb_and_is_removed_last() -> None:
 
     raw = reference_config()
     raw["xapps"] = []  # the xApp step reads rendered descriptors from disk
-    raw["nodes"]["ka6g-dev-wk05"]["nics"] = {RADIO_PF: NIC}
+    raw["nodes"]["worker-6"]["nics"] = {RADIO_PF: NIC}
     plan = addressing.build(config.parse(raw))
-    step = f"nic-ka6g-dev-wk05-{RADIO_PF}"
+    step = f"nic-worker-6-{RADIO_PF}"
 
     names = [s.name for s in build_deploy(plan, Path("/tmp")).steps]
     assert names.index(step) < names.index("gnb-gnb1")

@@ -193,7 +193,10 @@ def test_status_without_a_cluster(tmp_path, capsys) -> None:
     assert cli.main(["status", "-c", str(path), "--out", str(tmp_path / "gen")]) == 0
     out = capsys.readouterr().out
     assert "no cluster reachable yet" in out
-    assert "http://10.10.61.235:32085" in out
+    api_address = yaml.safe_load(path.read_text(encoding="utf-8"))["cluster"][
+        "api_address"
+    ]
+    assert f"http://{api_address}:32085" in out
 
 
 @pytest.mark.parametrize(

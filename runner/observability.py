@@ -206,7 +206,7 @@ def _org_from_values(sh: Runner) -> str:
         ["helm", "-n", DEFAULT_NAMESPACE, "get", "values", DEFAULT_STATEFULSET, "-o", "yaml"],
         check=False,
     )
-    org = "lasse"
+    org = "ka6g"
     if not raw:
         return org
     try:

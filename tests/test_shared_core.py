@@ -61,16 +61,16 @@ def test_second_gnb_does_not_consume_more_core_blocks(shared_core_plan) -> None:
         {
             "id": "core2",
             "namespace": "core-2",
-            "node": "ka6g-dev-wk00",
+            "node": "worker-1",
             "attach": {"amf": "s5", "upf": "s6"},
         }
     )
-    cfg["nodes"]["ka6g-dev-wk07"] = {"cni_iface": "eno1"}
+    cfg["nodes"]["worker-8"] = {"cni_iface": "eno1"}
     cfg["gnbs"].append(
         {
             "id": "gnb3",
             "namespace": "ran-3",
-            "node": "ka6g-dev-wk07",
+            "node": "worker-8",
             "core": "core2",
             "attach": {"n2": "s1", "n3": "s2"},
             "radio": {
@@ -78,7 +78,7 @@ def test_second_gnb_does_not_consume_more_core_blocks(shared_core_plan) -> None:
                 "tac": 2,
                 "gnb_id": 413,
                 "pci": 3,
-                **radio_hw(vf_pci="0000:17:06.3"),
+                **radio_hw(vf_pci="0000:01:00.3"),
             },
         }
     )

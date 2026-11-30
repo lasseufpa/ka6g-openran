@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import addressing, config, preflight, status
 from .errors import ConfigError, RenderError, StepError
+from .images import ensure_images
 from .render import render_all, write
 from .sh import Runner
 from .steps import build_deploy, build_destroy, execute, outdir_default
@@ -68,6 +69,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--skip-preflight", action="store_true")
     p_apply.add_argument(
         "--dry-run", action="store_true", help="print commands without running them"
+    )
+
+    p_images = sub.add_parser(
+        "images", help="build and push scenario images missing from the registry"
+    )
+    p_images.add_argument(
+        "--dry-run", action="store_true", help="print image checks/build/push commands"
     )
 
     p_destroy = sub.add_parser("destroy", help="tear the deployment down")
@@ -132,6 +140,9 @@ def main(argv: list[str] | None = None) -> int:
             return _destroy(plan, sh, args)
         if args.command == "status":
             return _status(sh, args)
+        if args.command == "images":
+            ensure_images(plan, sh)
+            return 0
         if args.command == "registry":
             print(plan.testbed.cluster.registry)
             return 0

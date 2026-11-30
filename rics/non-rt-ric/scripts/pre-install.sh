@@ -10,7 +10,10 @@ PATCH_DIR="$NONRTRIC_DIR/patches"
 DEPLOY_PATCH="$PATCH_DIR/deploy-plugin.diff"
 DEPLOY_PATCH_APPLIED=false
 STRIMZI_OPERATOR_VERSION=${STRIMZI_OPERATOR_VERSION:-0.45.1}
-LOCAL_CHARTMUSEUM_URL=${LOCAL_CHARTMUSEUM_URL:-http://10.10.61.41:32085}
+# No site default on purpose: ChartMuseum is a NodePort on whatever cluster you
+# are installing into.  `python -m infra` always sets this; a manual run has to
+# export it (see the README).
+LOCAL_CHARTMUSEUM_URL=${LOCAL_CHARTMUSEUM_URL:-}
 STRIMZI_TEMP_DIR=
 
 die() {
@@ -36,6 +39,8 @@ add_helm_repo() {
 ensure_strimzi_chart_local() {
     local temporary_chart
 
+    [ -n "$LOCAL_CHARTMUSEUM_URL" ] \
+        || die "LOCAL_CHARTMUSEUM_URL is not set (e.g. http://<node-address>:32085); 'python -m infra' sets it automatically"
     helm plugin list 2>/dev/null | awk '$1 == "cm-push" { found = 1 } END { exit !found }' \
         || die "required Helm plugin not found: cm-push"
     add_helm_repo local "$LOCAL_CHARTMUSEUM_URL"

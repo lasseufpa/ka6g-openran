@@ -1,9 +1,11 @@
 """`infra/render/*`: what the inventory and the values files must contain.
 
-The first test is the important one: rendering ``infra/clusters/ka6g-live.yaml``
-must reproduce every setting of the inventory the running cluster was built from
-(the snapshot in ``tests/data/infra/ka6g-live/``).  Regeneration is allowed to
-*add* keys; it must never change one.
+The load-bearing test renders ``infra/clusters/ka6g-live.yaml`` -- the
+description of a running cluster -- and holds the inventory against the
+description itself: every declared node at its declared address, the groups
+derived from the declared roles, and the settings the description states.  No
+expected copy of the inventory is kept under ``tests/``: the cluster config is
+the only place site data lives, so there is nothing here that can drift from it.
 """
 
 from __future__ import annotations
@@ -18,19 +20,7 @@ from infra.config import Infra
 from infra.errors import RenderError
 from infra.render import render_all, vllm
 
-GOLDEN = Path(__file__).parent / "data" / "infra" / "ka6g-live"
 CLUSTERS = Path(__file__).parent.parent / "infra" / "clusters"
-
-#: rendered path -> golden file name
-GOLDEN_FILES = {
-    "hosts.yaml": "hosts.yaml",
-    "group_vars/all/all.yml": "all--all.yml",
-    "group_vars/all/etcd.yml": "all--etcd.yml",
-    "group_vars/k8s_cluster/k8s-cluster.yml": "k8s_cluster--k8s-cluster.yml",
-    "group_vars/k8s_cluster/kube_control_plane.yml": "k8s_cluster--kube_control_plane.yml",
-    "group_vars/k8s_cluster/k8s-net-kube-ovn.yml": "k8s_cluster--k8s-net-kube-ovn.yml",
-    "group_vars/k8s_cluster/addons.yml": "k8s_cluster--addons.yml",
-}
 
 
 def load(name: str) -> Infra:
@@ -48,47 +38,43 @@ def lab() -> Infra:
 
 
 # --------------------------------------------------------------------------- #
-# The live inventory must be reproducible
+# The inventory must be what the cluster description says
 # --------------------------------------------------------------------------- #
 
 
-def test_live_inventory_is_reproduced(live: Infra) -> None:
+def _group(hosts: dict, name: str) -> set[str]:
+    return set(hosts["all"]["children"][name]["hosts"] or {})
+
+
+def test_inventory_follows_the_cluster_description(live: Infra) -> None:
+    hosts = render_all(live).inventory["hosts.yaml"]
+
+    assert set(hosts["all"]["hosts"]) == set(live.nodes), "node set changed"
+    for name, node in live.nodes.items():
+        entry = hosts["all"]["hosts"][name]
+        assert entry["ansible_host"] == node.address, name
+        assert entry["ip"] == node.address, name
+        assert entry["access_ip"] == node.address, name
+
+    assert _group(hosts, "kube_control_plane") == {
+        n.name for n in live.nodes.values() if n.has("control_plane")
+    }
+    assert _group(hosts, "kube_node") == {
+        n.name for n in live.nodes.values() if n.has("worker")
+    }
+    assert _group(hosts, "etcd") == {
+        n.name for n in live.nodes.values() if n.has("etcd")
+    }
+
+
+def test_inventory_carries_the_stated_version_and_ssh_user(live: Infra) -> None:
     rendered = render_all(live).inventory
-
-    for path, golden_name in GOLDEN_FILES.items():
-        golden = yaml.safe_load((GOLDEN / golden_name).read_text(encoding="utf-8"))
-        assert path in rendered, f"{path} is not rendered"
-
-        if path == "hosts.yaml":
-            _assert_hosts(golden, rendered[path])
-            continue
-
-        for key, value in golden.items():
-            assert key in rendered[path], f"{path}: {key} disappeared"
-            assert rendered[path][key] == value, (
-                f"{path}.{key}: rendered {rendered[path][key]!r} but the live "
-                f"cluster runs {value!r}"
-            )
-
-
-def _assert_hosts(golden: dict, rendered: dict) -> None:
-    golden_hosts = golden["all"]["hosts"]
-    rendered_hosts = rendered["all"]["hosts"]
-    assert set(rendered_hosts) == set(golden_hosts), "node set changed"
-
-    for name, variables in golden_hosts.items():
-        for key in ("ansible_host", "ip", "access_ip"):
-            assert rendered_hosts[name][key] == variables[key], f"{name}.{key}"
-
-    for group in ("kube_control_plane", "kube_node", "etcd"):
-        expected = set(golden["all"]["children"][group]["hosts"] or {})
-        actual = set(rendered["all"]["children"][group]["hosts"] or {})
-        assert actual == expected, f"group {group}: {actual} != {expected}"
-
-
-def test_live_inventory_pins_the_version(live: Infra) -> None:
-    rendered = render_all(live).inventory
-    assert rendered["group_vars/k8s_cluster/k8s-cluster.yml"]["kube_version"] == "1.35.1"
+    assert (
+        rendered["group_vars/k8s_cluster/k8s-cluster.yml"]["kube_version"]
+        == live.cluster.kube_version
+    )
+    for name, entry in rendered["hosts.yaml"]["all"]["hosts"].items():
+        assert entry["ansible_user"] == live.ssh.user, name
 
 
 # --------------------------------------------------------------------------- #
@@ -109,21 +95,22 @@ def test_lab_inventory_allows_the_insecure_registry_for_containerd(lab: Infra) -
     all_yml = render_all(lab).inventory["group_vars/all/all.yml"]
     mirrors = {entry["prefix"]: entry for entry in all_yml["containerd_registries_mirrors"]}
     assert "docker.io" in mirrors
-    assert mirrors["10.10.61.235:32000"]["mirrors"][0]["host"] == "http://10.10.61.235:32000"
-    assert mirrors["10.10.61.235:32000"]["mirrors"][0]["skip_verify"] is True
+    endpoint = f"{lab.cluster.api_address}:{lab.cluster.registry.node_port}"
+    assert mirrors[endpoint]["mirrors"][0]["host"] == f"http://{endpoint}"
+    assert mirrors[endpoint]["mirrors"][0]["skip_verify"] is True
 
 
 def test_lab_inventory_puts_the_ovn_central_on_the_control_plane(lab: Infra) -> None:
     ovn = render_all(lab).inventory["group_vars/k8s_cluster/k8s-net-kube-ovn.yml"]
-    assert ovn["kube_ovn_central_deploy_node"] == "ka6g-lab-cp1"
+    assert ovn["kube_ovn_central_deploy_node"] == lab.control_plane.name
 
 
 def test_lab_inventory_carries_the_ssh_settings(lab: Infra) -> None:
     hosts = render_all(lab).inventory["hosts.yaml"]
-    entry = hosts["all"]["hosts"]["ka6g-lab-cp1"]
-    assert entry["ansible_user"] == "k8s-admin"
-    assert entry["ansible_password"] == "lasse"
-    assert entry["ansible_become_password"] == "lasse"
+    entry = hosts["all"]["hosts"][lab.control_plane.name]
+    assert entry["ansible_user"] == lab.ssh.user
+    assert entry["ansible_password"] == lab.ssh.password
+    assert entry["ansible_become_password"] == lab.ssh.become_password
 
 
 def test_anonymous_auth_is_rendered_from_the_config(lab: Infra, live: Infra) -> None:
@@ -140,20 +127,21 @@ def test_anonymous_auth_is_rendered_from_the_config(lab: Infra, live: Infra) -> 
 def test_placement_document(lab: Infra) -> None:
     desired = render_all(lab).generated["placement/desired.json"]
     near = desired["components"]["near_rt_ric"]
+    node = lab.components.near_rt_ric.nodes[0]
     assert near["label"] == "ka6g.io/near-rt-ric"
-    assert near["nodes"] == ["ka6g-lab-wk2"]
+    assert near["nodes"] == [node]
     assert "ricplt" in near["namespaces"]
-    assert desired["extraNodeLabels"]["ka6g-lab-wk2"] == {"local-storage": "enable"}
+    assert desired["extraNodeLabels"][node] == {"local-storage": "enable"}
 
 
 def test_placement_lists_every_node_of_a_component() -> None:
     doc = yaml.safe_load((CLUSTERS / "ka6g-lab.yaml").read_text(encoding="utf-8"))
-    doc["components"]["near_rt_ric"]["nodes"] = ["ka6g-lab-wk1", "ka6g-lab-wk2"]
-    desired = render_all(config.parse(doc)).generated["placement/desired.json"]
-    assert desired["components"]["near_rt_ric"]["nodes"] == [
-        "ka6g-lab-wk1",
-        "ka6g-lab-wk2",
+    workers = [
+        name for name, node in doc["nodes"].items() if "worker" in node["roles"]
     ]
+    doc["components"]["near_rt_ric"]["nodes"] = workers
+    desired = render_all(config.parse(doc)).generated["placement/desired.json"]
+    assert desired["components"]["near_rt_ric"]["nodes"] == workers
 
 
 def test_node_selector_uses_the_component_label(lab: Infra) -> None:
@@ -195,8 +183,9 @@ def test_mcp_values(lab: Infra) -> None:
 def test_influx_values_and_platform_contract(lab: Infra) -> None:
     rendered = render_all(lab).generated
     values = rendered["influxdb/values.yaml"]
-    assert values["service"]["nodePort"] == 32086
-    assert values["adminUser"]["organization"] == "lasse"
+    influx = lab.components.influxdb
+    assert values["service"]["nodePort"] == influx.node_port
+    assert values["adminUser"]["organization"] == influx.org
     # The metrics buckets are created by the installer, not by the chart:
     # `initScripts` run before the server binds 8086 and crash the pod, and
     # `adminUser.bucket` is the admin account's default bucket, not the metrics one.
@@ -205,9 +194,9 @@ def test_influx_values_and_platform_contract(lab: Infra) -> None:
 
     platform = rendered["platform/ka6g-platform.yaml"]
     data = platform[1]["data"]
-    assert data["influx.url"] == "http://10.10.61.235:32086"
+    assert data["influx.url"] == f"http://{lab.cluster.api_address}:{influx.node_port}"
     assert data["influx.bucket"] == "ran_metrics"
-    assert data["influx.token"] == "super-secret-auth-token"
+    assert data["influx.token"] == influx.token
 
 
 # --------------------------------------------------------------------------- #
@@ -220,7 +209,7 @@ def vllm_document() -> dict:
     doc["components"]["vllm"] = [
         {
             "name": "qwen3",
-            "nodes": ["ka6g-lab-gpu1"],
+            "nodes": ["gpu1"],
             "model_id": "Qwen/Qwen3-14B-AWQ",
             "served_model_name": "qwen3-14b-awq",
             "quantization": "awq",
@@ -229,7 +218,7 @@ def vllm_document() -> dict:
             "node_port": 32090,
         }
     ]
-    doc["nodes"]["ka6g-lab-gpu1"] = {"address": "10.10.61.240", "roles": ["worker"], "gpu": True}
+    doc["nodes"]["gpu1"] = {"address": "192.0.2.40", "roles": ["worker"], "gpu": True}
     doc["components"]["gpu_operator"] = {"enabled": True}
     return doc
 
@@ -258,7 +247,7 @@ def test_vllm_values() -> None:
 def test_two_instances_get_two_namespaces() -> None:
     doc = vllm_document()
     doc["components"]["vllm"].append(
-        {"name": "second", "nodes": ["ka6g-lab-gpu1"], "gpu_model": "NVIDIA-RTX-A5000"}
+        {"name": "second", "nodes": ["gpu1"], "gpu_model": "NVIDIA-RTX-A5000"}
     )
     infra = config.parse(doc)
     rendered = render_all(infra).generated

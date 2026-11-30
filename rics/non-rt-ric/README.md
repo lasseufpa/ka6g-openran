@@ -57,8 +57,9 @@ This is a write operation. It may:
 The script leaves the `it-dep` worktree clean after the plugin patch is
 reversed. It does not install the full SMO by itself.
 
-The local ChartMuseum repository defaults to
-`http://10.10.61.41:32085`. Override it when needed:
+The local ChartMuseum repository has **no default** -- it is a NodePort on your
+own cluster. `python -m infra` sets it automatically; for a manual run, export
+it:
 
 ```bash
 LOCAL_CHARTMUSEUM_URL=http://<chartmuseum-host>:<node-port> ./scripts/pre-install.sh

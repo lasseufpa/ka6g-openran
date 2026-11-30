@@ -1,352 +1,530 @@
 # ka6g-testbed
 
-This repository aggregates the components used to run the **ka6g testbed** on a
-Kubernetes cluster: the transport network (Mininet), the 5G Core (Open5GS), the
-RAN (gNBs) and the near-RT RIC xApps. Each component lives in its own Git
-submodule and has its own detailed README; this page only gives the quick
-deploy/remove commands and points you to the right place for details.
+This repository installs and manages a complete KA6G testbed on Kubernetes.
+Use the two declarative tools in this repository:
 
-| Folder | What it deploys | Details |
-| --- | --- | --- |
-| [`tn-mininet-charts/`](tn-mininet-charts/README.md) | Transport network: ONOS + Mininet (**optional**) | [README](tn-mininet-charts/README.md) |
-| [`core-helm-charts/`](core-helm-charts/README.md) | 5G Core (Open5GS) | [README](core-helm-charts/README.md) |
-| [`ran-helm-charts/`](ran-helm-charts/README.md) | RAN gNBs (OAI / OCUDU) | [README](ran-helm-charts/README.md) |
-| [`xapps/`](xapps/kpm-python-xapp/README.md) | RIC xApps (KPM `hw-python`) | [README](xapps/kpm-python-xapp/README.md) |
+1. `infra` builds the Kubernetes platform and shared services.
+2. `runner` deploys a mobile-network scenario onto that platform.
 
-Each component is deployed into its own namespace:
+The repository components are Git submodules. Do not install individual
+Helm charts manually; `infra` and `runner` create the inventories, addresses,
+Multus networks, routes, placement rules and deployment resources consistently.
 
-| Namespace | Contents |
+## Repository layout
+
+| Path | Purpose |
 | --- | --- |
-| `tp-net` | Transport network — ONOS + Mininet (section 1) |
-| `core` | 5G Core — Open5GS, including its AMF/UPF Multus NADs (section 2) |
-| `ran` | RAN gNBs — OAI / OCUDU, including their Multus NADs (section 3) |
+| `infra/clusters/*.yaml` | Cluster description and platform component placement |
+| `infra/` | Platform installer |
+| `testbed.example.yaml` | Complete scenario template |
+| `testbed.mixed.example.yaml` | Example mixing a real OCUDU gNB with UERANSIM |
+| `testbed.yaml` | Your site-specific scenario, copied from an example |
+| `topologies/` | Mininet topology documents |
+| `runner/` | Scenario planner, renderer and deployer |
+| `ran-helm-charts/` | OCUDU and UERANSIM RAN components |
+| `core-helm-charts/` | Open5GS 5G Core |
+| `tn-mininet-charts/` | ONOS and Mininet transport network |
+| `xapps/` | KPM and CCC xApps |
+| `rics/` | Near-RT RIC and non-RT RIC/SMO platform |
 
-The RIC platform and the xApps run in `ricplt` / `ricxapp` (section 4).
+## 1. Prerequisites
 
----
+Run the commands in this README from the repository root.
 
-## Build the platform (once per cluster)
+### Control machine
 
-`runner/` deploys a scenario **onto** a platform: a Kubernetes cluster, a
-container registry, ChartMuseum (the RIC charts), InfluxDB (the xApp metrics),
-the two RICs and, optionally, the NVIDIA GPU operator with one or more vLLM
-instances. `infra/` builds that platform from bare machines.
+- Linux with Python 3.11 or newer.
+- SSH access to every cluster node.
+- An SSH account with passwordless `sudo` on every node.
+- `git`, `helm`, `kubectl` and an SSH client.
+- Network access to every node, the local container registry and the Git
+  submodule repositories.
 
-```bash
-python -m infra validate -c infra/clusters/ka6g-lab.yaml   # read-only
-python -m infra plan     -c infra/clusters/ka6g-lab.yaml   # read-only
-python -m infra apply    -c infra/clusters/ka6g-lab.yaml
-```
-
-The cluster description (`infra/clusters/*.yaml`) is the only file you edit: it
-holds the machines, the pinned Kubernetes version, and where each component may
-run. The kubespray inventory is generated from it, including the one that
-describes the running cluster. Details, safety model and troubleshooting:
-[`infra/README.md`](infra/README.md).
-
----
-
-## Deploy a scenario — the primary path
-
-Everything below this section is the **manual reference**: it is what the
-`runner/` tool automates, and it stays here for anyone working inside a single
-submodule. For normal deployments use the runner instead of hand-running
-`helm`/`kubectl`.
-
-You describe the deployment once, in `testbed.yaml`, and the runner works out
-the addresses, NADs, routes, topology and ports:
+Create and activate a Python virtual environment:
 
 ```bash
-cp testbed.example.yaml testbed.yaml        # edit the site-specific values
-python -m runner validate                   # check the file
-python -m runner plan                       # read-only: address plan + commands
-python -m runner preflight                  # read-only: valid for THIS cluster?
-python -m runner apply                      # deploy
-python -m runner status                     # what Argo says
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -r k8s/kubespray/requirements.txt
+python -m pip install pyyaml
 ```
 
-What goes in the file: the registry, one entry per node with its hardware facts
-(NIC, DPDK PCI address, SR-IOV resource), and then the **cores** and **gNBs**.
-Each gNB names the core it serves:
+Initialize all repository submodules after cloning:
+
+```bash
+git submodule sync --recursive
+git submodule update --init --recursive
+```
+
+Verify the required tools:
+
+```bash
+python --version
+ansible --version
+kubectl version --client
+helm version
+```
+
+### Bare-metal or virtual cluster
+
+Each machine must have:
+
+- A supported Ubuntu operating system.
+- A stable address and hostname.
+- SSH enabled for the configured account.
+- sudo permission for the account.
+- Fast local storage for the control plane and `etcd`. Throttled shared
+  datastores can cause etcd failures.
+- A CNI interface that is present on the machine.
+- Enough CPU and memory for the components assigned to it.
+
+For SR-IOV/O-RAN radios, the node also needs the intended NIC and SR-IOV
+hardware. NIC setup, PTP, SR-IOV resources and VF addresses are declared in
+`testbed.yaml`; they are not installed by hand.
+
+### Hardware placement
+
+Keep the control plane and `etcd` isolated from heavy platform workloads.
+Do not place the non-RT RIC/SMO on the control-plane node. The near-RT RIC,
+non-RT RIC, registry, InfluxDB and ChartMuseum can be pinned to selected nodes
+in the cluster description.
+
+See [`infra/README.md`](infra/README.md) for sizing, placement rules and
+troubleshooting.
+
+## 2. Describe and build the platform
+
+The `infra` cluster description is the source of truth for machines and for
+which shared platform components are installed.
+
+Copy the lab template for a new site, or edit the existing cluster file:
+
+```bash
+cp infra/clusters/ka6g-lab.yaml infra/clusters/my-cluster.yaml
+```
+
+Edit `infra/clusters/my-cluster.yaml`. The important fields are:
+
+```yaml
+cluster:
+  name: my-cluster
+  kube_version: "1.35.1"
+  api_address: 10.10.61.235
+  protected: false
+  registry:
+    node_port: 32000
+    storage_class: local-path
+    size: 50Gi
+
+ssh:
+  user: k8s-admin
+  password: <ssh-and-sudo-password>
+
+nodes:
+  cp1:
+    address: 10.10.61.235
+    roles: [control_plane, etcd, worker]
+    cni_iface: ens18
+  wk1:
+    address: 10.10.61.215
+    roles: [worker]
+    cni_iface: ens18
+
+kubernetes:
+  network_plugin: kube-ovn
+  anonymous_auth: true
+  service_cidr: 10.233.0.0/18
+  pod_cidr: 10.233.64.0/18
+```
+
+Set `cluster.kube_version` explicitly. Set `kubernetes.anonymous_auth: true`;
+`infra validate` rejects `false` because Kubespray health probes require it.
+Set `roles`, `address`, `cni_iface`, component placement and GPU settings for
+the actual site.
+
+The generated inventory is written under `k8s/inventory/<cluster.name>/`.
+Generated kubeconfig, Helm configuration and rendered manifests are written under
+`infra/generated/<cluster.name>/`.
+
+Validate and preview the platform:
+
+```bash
+python -m infra validate -c infra/clusters/my-cluster.yaml
+python -m infra plan     -c infra/clusters/my-cluster.yaml
+python -m infra preflight -c infra/clusters/my-cluster.yaml
+```
+
+- `validate` checks the schema and cross-field requirements.
+- `plan` shows the install steps and rendered files without changing the site.
+- `preflight` verifies that the SSH targets and requested cluster are safe.
+
+Build the Kubernetes cluster and install the shared platform:
+
+```bash
+python -m infra apply -c infra/clusters/my-cluster.yaml
+```
+
+Use `--yes` to skip confirmation, `--dry-run` to print commands, or `--only`
+to run one install step:
+
+```bash
+python -m infra apply -c infra/clusters/my-cluster.yaml --dry-run
+python -m infra apply -c infra/clusters/my-cluster.yaml --only cluster
+```
+
+The platform installer may install:
+
+- Kubernetes and a Kube-OVN/Multus network.
+- A persistent container registry on NodePort `32000`.
+- ChartMuseum for RIC Helm charts.
+- The Kubernetes MCP server.
+- InfluxDB and Grafana when enabled.
+- The near-RT RIC.
+- The non-RT RIC/SMO.
+- The NVIDIA GPU operator and vLLM instances when configured.
+
+Check platform status:
+
+```bash
+python -m infra status -c infra/clusters/my-cluster.yaml
+kubectl --kubeconfig infra/generated/my-cluster/kubeconfig get nodes
+kubectl --kubeconfig infra/generated/my-cluster/kubeconfig get pods -A
+```
+
+The live-cluster description may set `protected: true`. Protected
+descriptions refuse `apply` and `destroy` to prevent accidental changes.
+
+## 3. Describe the scenario
+
+A scenario is described once in `testbed.yaml`. Copy the complete template:
+
+```bash
+cp testbed.example.yaml testbed.yaml
+```
+
+For a real OCUDU gNB plus a UERANSIM fleet, start from the mixed example:
+
+```bash
+cp testbed.mixed.example.yaml testbed.yaml
+```
+
+### Cluster access
+
+Set the registry and the address used to reach NodePorts:
+
+```yaml
+cluster:
+  registry: 10.10.61.235:32000
+  access_ip: 10.10.61.235
+  argo_node: worker-1
+  influx_bucket: ran_metrics
+```
+
+`registry` must be reachable by cluster nodes. `access_ip` is used by users and
+monitoring clients for InfluxDB, ONOS, Argo and other NodePort services.
+
+### Transport topology
+
+The transport network is optional. Disable it for direct RAN-to-core paths:
+
+```yaml
+transport:
+  enabled: false
+```
+
+To deploy ONOS and Mininet, enable it and select a topology document shipped in
+`topologies/` or the Mininet chart:
+
+```yaml
+transport:
+  enabled: true
+  namespace: tp-net
+  node: worker-1
+  topology: ka6g-reference.json
+```
+
+The topology document defines the valid switches. Its switches are the only
+valid values for `attach` below. Changing the topology restarts the shared
+Mininet pod and can interrupt existing data paths.
+
+### Nodes
+
+Declare each physical node once:
+
+```yaml
+nodes:
+  worker-1:
+    cni_iface: ens18
+
+  worker-2:
+    cni_iface: eno1
+    nics:
+      ens1f0:
+        ring: {rx: 8160, tx: 8160}
+        vfs:
+          - {index: 0, mac: "02:00:00:42:AC:11",
+             vlan: 0, spoofchk: false, trust: true, mtu: 9216}
+        ptp:
+          role: receiver
+          domain: 24
+          transport: L2
+          profile: G.8275.x
+          offset_limit_ns: 25
+          ntp_assist: false
+```
+
+`cni_iface` is the host interface used by Multus. NIC, VF, PTP and ring-buffer
+settings belong under the node only when that hardware is installed.
+
+### 5G Core
+
+Each core can serve several radios. Deploy AMF/control and UPF pods on separate
+nodes when required:
+
+```yaml
+cores:
+  - id: core1
+    namespace: core
+    control_node: worker-1
+    upf_node: worker-1
+    attach:
+      amf: s5
+      upf: s6
+```
+
+With transport disabled, use `attach: direct` or omit the attachment. In direct
+mode, core and radio planes use the node network rather than Mininet.
+
+### Real gNB
+
+Link each gNB to a core by the `core` field. The runner derives the AMF address,
+N2/N3 routes and NADs from this link:
 
 ```yaml
 gnbs:
   - id: gnb1
     namespace: ran
-    node: ka6g-dev-wk05
-    core: core1        # <- the only wiring you must write
-    attach: {n2: s1, n3: s2}   # where each plane enters the emulated network
+    node: worker-2
+    core: core1
+    kind: ocudu
+    split: monolithic
+    attach:
+      n2: s1
+      n3: s2
+    radio:
+      frontend: oran
+      plmn: "00101"
+      tac: 1
+      gnb_id: 411
+      pci: 1
+      slices: [1, 2, 3]
+      pf: ens1f0
+      vf_pci: "0000:01:00.1"
+      sriov_resource: openshift.io/ocududpdkresource
+      ru_mac: "02:00:00:00:00:01"
 ```
 
-That link decides the AMF address, the NAD set and the routes; `attach` decides
-where the traffic is injected into the emulated topology (a switch of the chosen
-topology per plane, or `direct` for no transport at all), and the same choice
-exists for each core half (`cores[].attach`). The topology itself is **required**
-when the transport is enabled — a document from `topologies/` or the Mininet
-chart's `files/` — because the switches an attachment may name come from it; the
-runner no longer generates one. Multi-core and multi-radio are just more entries:
-only the cores and the gNBs can have multiple instances (the transport network,
-the xApps and Argo are singletons), and the address plan is derived from the
-order of the entries, so pair 2 can never collide with pair 1. A gNB entry with
-`kind: ueransim` deploys a **fleet of simulated gNBs and UEs** (`count`, `ues`),
-with its IMSIs and subscriber records derived from the same plan. The transport
-network is **optional**: with `transport.enabled: false` every attachment is
-ignored, the Mininet/ONOS step is not created at all, and each gNB talks to its
-core directly.
+Only `ocudu + monolithic + oran` is currently implemented. Add another radio
+by adding another `gnbs[]` entry. The runner refuses duplicate VFs or O-RU MAC
+addresses and validates that the radio exists on the declared node.
 
-A scenario can mix both kinds of radio on one core:
-[`testbed.mixed.example.yaml`](testbed.mixed.example.yaml) deploys the real
-OCUDU gNB and a simulated UERANSIM fleet against the same AMF/UPF through the
-emulated transport. The Argo loop checks them in the same pass — the fleet gate
-(`verify-ueransim.sh`) is rendered on only when the config has a simulated gNB,
-and it runs in the loop's parallel group, so the pass does not get any longer.
+### Simulated gNB and UE fleet
 
-See [`runner/README.md`](runner/README.md) for the config reference, the address
-plan, the namespace layout and the known limitations.
+UERANSIM entries do not require radio hardware:
 
----
+```yaml
+gnbs:
+  - id: sim
+    namespace: sim
+    node: worker-1
+    core: core1
+    kind: ueransim
+    count: 2
+    attach:
+      n2: s3
+      n3: s7
+    radio:
+      plmn: "00101"
+      tac: 1
+      slices: [1]
+    ues:
+      count: 10
+      podSize: 10
+```
 
-## Manual deployment (reference)
+`count` creates `sim-1`, `sim-2`, and so on. `ues.count` is the number of UEs
+per simulated gNB. The runner derives gNB identities, addresses, IMSIs and
+subscriber records. A fleet is one release per namespace and core, so every
+member must use the same node and attachment.
 
-> These are the commands the runner issues. Use them when you need to touch one
-> component in isolation, or to understand exactly what `apply` does.
+### xApps and verification
 
-## 1. Transport network with Mininet *(optional)*
+Enable the xApps and reconciliation loop:
 
----
+```yaml
+xapps: [kpm, ccc]
 
-## Prerequisites
+argo:
+  enabled: true
+  schedule: "*/10 * * * *"
+  deadline_seconds: 540
+```
 
-A **Kubernetes cluster must be created first**, before deploying any of the
-components below. The cluster is provisioned with **Kubespray** using the
-inventory in [`k8s/`](k8s/README.md) — see [`k8s/README.md`](k8s/README.md) for
-the commands to create the cluster, add/remove nodes and upgrade it.
+The xApps write metrics to `cluster.influx_bucket`. The Argo workflow checks
+the core, real gNB, simulated gNB/UE fleet, RIC and xApps. In a mixed
+scenario, the real and simulated radios are checked together.
 
-The **LLM deployment** is also a prerequisite — see
-[`vllm-helm-chart/README.md`](vllm-helm-chart/README.md) for how to deploy it.
+## 4. Validate and deploy a scenario
 
-Deployment order (after the cluster and the RIC platform are up):
-
-1. Transport network with Mininet *(optional)*
-2. 5G Core (Open5GS)
-3. RAN (gNB)
-4. xApp
-
----
-
-## 1. Transport network with Mininet *(optional)*
-
-This step is **optional**. Deploy it only if you want to **emulate the transport
-network** between the RAN and the 5G Core with Mininet (an ONOS SDN controller
-plus a Mininet pod running the topology over Open vSwitch). If you prefer a
-**direct connection** between the gNB and the core (shared network, no emulated
-transport), skip this section and use the `direct` mode described below.
-
-> Prerequisites (details in
-> [`tn-mininet-charts/README.md`](tn-mininet-charts/README.md)): the Mininet
-> runtime is packaged in the application image, so the worker only needs access
-> to that image, Multus CNI and the transport NIC. The chart creates the
-> `nad-mininet` NAD it needs itself — no external NADs are required.
-
-The `tp-net` namespace must be created before deploying this section:
-`kubectl create namespace tp-net`.
-
-Deploy (ONOS first, then Mininet):
+Validate and preview the scenario:
 
 ```bash
-cd tn-mininet-charts
-
-# 1. ONOS SDN controller
-helm upgrade --install onos ./onos --namespace tp-net --create-namespace
-kubectl rollout status deployment/onos-onos -n tp-net
-
-# 2. Mininet transport bridge
-helm upgrade --install mininet ./mininet --namespace tp-net
+python -m runner validate --config testbed.yaml
+python -m runner plan --config testbed.yaml
+python -m runner preflight --config testbed.yaml
 ```
 
-Remove (reverse order — Mininet first, then ONOS). `helm uninstall` only needs
-the release name and namespace, so it can be run from anywhere:
+`plan` prints derived IPs, subnets, NADs, routes and commands. `preflight`
+checks the scenario against the active Kubernetes cluster. Use `--offline` for
+a read-only plan that does not query cluster resources.
+
+Render the generated values and manifests without deploying:
 
 ```bash
-helm uninstall mininet --namespace tp-net
-helm uninstall onos    --namespace tp-net
+python -m runner render --config testbed.yaml
 ```
 
-See [`tn-mininet-charts/README.md`](tn-mininet-charts/README.md) (and the
-`onos/` / `mininet/` chart READMEs) for configuration, endpoints and
-troubleshooting.
+Artifacts are written to `runner/generated/` by default.
 
----
-
-## 2. 5G Core — Open5GS (`core-helm-charts`)
-
-This folder deploys the **5G Core with Open5GS** (5G SA, MongoDB, subscriber
-provisioning, Multus N2/N3). Subscriber provisioning runs as a Job that batches
-the configured subscriber records into MongoDB; Helm waits for this Job to
-finish before reporting a successful deployment. See
-[`core-helm-charts/README.md`](core-helm-charts/README.md) for the full design.
-
-### Deploy
-
-The chart creates the `core` namespace if needed. Its AMF/UPF NADs are created
-by the chart **into the release namespace**, so that must match
-`multus.amf.namespace` / `multus.upf.namespace` in
-`core-helm-charts/open5gs/open5gs/values.yaml`.
+Deploy or reconcile the scenario:
 
 ```bash
-cd core-helm-charts/open5gs
-
-# Only needed on a fresh clone: vendors the upstream charts into open5gs/charts/
-./build.sh
-
-helm upgrade --install open5gs open5gs -n core --create-namespace \
-  --post-renderer ./post-render.sh \
-  --wait --wait-for-jobs --timeout 15m
+python -m runner apply --config testbed.yaml
 ```
 
-### Remove
+The runner first renders the plan, confirms the action and deploys the
+components in this order:
+
+1. NIC, SR-IOV and PTP preparation.
+2. Optional Mininet/ONOS transport.
+3. 5G Core instances.
+4. OCUDU or UERANSIM RAN instances.
+5. xApps.
+6. Argo reconciliation workflow.
+
+Useful execution flags:
 
 ```bash
-helm uninstall open5gs -n core
+python -m runner apply --config testbed.yaml --yes
+python -m runner apply --config testbed.yaml --dry-run
+python -m runner apply --config testbed.yaml --only core-core1
+python -m runner apply --config testbed.yaml --only gnb-gnb1
 ```
 
-This also removes the Multus NADs and the chart-managed `open5gs-mongodb` PVC.
+Use `--only` to resume or redeploy a specific step. Repeat `--only` to select
+multiple steps.
 
-### Network mode: Mininet or direct
+## 5. Verify the deployment
 
-The core supports two topologies, selected with `multus.mode` in
-`core-helm-charts/open5gs/open5gs/values.yaml`:
-
-| Mode | What it does |
-| --- | --- |
-| `mininet` *(default)* | The AMF/UPF N2/N3 interfaces get routes to the **Mininet subnets** (see `multus.mininetRoutes`), i.e. the data plane goes **through the emulated transport network** (section 1 must be running). |
-| `direct` | No Mininet routes — the gNB connects **directly** to the core. |
-
-To switch mode on a running deployment:
+Check the generated plan and scenario summary:
 
 ```bash
-helm upgrade --install open5gs core-helm-charts/open5gs/open5gs -n core \
-  --post-renderer core-helm-charts/open5gs/post-render.sh \
-  --set multus.mode=direct
-kubectl rollout restart deploy/open5gs-amf deploy/open5gs-upf -n core
+python -m runner validate --config testbed.yaml
+python -m runner status --config testbed.yaml
+kubectl get pods -A
 ```
 
----
-
-## 3. RAN — gNBs (`ran-helm-charts`)
-
-This folder deploys the gNBs (both run on node `ka6g-dev-wk05`, are mutually
-exclusive and need the SR-IOV + PTP setup described in
-[`ran-helm-charts/README.md`](ran-helm-charts/README.md)).
-
-### OpenAirInterface gNB
-
-The OAI gNB (FHI-72) option exists — deploy/update/remove commands are in
-[`ran-helm-charts/README.md`](ran-helm-charts/README.md) (section "Run the OAI
-gNB"). See [`oai-gnb/README.md`](ran-helm-charts/oai-gnb/README.md) for details.
-
-### OCUDU gNB *(focus)*
-
-The **OCUDU (srsRAN) gNB** is the main deployment here. See
-[`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md) for the full
-description of the folder, the network modes and the N2/N3 entrypoint fix.
-The container image is pinned in `values.yaml` (`image.tag`); OCUDU publishes
-**nightly** images whose dated tags are cleaned up after ~a few weeks to a month,
-so on `ImagePullBackOff` / `not found` just bump `image.tag` to a current tag or
-`latest` — see the "Updating the OCUDU image" section in
-[`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md).
-
-Deploy the RAN after the core is ready. The OCUDU gNB command below is
-unchanged; choose the NAD set matching the core's `multus.mode`.
-
-#### Deploy
-
-The `ran` namespace must exist first (`kubectl create namespace ran`). The NAD
-manifests declare `namespace: ran`, which must match the
-`k8s.v1.cni.cncf.io/networks` annotation in `values.yaml`.
+Check individual namespaces:
 
 ```bash
-cd ran-helm-charts/ocudu-gnb
-
-# 1. Network mode — pick ONE NAD set (they are mutually exclusive):
-kubectl apply -f ocudu-nads.yaml            # direct to the 5G Core
-#   or
-kubectl apply -f ocudu-nads-mininet.yaml    # through Mininet
-
-# 2. Create the NETCONF system-auth Secret (required because O1 is enabled):
-python3 -c 'import secrets; print("password=" + secrets.token_urlsafe(32))' \
-  | kubectl create secret generic ocudu-netconf-auth -n ran \
-      --from-env-file=/dev/stdin --dry-run=client -o yaml \
-  | kubectl apply -f -
-
-# 3. Install/upgrade the gNB (post-renderer injects the local overrides):
-helm upgrade --install ocudu-gnb ./ocudu_helm/charts/ocudu-gnb -n ran \
-  -f values.yaml --post-renderer ./post-render.py
+kubectl get pods -n tp-net
+kubectl get pods -n core
+kubectl get pods -n ran
+kubectl get pods -n ricplt
+kubectl get pods -n ricxapp
+kubectl get pods -n sim
 ```
 
-The Secret provides the shared NETCONF system-auth password to the server and
-O1 adapter. Keep it unchanged for a permanent credential; after rotation,
-restart the gNB pod and update the SDNC device credential to match. See
-[`ocudu-gnb/README.md`](ran-helm-charts/ocudu-gnb/README.md) for details.
-
-#### Remove
+Use `runner status` for Argo workflow verdicts. `kubectl get workflows -A`
+shows recent workflow runs; inspect one with:
 
 ```bash
-helm uninstall ocudu-gnb -n ran
-
-# remove the NAD set you applied above:
-kubectl delete -f ocudu-nads.yaml           # or ocudu-nads-mininet.yaml
+argo get @latest -n ops
 ```
 
-#### Network mode: Mininet or direct
+Open the platform endpoints using `cluster.access_ip`, including:
 
-Like the core, the OCUDU gNB supports two N2/N3 topologies, chosen simply by
-which NAD file you apply:
+- InfluxDB NodePort `32086`.
+- Argo UI NodePort or configured ingress.
+- ONOS and ChartMuseum NodePorts.
+- The 5G Core Web UI if enabled.
 
-| Mode | NAD file | When to use it |
-| --- | --- | --- |
-| `mininet` | `ocudu-nads-mininet.yaml` | N2/N3 go **through the Mininet transport network** (section 1 must be running). |
-| `direct` | `ocudu-nads.yaml` | N2/N3 go **directly to the 5G Core** (no Mininet needed). |
+For xApp metrics and reconciliation details, see:
 
-The gNB must reach the AMF (set in `values.yaml` → `cu_cp.amf.addr`) in
-whichever mode you choose.
+- [`runner/README.md`](runner/README.md)
+- [`xapps/kpm-python-xapp/README.md`](xapps/kpm-python-xapp/README.md)
+- [`xapps/ccc-python-x-app/README.md`](xapps/ccc-python-x-app/README.md)
+- [`ops/README.md`](ops/README.md)
 
----
+## 6. Update or remove a scenario
 
-## 4. xApps (`xapps`)
-
-So far there is **one xApp**: the **KPM HW Python xApp** (`hw-python`) in
-[`xapps/kpm-python-xapp/`](xapps/kpm-python-xapp/README.md). It runs in the RIC
-platform (`ricxapp` namespace), subscribes to E2 nodes (gNBs), processes KPM
-indications and persists the metrics to InfluxDB.
-
-> It requires a working near-RT RIC platform with `dms_cli` configured and the
-> container registry `10.10.61.41:32000` reachable — see the
-> [xApp README](xapps/kpm-python-xapp/README.md).
-
-### Deploy / update
-
-Use the convenience script (onboards the chart, uninstalls the old pod, builds
-and pushes the image, installs the xApp and shows its logs):
+Edit `testbed.yaml`, then validate and apply again:
 
 ```bash
-cd xapps/kpm-python-xapp
-./update.sh
+python -m runner validate --config testbed.yaml
+python -m runner plan --config testbed.yaml
+python -m runner apply --config testbed.yaml
 ```
 
-### Viewing the collected metrics
+The same command is used for scale-out, scale-in and configuration changes.
+The runner computes the new addresses and re-renders the affected resources.
+Subscriber records already written to MongoDB are not deleted when a UERANSIM
+fleet is scaled down.
 
-The xApp writes the KPM metrics to the **InfluxDB `ran_metrics` bucket** and
-the ONOS Telegraf collector writes port statistics to **`devices_ports`** (org
-`lasse`). The InfluxDB Helm values create both buckets with 48-hour retention
-on first-time database initialization; the `default` bucket has the same
-retention. For an existing persistent database, changing Helm values alone does
-not rerun initialization scripts, so update its buckets explicitly with the
-Influx CLI.
+Preview teardown:
 
-Open the InfluxDB UI and browse the KPM bucket:
+```bash
+python -m runner destroy --config testbed.yaml --dry-run
+```
 
-<http://10.10.61.41:32086>
+Destroy in reverse deployment order:
 
-See [`xapps/kpm-python-xapp/README.md`](xapps/kpm-python-xapp/README.md) (and
-its `docs/`) for the KPM → InfluxDB pipeline and troubleshooting.
+```bash
+python -m runner destroy --config testbed.yaml --yes
+```
+
+This removes the deployed scenario; it does not remove the Kubernetes platform.
+Namespaces and persistent data are retained unless the component explicitly
+requires removal.
+
+## 7. Rebuilding or removing the platform
+
+Preview platform teardown:
+
+```bash
+python -m infra destroy -c infra/clusters/my-cluster.yaml --dry-run
+```
+
+Destroy platform components in reverse install order:
+
+```bash
+python -m infra destroy -c infra/clusters/my-cluster.yaml --yes
+```
+
+The force form also removes vLLM data and runs Kubespray reset:
+
+```bash
+python -m infra destroy -c infra/clusters/my-cluster.yaml --force --yes
+```
+
+Use `--force` only when all nodes and the cluster may be reset.
+
+## Reference
+
+- [Platform installer](infra/README.md)
+- [Scenario runner](runner/README.md)
+- [Transport network](tn-mininet-charts/README.md)
+- [5G Core](core-helm-charts/README.md)
+- [RAN](ran-helm-charts/README.md)
+- [Operations loop](ops/README.md)
