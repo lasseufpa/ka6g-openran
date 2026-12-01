@@ -502,8 +502,13 @@ def test_argo_catalog_matches_the_reference_deployment(reference_plan) -> None:
             "nsRan": "ran",
             "gnbDeploy": "ocudu-gnb",
             "amfDeploy": "open5gs-amf",
+            # A monolithic gNB is ONE function, so the loop runs one gNB gate.
+            "gnbFunctions": ["ocudu-gnb:monolithic"],
         }
     ]
+    # ... and the final assertion re-checks that same list.
+    assert catalog["gnbGate"] is True
+    assert catalog["gnbAssertions"] == ["ocudu-gnb:monolithic"]
 
 
 def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> None:
@@ -598,10 +603,11 @@ def test_argo_template_fans_out_only_the_per_stack_layers(reference_plan) -> Non
         assert name in templates
         assert all("withParam" not in s for step in templates[name]["steps"] for s in step)
 
-    # The per-stack template is the one that receives the stack namespace.
+    # The per-stack template is the one that receives the stack namespace, plus
+    # the list of gNB functions it must gate.
     stack_template = templates["reconcile-stack"]
     inputs = [p["name"] for p in stack_template["inputs"]["parameters"]]
-    assert inputs == ["nsCore", "nsRan"]
+    assert inputs == ["nsCore", "nsRan", "gnbFunctions"]
 
     # The two fan-out steps are the stack work and the per-stack decider.
     fanouts = [
@@ -613,11 +619,36 @@ def test_argo_template_fans_out_only_the_per_stack_layers(reference_plan) -> Non
     assert [f["name"] for f in fanouts] == ["stack", "assert"]
     assert all(f["withParam"] == "{{workflow.parameters.stacks}}" for f in fanouts)
 
+    # `chain-gnb` fans out INSIDE a stack, one gate per gNB function: one for a
+    # monolithic gNB, three for a CU/DU split. It is the only nested fan-out, and
+    # it is fed by the stack item rather than by a workflow parameter.
+    gnb_fanout = templates["chain-gnb"]["steps"][0][0]
+    assert gnb_fanout["withParam"] == "{{inputs.parameters.gnbFunctions}}"
+    assert gnb_fanout["template"] == "gnb-unit"
+
     # Every gate/wait/remediate call inside a stack carries the namespace.
     for call in stack_template["steps"]:
         for step in call:
             params = [p["name"] for p in step["arguments"]["parameters"]]
             assert "nsCore" in params and "nsRan" in params, step["name"]
+
+    # The stack chain keeps its waves: a serial wave costs 90-130 s of pod
+    # start-up, but the step node serialises container creation and thrashes
+    # under one large burst — the same 12 step pods finished at +507 s in a
+    # single wave versus +401 s in waves of 8/3/1 (measured 2026-12-01).
+    waves = [[step["name"] for step in call] for call in stack_template["steps"]]
+    assert waves == [
+        ["check-core"],
+        ["fix-core"],
+        ["settle-core"],
+        ["gnb"],
+        ["check-mininet"],
+        ["fix-mininet"],
+    ]
+
+    # ... and the final assertion re-checks only what failed on a retry.
+    assert_body = templates["assert-healthy"]["container"]["args"][0]
+    assert 'scripts="${failing# }"' in assert_body
 
 
 def _plan_with_argo(**argo) -> "addressing.AddressPlan":

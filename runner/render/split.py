@@ -1,0 +1,847 @@
+"""A CU/DU split OCUDU gNB: CU-CP, CU-UP and DU as three Deployments.
+
+A ``split: cu-du`` entry is rendered by this module instead of
+:mod:`runner.render.gnb`.  The difference is not cosmetic -- the functions live
+in separate pods, possibly on separate nodes, so the interfaces that used to be
+internal to one process become cluster traffic:
+
+=========  ==================================  ==========================
+interface  between                             transport here
+=========  ==================================  ==========================
+N2         CU-CP <-> AMF                       Multus NAD (as before)
+N3         CU-UP <-> UPF                       Multus NAD (as before)
+F1-C       DU -> CU-CP                         the CU-CP's ``-f1c`` Service
+F1-U       DU <-> CU-UP                        the CU-UP's ``-f1u`` Service
+E1         CU-UP -> CU-CP                      the CU-CP's ``-e1`` Service
+E2         CU-CP/CU-UP/DU -> E2Term            the RIC's SCTP Service
+=========  ==================================  ==========================
+
+Design notes that are easy to get wrong twice:
+
+* **The NADs move with the function that owns the plane, not with the gNB.**
+  The N2 NAD is built on the CNI interface of the CU-CP's node and the N3 NAD on
+  the CU-UP's, because each is attached to a pod that may sit on a different
+  machine.  Building both from the DU's node (what the monolithic renderer does,
+  correctly, because one pod holds everything) produces a NAD whose ``master``
+  does not exist on the node that attaches it.
+
+* **F1/E1 use Services, not NAD addresses.**  Nothing outside the gNB has to
+  reach them, and a Service name survives a pod restart while a pod IP does not.
+  Only the *initiating* side uses the name (getaddrinfo); the addresses each
+  function advertises on the wire stay IPs.
+
+* **The DU still has to advertise a real F1-U address.**  ``ext_addr: auto`` in
+  the chart resolves through ``getsockname`` on a ``0.0.0.0``-bound socket, so
+  it advertises ``0.0.0.0`` and the CU-UP has nowhere to send downlink.  The
+  post-renderer substitutes the pod IP (see :mod:`runner.steps`); the values
+  rendered here keep the ``auto`` token for that substitution to find.
+
+* **O1 is not rendered for a split gNB yet.**  The upstream CU-CP/CU-UP charts
+  ship no NETCONF server, no O1 adapter and no ``values-o1.yaml`` at all, and the
+  adapter's per-function profiles are not part of this deployment's contract.
+  E2 is configured on all three functions, which is what the RIC-side gates and
+  the xApps consume.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+import yaml
+
+from ..addressing import AddressPlan, PairPlan
+from ..errors import RenderError
+from .gnb import (
+    GNB_ID_BIT_LENGTH,
+    HOST_LOG_PATH,
+    _addr_only,
+    _chart_values,
+    _eal_args,
+    nad,
+    networks_annotation,
+)
+
+#: Upstream image paths.  The cluster pulls these anonymously from GitLab (the
+#: live O1 sidecars already do), so a split deployment needs no local mirror --
+#: only the tags, which move independently per function.
+UPSTREAM_REGISTRY = "registry.gitlab.com"
+CU_CP_IMAGE = "ocudu/ocudu/images/cu-cp"
+CU_UP_IMAGE = "ocudu/ocudu/images/cu-up"
+DU_IMAGE = "ocudu/ocudu/images/du-dpdk"
+
+#: The build this testbed validated, used when ``gnbs[].images`` does not pin a
+#: per-function tag.  All three are published from the same commit, so they are
+#: pinned together: the charts' own default (``appVersion`` "26.04") is a
+#: release train, not a published tag.
+DEFAULT_SPLIT_TAG = "ubuntu-24.04-avx512-20261127_ea1f0feb"
+
+#: SCTP/UDP ports of the three split Services (the charts' defaults, repeated
+#: here because the config files have to name them).
+F1C_PORT = 38472
+F1U_PORT = 2152
+F1U_BIND_PORT = 2151
+E1_PORT = 38462
+
+
+@dataclass(frozen=True)
+class Component:
+    """One function of a split gNB, and the objects that implement it."""
+
+    role: str
+    chart: str
+    #: Helm release, Deployment and (with a suffix) Service name prefix.
+    name: str
+    config_file: str
+    image: str
+    log_file: str
+
+    @property
+    def deploy(self) -> str:
+        return self.name
+
+    @property
+    def slug(self) -> str:
+        """File-name spelling of the function: ``cu-cp``, ``cu-up``, ``du``."""
+        return self.role.replace("_", "-")
+
+    @property
+    def values_path(self) -> str:
+        return f"{self.slug}-values.yaml"
+
+    @property
+    def o1_path(self) -> str:
+        """The O1 datastore (NRM XML) this function is managed from."""
+        return f"{self.slug}-o1.xml"
+
+    @property
+    def profile(self) -> str:
+        """Profile name shared by the O1 adapter and the netconf server."""
+        return {"cu_cp": "cucp", "cu_up": "cuup", "du": "du"}[self.role]
+
+
+def components(pair: PairPlan) -> tuple[Component, ...]:
+    """The three functions of this gNB, in start order."""
+    gnb = pair.pair.gnb
+    return (
+        Component(
+            role="cu_cp",
+            chart="ocudu-cu-cp",
+            name=f"{gnb.id}-cu-cp",
+            config_file="cu-cp-config.yml",
+            image=CU_CP_IMAGE,
+            log_file="/var/log/ocudu/cu_cp.log",
+        ),
+        Component(
+            role="cu_up",
+            chart="ocudu-cu-up",
+            name=f"{gnb.id}-cu-up",
+            config_file="cu-up-config.yml",
+            image=CU_UP_IMAGE,
+            log_file="/var/log/ocudu/cu_up.log",
+        ),
+        Component(
+            role="du",
+            chart="ocudu-du",
+            name=f"{gnb.id}-du",
+            config_file="du-config.yml",
+            image=DU_IMAGE,
+            log_file="/var/log/ocudu/du.log",
+        ),
+    )
+
+
+def component(pair: PairPlan, role: str) -> Component:
+    for entry in components(pair):
+        if entry.role == role:
+            return entry
+    raise RenderError(f"unknown split component {role!r}")  # pragma: no cover
+
+
+def service_dns(component_: Component, namespace: str, suffix: str) -> str:
+    """``<release>-<suffix>.<ns>.svc.cluster.local`` -- the chart's naming."""
+    return f"{component_.name}-{suffix}.{namespace}.svc.cluster.local"
+
+
+def artifacts(
+    plan: AddressPlan,
+    pair: PairPlan,
+    *,
+    e2term_addr: str | None = None,
+    e2term_port: str | None = None,
+) -> dict[str, Any]:
+    """Every file a split gNB needs, keyed by its path in the output tree."""
+    gnb = pair.pair.gnb
+    base = f"gnb/{gnb.id}"
+    rendered: dict[str, Any] = {
+        f"{base}/nads.yaml": render_nads(plan, pair),
+    }
+    for entry in components(pair):
+        rendered[f"{base}/{entry.values_path}"] = render_component(
+            plan,
+            pair,
+            entry,
+            e2term_addr=e2term_addr,
+            e2term_port=e2term_port,
+        )
+        # The O1 datastore is a file of its own: the post-renderer turns it into
+        # a ConfigMap, so it never has to travel through the chart's values.
+        rendered[f"{base}/{entry.o1_path}"] = nrm_config(pair, entry)
+    return rendered
+
+
+def render_component(
+    plan: AddressPlan,
+    pair: PairPlan,
+    entry: Component,
+    *,
+    e2term_addr: str | None = None,
+    e2term_port: str | None = None,
+) -> dict[str, Any]:
+    testbed = plan.testbed
+    gnb = pair.pair.gnb
+    radio = gnb.radio
+    namespace = gnb.namespace
+
+    values: dict[str, Any] = {
+        "image": _image(gnb, entry),
+        # Without this the chart's fullname is `<release>-<chart>` and every
+        # Service and Deployment carries the chart name a second time
+        # (`gnb1-cu-cp-ocudu-cu-cp-f1c`), which the F1/E1 config would have to
+        # spell out -- and which the 63-character truncation can silently cut.
+        "fullnameOverride": entry.name,
+        "nodeSelector": {
+            "kubernetes.io/hostname": _node_for(gnb, entry.role)
+        },
+        "persistence": {"hostPath": {"path": _log_path(pair, entry)}},
+    }
+
+    if entry.role != "du":
+        # The CU halves write only their own log, and their node has no
+        # `/mnt/debugging-logs` (that directory belongs to the radio host).  A
+        # DirectoryOrCreate hostPath there is created root-owned, while the
+        # charts run the process as UID 1000 -- the entrypoint then dies with
+        # "cp: cannot create regular file '/var/log/ocudu/cu-cp-config.yml':
+        # Permission denied".  An emptyDir is writable and keeps the log for the
+        # life of the pod, which is all a CU half needs.
+        values["persistence"] = {"enabled": False}
+
+    if entry.role == "cu_cp":
+        values["config"] = {
+            entry.config_file: _dump(_cu_cp_config(pair, e2term_addr, e2term_port))
+        }
+        values["podAnnotations"] = {
+            "k8s.v1.cni.cncf.io/networks": networks_annotation(namespace, ("n2",))
+        }
+        # The chart ships the E1 Service disabled; without it the CU-UP's
+        # `e1ap.gateways[].addrs` name does not resolve and the CU-UP dials
+        # nothing (silently -- the SCTP client retries below the app's log
+        # level).  F1-C is on by default and N2 arrives over its NAD.
+        values["e1Service"] = {"enabled": True}
+    elif entry.role == "cu_up":
+        values["config"] = {
+            entry.config_file: _dump(
+                _cu_up_config(pair, entry, e2term_addr, e2term_port)
+            )
+        }
+        values["podAnnotations"] = {
+            "k8s.v1.cni.cncf.io/networks": networks_annotation(namespace, ("n3",))
+        }
+        # N3 rides the Multus NAD, exactly as in the monolithic pod.  Leaving the
+        # chart's default ClusterIP Service enabled would add a second, unused
+        # path to the same port and make "which address did the UPF reach?"
+        # ambiguous when debugging.
+        values["n3Service"] = {"enabled": False}
+        values["f1uService"] = {"port": F1U_PORT, "targetPort": F1U_BIND_PORT}
+    else:
+        values["config"] = {
+            entry.config_file: _dump(_du_config(pair, e2term_addr, e2term_port))
+        }
+        # The DU owns the radio: the VF, the hugepages and the CPU budget are
+        # the monolithic chart's radio profile, reused verbatim so a split cell
+        # and a monolithic cell are sized the same.
+        chart = _chart_values()
+        for key in ("resources", "securityContext", "podSecurityContext"):
+            if chart.get(key):
+                values[key] = chart[key]
+        values["sriovConfig"] = {
+            "enabled": True,
+            "extendedResourceName": radio.sriov_resource,
+        }
+        values["network"] = {"hostNetwork": False}
+        if not radio.vf_pci:  # pragma: no cover - guarded by config validation
+            raise RenderError(f"gnbs[{gnb.id}].radio.vf_pci is required")
+    return values
+
+
+def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
+    """N2 on the CU-CP's node, N3 on the CU-UP's node.
+
+    Same objects the monolithic renderer produces, with ``master`` taken from
+    the node that will attach them -- see the module docstring.
+    """
+    testbed = plan.testbed
+    gnb = pair.pair.gnb
+    namespace = gnb.namespace
+
+    n2_master = testbed.cni_iface(gnb.cu_cp_node or gnb.node)
+    n3_master = testbed.cni_iface(gnb.cu_up_node or gnb.node)
+
+    if pair.uses_transport_n2:
+        n2 = nad(
+            name="ocudu-gnb-n2",
+            namespace=namespace,
+            master=n2_master,
+            address=pair.gnb_access_n2_ip,
+            routes=[
+                {"dst": pair.n2_block, "gw": pair.gnb_access_n2_gw},
+                {"dst": "172.21.0.0/16", "gw": pair.gnb_access_n2_gw},
+            ],
+        )
+    else:
+        n2 = nad(
+            name="ocudu-gnb-n2",
+            namespace=namespace,
+            master=n2_master,
+            address=pair.gnb_direct_n2_ip,
+        )
+
+    if pair.uses_transport_n3:
+        n3 = nad(
+            name="ocudu-gnb-n3",
+            namespace=namespace,
+            master=n3_master,
+            address=pair.gnb_access_n3_ip,
+            routes=[{"dst": pair.n3_block, "gw": pair.gnb_access_n3_gw}],
+        )
+    else:
+        n3 = nad(
+            name="ocudu-gnb-n3",
+            namespace=namespace,
+            master=n3_master,
+            address=pair.gnb_direct_n3_ip,
+        )
+
+    return [n2, n3]
+
+
+# --------------------------------------------------------------------------- //# O1 datastore (NRM XML) per function
+# --------------------------------------------------------------------------- #
+
+#: Which NRM class holds each function's datastore.
+NRM_CLASSES = {
+    "cu_cp": "GNBCUCPFunction",
+    "cu_up": "GNBCUUPFunction",
+    "du": "GNBDUFunction",
+}
+
+#: O-RAN endpoint containers each split function needs, with the address of the
+#: peer it dials.  `{"cu_cp": ...}` is replaced by the CU-CP's Service DNS name.
+#: Without these the generated config falls back to the app defaults, which are
+#: loopback addresses -- a CU-CP that binds 127.0.10.1 accepts nothing.
+NRM_ENDPOINTS = {
+    "cu_cp": (
+        ("EP_E1", "e1-1", None, None),
+        ("EP_F1C", "f1c-1", None, None),
+    ),
+    "cu_up": (
+        ("EP_E1", "e1-1", "e1", None),
+        ("EP_F1U", "f1u-1", None, F1U_BIND_PORT),
+    ),
+    "du": (
+        ("EP_F1C", "f1c-1", "f1c", None),
+        ("EP_F1U", "f1u-1", None, None),
+    ),
+}
+
+
+def nrm_config(pair: PairPlan, entry: Component) -> str:
+    """The O1 datastore of one function, as NRM XML.
+
+    Built from the wrapper's own ``o1Config`` -- the datastore the monolithic
+    gNB runs on today -- by keeping only this function's class and adding the
+    endpoints a split introduces (F1, E1).  Reusing that file keeps the cell,
+    OFH, HAL and slice policy identical between the two deployment modes
+    instead of restating ~500 lines of NRM XML here.
+
+    Every leaf that is patched is counted: a regex that stops matching after a
+    chart change must fail loudly, not deploy a gNB with the reference identity.
+    """
+    gnb = pair.pair.gnb
+    radio = gnb.radio
+    template = ((_chart_values().get("o1Config") or {}).get("o1-config.xml"))
+    if not isinstance(template, str):  # pragma: no cover - repo layout guard
+        raise RenderError(
+            "ran-helm-charts/ocudu-gnb/values.yaml: o1Config['o1-config.xml'] is "
+            "missing; the split datastores are derived from it"
+        )
+
+    tag = NRM_CLASSES[entry.role]
+    block = _function_block(template, tag)
+
+    substitutions: list[tuple[str, str, str]] = [
+        (r"<gNBId>\d+</gNBId>", f"<gNBId>{radio.gnb_id}</gNBId>", "gNBId"),
+        (
+            r"<gNBIdLength>\d+</gNBIdLength>",
+            f"<gNBIdLength>{GNB_ID_BIT_LENGTH}</gNBIdLength>",
+            "gNBIdLength",
+        ),
+        (r"<mcc>\d{3}</mcc>", f"<mcc>{radio.plmn.mcc}</mcc>", "MCC"),
+        (r"<mnc>\d{2,3}</mnc>", f"<mnc>{radio.plmn.mnc}</mnc>", "MNC"),
+        (r"<nRPCI>\d+</nRPCI>", f"<nRPCI>{radio.pci}</nRPCI>", "NR PCI"),
+        (r"<nRTAC>\d+</nRTAC>", f"<nRTAC>{radio.tac}</nRTAC>", "NR TAC"),
+        (r"<tac>\d{4}</tac>", f"<tac>{radio.tac:04x}</tac>", "TAI TAC"),
+        # Only the AMF endpoint is numeric; the F1/E1 peers are Service names
+        # and are added below, after this substitution has run.
+        (
+            r"<remoteAddress>[\d.]+</remoteAddress>",
+            f"<remoteAddress>{_addr_only(pair.amf_n2_ip)}</remoteAddress>",
+            "AMF address",
+        ),
+        (
+            r"<network_interface>[^<]*</network_interface>",
+            f"<network_interface>{radio.vf_pci}</network_interface>",
+            "OFH device",
+        ),
+        (
+            r"(<eal_args>[^<]*?-a )([^ <]+)",
+            r"\g<1>" + str(radio.vf_pci),
+            "OFH EAL args",
+        ),
+    ]
+    if radio.ru_mac:
+        substitutions.append(
+            (
+                r"<ru_mac_addr>[^<]*</ru_mac_addr>",
+                f"<ru_mac_addr>{radio.ru_mac}</ru_mac_addr>",
+                "OFH RU MAC",
+            )
+        )
+
+    for pattern, replacement, label in substitutions:
+        block, count = re.subn(pattern, replacement, block)
+        expected = len(re.findall(pattern, _function_block(template, tag)))
+        if count != expected:  # pragma: no cover - defensive
+            raise RenderError(
+                f"{entry.role}: patching the O1 datastore ({label}) replaced "
+                f"{count} of {expected} occurrences"
+            )
+
+    # Slices: the wrapper's datastore advertises SST 1/2/3.  A site that serves
+    # a different set has to drop the extra RRMPolicyRatio members, or the
+    # CU-CP advertises slices the DU does not schedule.
+    block = _filter_slices(block, radio.slices)
+
+    extra = "".join(
+        _nrm_endpoint(class_name, endpoint_id, peer_suffix, bind_port, pair, gnb)
+        for class_name, endpoint_id, peer_suffix, bind_port in NRM_ENDPOINTS[
+            entry.role
+        ]
+    )
+    closing = f"</{tag}>"
+    if closing not in block:  # pragma: no cover - defensive
+        raise RenderError(f"{entry.role}: no {closing} in the O1 datastore")
+    block = block.replace(closing, extra + "  " + closing, 1)
+
+    if entry.role != "du":
+        # The CU datastores in the wrapper's O1 config have no log or
+        # remote-control extension (one monolithic process reads them from the
+        # DU side), and the adapter's trailer would then render `log:` and
+        # `remote_control:` as empty keys.  Each split function needs its own:
+        # the adapter talks to it over the remote-control WS port, and a
+        # function without a log file is only visible on stdout.
+        block = _add_cu_extensions(block, entry)
+
+    return (
+        '<ManagedElement xmlns="urn:3gpp:sa5:_3gpp-common-managed-element">\n'
+        f"  <id>ran1-{entry.slug}</id>\n"
+        "  <attributes>\n"
+        "    <priorityLabel>1</priorityLabel>\n"
+        "  </attributes>\n\n"
+        f"  {block}\n"
+        "</ManagedElement>\n"
+    ).replace(
+        # `warning` hides the lines that matter for a split gNB: F1 Setup,
+        # cell activation and E1 setup are all INFO, and without them the only
+        # evidence of a working split is `kubectl get pods`.
+        "<all_level>warning</all_level>",
+        "<all_level>info</all_level>",
+    )
+
+
+def _add_cu_extensions(block: str, entry: Component) -> str:
+    """Add the log + remote-control extensions to a CU datastore.
+
+    Both live inside the function's own extension container, next to the metrics
+    one that is already there.
+    """
+    ext_tag = (
+        "ocudu_gnbcucpfunction_extensions"
+        if entry.role == "cu_cp"
+        else "ocudu_gnbcuupfunction_extensions"
+    )
+    closing = f"</{ext_tag}>"
+    if closing not in block:  # pragma: no cover - repo layout guard
+        raise RenderError(f"{entry.role}: no {closing} in the O1 datastore")
+    log_file = (
+        "/var/log/ocudu/cu_cp.log"
+        if entry.role == "cu_cp"
+        else "/var/log/ocudu/cu_up.log"
+    )
+    additions = (
+        "\n\n      <!-- Same shape the monolithic datastore uses; each split"
+        "\n           function needs its own log file and its own remote-control"
+        "\n           endpoint (the O1 adapter talks to it over that WS port). -->"
+        "\n      <ocudu_log_extensions>"
+        f"\n        <filename>{log_file}</filename>"
+        "\n        <all_level>warning</all_level>"
+        "\n      </ocudu_log_extensions>"
+        "\n\n      <ocudu_remote_control_extensions>"
+        "\n        <enabled>true</enabled>"
+        "\n        <bind_addr>0.0.0.0</bind_addr>"
+        "\n        <port>8001</port>"
+        "\n      </ocudu_remote_control_extensions>"
+        "\n    "
+    )
+    return block.replace(closing, additions + closing, 1)
+
+
+def _function_block(xml: str, tag: str) -> str:
+    """The `<GNBxxFunction>...</GNBxxFunction>` element, whitespace-trimmed."""
+    start = xml.find(f"<{tag} ")
+    if start < 0:  # pragma: no cover - repo layout guard
+        raise RenderError(f"the O1 datastore has no <{tag}> element")
+    end = xml.find(f"</{tag}>", start)
+    if end < 0:  # pragma: no cover - repo layout guard
+        raise RenderError(f"the O1 datastore has no </{tag}>")
+    return xml[start : end + len(f"</{tag}>")].strip()
+
+
+def _filter_slices(block: str, slices: tuple[int, ...]) -> str:
+    """Drop RRMPolicyRatio members for S-NSSAIs this site does not serve."""
+
+    def _keep(match: re.Match[str]) -> str:
+        return match.group(0) if int(match.group(2)) in slices else ""
+
+    # Each member is <mcc/><mnc/><sd/><sst/>, inside rRMPolicyMemberList.
+    return re.sub(
+        r"(?s)<((?:[\w]+:)?rRMPolicyMemberList)>\s*"
+        r"<mcc>[^<]*</mcc>\s*<mnc>[^<]*</mnc>\s*<sd>[^<]*</sd>\s*"
+        r"<sst>(\d+)</sst>\s*</\1>\s*",
+        _keep,
+        block,
+    )
+
+
+def _nrm_endpoint(
+    class_name: str,
+    endpoint_id: str,
+    peer_suffix: str | None,
+    bind_port: int | None,
+    pair: PairPlan,
+    gnb: Any,
+) -> str:
+    """One `<EP_*>` element.
+
+    Bind addresses are `0.0.0.0`: the endpoints that need a specific interface
+    (N2 on the NAD, F1-U on the pod network) must not be pinned to one address
+    in a file that is also the SMO's view of the device.  A peer suffix becomes
+    the CU-CP's Service name -- the config is generated inside the cluster, so
+    DNS is the stable name for a pod that may be rescheduled.
+    """
+    remote = ""
+    if peer_suffix:
+        cu_cp = component(pair, "cu_cp")
+        remote = (
+            "\n      <remoteAddress>"
+            f"{service_dns(cu_cp, gnb.namespace, peer_suffix)}"
+            "</remoteAddress>"
+        )
+    extensions = ""
+    if bind_port:
+        extensions = (
+            "\n      <ocudu_ep_f1u_extensions "
+            'xmlns="urn:ocudu-gnbcuupfunction-extension:1.0">'
+            f"\n        <bind_port>{bind_port}</bind_port>"
+            "\n      </ocudu_ep_f1u_extensions>"
+        )
+    return (
+        f"\n\n  <{class_name} xmlns=\"urn:3gpp:sa5:_3gpp-nr-nrm-ep\">"
+        f"\n    <id>{endpoint_id}</id>"
+        "\n    <attributes>"
+        "\n      <localAddress>"
+        "\n        <ipAddress>0.0.0.0</ipAddress>"
+        "\n        <vlanId>0</vlanId>"
+        "\n      </localAddress>"
+        f"{remote}{extensions}"
+        "\n    </attributes>"
+        f"\n  </{class_name}>"
+    )
+
+
+# --------------------------------------------------------------------------- ## per-function configs
+# --------------------------------------------------------------------------- //
+
+
+def _cu_cp_config(
+    pair: PairPlan, e2term_addr: str | None, e2term_port: str | None
+) -> dict[str, Any]:
+    radio = pair.pair.gnb.radio
+    config: dict[str, Any] = {
+        "cu_cp": {
+            "amf": {
+                "addrs": [_addr_only(pair.amf_n2_ip)],
+                # 0.0.0.0 so the kernel picks the NAD interface: the AMF dials
+                # the NAD address, so binding the pod IP breaks the SCTP
+                # association exactly as it does for the monolithic gNB.
+                "bind_addrs": ["0.0.0.0"],
+                "supported_tracking_areas": [
+                    {
+                        "tac": radio.tac,
+                        "plmn_list": [
+                            {
+                                "plmn": radio.plmn.digits,
+                                "tai_slice_support_list": [
+                                    {"sst": sst} for sst in radio.slices
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+            "e1ap": {"bind_addrs": ["0.0.0.0"]},
+            "f1ap": {"bind_addrs": ["0.0.0.0"]},
+        }
+    }
+    config["e2"] = _e2_block(
+        "enable_cu_cp_e2", e2term_addr, e2term_port
+    )
+    config["log"] = {"filename": "/var/log/ocudu/cu_cp.log", "all_level": "warning"}
+    return config
+
+
+def _cu_up_config(
+    pair: PairPlan,
+    entry: Component,
+    e2term_addr: str | None,
+    e2term_port: str | None,
+) -> dict[str, Any]:
+    gnb = pair.pair.gnb
+    radio = gnb.radio
+    cu_cp = component(pair, "cu_cp")
+    config: dict[str, Any] = {
+        "cu_up": {
+            "plmn_list": [radio.plmn.digits],
+            "e1ap": {
+                "addrs": [service_dns(cu_cp, gnb.namespace, "e1")],
+                "bind_addrs": ["0.0.0.0"],
+            },
+            "ngu": {
+                "socket": [
+                    {
+                        "bind_addr": "0.0.0.0",
+                        # Known at render time because N3 is a NAD with a static
+                        # address on this very pod: no runtime substitution.
+                        "ext_addr": _n3_address(pair),
+                    }
+                ]
+            },
+            # F1-U and N3 both want 2152 in the pod; the chart's Service maps
+            # 2152 -> 2151 so the DU's uplink and the UPF's downlink can coexist
+            # on one pod IP.  The bind port must match that targetPort.
+            "f1u": {
+                "bind_port": F1U_BIND_PORT,
+                "socket": [{"bind_addr": "0.0.0.0"}],
+            },
+        }
+    }
+    config["e2"] = _e2_block("enable_cu_up_e2", e2term_addr, e2term_port)
+    config["log"] = {"filename": "/var/log/ocudu/cu_up.log", "all_level": "warning"}
+    return config
+
+
+def _du_config(
+    pair: PairPlan, e2term_addr: str | None, e2term_port: str | None
+) -> dict[str, Any]:
+    """The radio half: the monolithic chart's radio config, minus the CU.
+
+    Taken from the chart's own ``config.gnb-config.yml`` rather than restated,
+    so cell/OFH tuning (bandwidth, PRACH, fronthaul timers, CPU affinities) has
+    exactly one source for both deployment modes.
+    """
+    gnb = pair.pair.gnb
+    radio = gnb.radio
+    cu_cp = component(pair, "cu_cp")
+
+    chart_config = (_chart_values().get("config") or {}).get("gnb-config.yml")
+    if not isinstance(chart_config, str):  # pragma: no cover - repo layout guard
+        raise RenderError(
+            "ran-helm-charts/ocudu-gnb/values.yaml: config['gnb-config.yml'] is "
+            "missing; the split DU config is derived from it"
+        )
+    config = yaml.safe_load(chart_config)
+    if not isinstance(config, dict):  # pragma: no cover - defensive
+        raise RenderError("config['gnb-config.yml'] is not a mapping")
+
+    # Everything that belonged to the central unit moves out of this file.
+    for key in ("cu_cp", "cu_up", "gnb_id", "gnb_id_bit_length"):
+        config.pop(key, None)
+
+    config["f1ap"] = {
+        "addrs": [service_dns(cu_cp, gnb.namespace, "f1c")],
+        "bind_addrs": ["0.0.0.0"],
+    }
+    config["f1u"] = {
+        "socket": [
+            {
+                "bind_addr": "0.0.0.0",
+                # Substituted with the pod IP by the split post-renderer: `auto`
+                # would advertise 0.0.0.0 through getsockname and the CU-UP
+                # would have no downlink endpoint.
+                "ext_addr": "auto",
+            }
+        ]
+    }
+    config["e2"] = _e2_block("enable_du_e2", e2term_addr, e2term_port)
+    config["log"] = {"filename": "/var/log/ocudu/du.log", "all_level": "warning"}
+
+    # Metrics and PCAPs are per-function in OCUDU: the DU has no NGAP and no
+    # CU layers, so the monolithic block's keys for them would describe
+    # something this process does not have.
+    metrics = config.get("metrics") or {}
+    for key in ("layers", "periodicity"):
+        metrics.pop(key, None)
+    if metrics:
+        config["metrics"] = metrics
+    else:
+        config.pop("metrics", None)
+    pcap = config.get("pcap") or {}
+    for key in [name for name in pcap if name.startswith("ngap_")]:
+        pcap.pop(key)
+    if pcap.get("mac_filename"):
+        pcap["mac_filename"] = "/var/log/ocudu/du_mac.pcap"
+    if pcap:
+        config["pcap"] = pcap
+
+    # Radio identity and hardware, from the entry rather than from the chart.
+    cell = config.get("cell_cfg") or {}
+    cell["pci"] = radio.pci
+    cell["plmn"] = radio.plmn.digits
+    cell["tac"] = radio.tac
+    if cell.get("slicing"):
+        served = [
+            entry
+            for entry in cell["slicing"]
+            if isinstance(entry, dict) and entry.get("sst") in radio.slices
+        ]
+        if served:
+            cell["slicing"] = served
+        else:
+            cell.pop("slicing")
+    config["cell_cfg"] = cell
+
+    hal = config.get("hal") or {}
+    hal["eal_args"] = _eal_args(radio.vf_pci or "")
+    config["hal"] = hal
+
+    for ofh_cell in (config.get("ru_ofh") or {}).get("cells") or []:
+        if not isinstance(ofh_cell, dict):
+            continue
+        ofh_cell["network_interface"] = radio.vf_pci
+        if radio.ru_mac:
+            ofh_cell["ru_mac_addr"] = radio.ru_mac
+
+    # The DU is the one function whose peer is named by the *other* half of F1:
+    # it needs the CU-UP's F1-U endpoint for uplink GTP-U.  The chart's Service
+    # maps 2152 -> the CU-UP's bind port, so the peer port stays the GTP-U
+    # default and only the address is stated.
+    return config
+
+
+def _e2_block(
+    enable_key: str, addr: str | None, port: str | None
+) -> dict[str, Any]:
+    """The E2 agent of one function.
+
+    Every split function is its own E2 node at the RIC (gNB-DU, gNB-CU-CP,
+    gNB-CU-UP), so each needs the block -- unlike the monolithic gNB, where one
+    block enables three agents inside one process.
+    """
+    chart_e2 = ((_chart_values().get("config") or {}).get("gnb-config.yml") or "")
+    fallback_addr, fallback_port = "127.0.0.1", "36421"
+    parsed = yaml.safe_load(chart_e2) if chart_e2 else None
+    if isinstance(parsed, dict) and isinstance(parsed.get("e2"), dict):
+        fallback_addr = parsed["e2"].get("addr", fallback_addr)
+        fallback_port = str(parsed["e2"].get("port", fallback_port))
+    return {
+        enable_key: True,
+        "addrs": [addr or fallback_addr],
+        "port": int(port or fallback_port),
+        "bind_addrs": ["0.0.0.0"],
+        "e2sm_kpm_enabled": True,
+        "e2sm_rc_enabled": False,
+        "e2sm_ccc_enabled": True,
+    }
+
+
+# --------------------------------------------------------------------------- //
+# helpers
+# --------------------------------------------------------------------------- //
+
+
+def _dump(config: dict[str, Any]) -> str:
+    """Render one config file.  Ordered, block style, no anchors."""
+    return yaml.safe_dump(config, sort_keys=False, default_flow_style=False)
+
+
+def _node_for(gnb: Any, role: str) -> str:
+    return {
+        "cu_cp": gnb.cu_cp_node,
+        "cu_up": gnb.cu_up_node,
+        "du": gnb.node,
+    }[role] or gnb.node
+
+
+def _log_path(pair: PairPlan, entry: Component) -> str:
+    """One directory per function, so three logs never share a file."""
+    gnb = pair.pair.gnb
+    if pair.ordinal == 1 and entry.role == "du":
+        # Keep the first radio's DU log where the existing tooling looks for a
+        # single-gNB log.
+        return HOST_LOG_PATH
+    return f"{HOST_LOG_PATH}/{gnb.id}-{entry.slug}"
+
+
+def _image(gnb: Any, entry: Component) -> dict[str, str]:
+    """Image repository + tag for one function.
+
+    A split deployment pulls three different images at three different tags, and
+    the charts' ``appVersion`` ("26.04") is a release train, not a published
+    tag.  ``gnbs[].images`` pins them; the default is the OCUDU build this
+    testbed last validated, which ``validate`` warns about when used.
+    """
+    reference = (gnb.images or {}).get(entry.role)
+    if reference:
+        repository, _, tag = reference.rpartition(":")
+        if not repository or not tag:
+            raise RenderError(
+                f"gnbs[{gnb.id}].images.{entry.role}: {reference!r} needs an "
+                f"explicit tag (registry/repository:tag)"
+            )
+        return {"repository": repository, "tag": tag}
+    return {
+        "repository": f"{UPSTREAM_REGISTRY}/{entry.image}",
+        "tag": DEFAULT_SPLIT_TAG,
+    }
+
+
+def _n3_address(pair: PairPlan) -> str:
+    if pair.uses_transport_n3:
+        return _addr_only(pair.gnb_access_n3_ip)
+    return _addr_only(pair.gnb_direct_n3_ip)
+
+
+def n3_address(pair: PairPlan) -> str:
+    """The address the CU-UP advertises as its N3 endpoint (downlink from UPF)."""
+    return _n3_address(pair)

@@ -19,7 +19,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import addressing, config, preflight, status
+from . import addressing, config, o1 as o1_mod, preflight, status
 from .errors import ConfigError, RenderError, StepError
 from .images import ensure_images
 from .render import render_all, write
@@ -106,6 +106,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="print one xApp descriptor with the registry and platform endpoints patched",
     )
     p_desc.add_argument("xapp", help="xApp id as written in the config (e.g. kpm, ccc)")
+
+    # O1: register the OCUDU gNB functions with the SMO's call-home server, so
+    # they may connect without being refused as "unlisted devices".  `apply`
+    # runs `register` as a step; the command exists on its own so the result can
+    # be inspected (`status`) without re-applying anything.
+    p_o1 = sub.add_parser("o1", help="register the gNB functions with the SMO (O1)")
+    p_o1.add_argument(
+        "action",
+        choices=("register", "status", "deregister"),
+        nargs="?",
+        default="register",
+        help="register (default) | status | deregister",
+    )
+    p_o1.add_argument(
+        "--dry-run", action="store_true", help="print what would change"
+    )
     return parser
 
 
@@ -148,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "descriptor":
             return _descriptor(plan, sh, args.xapp)
+        if args.command == "o1":
+            return _o1(plan, sh, args)
     except (ConfigError, RenderError, StepError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -180,6 +198,14 @@ def _validate(plan) -> int:
             print(
                 f"      {gnb.kind.value} / {gnb.split.value} / "
                 f"{gnb.radio.frontend.value} radio"
+            )
+        # A split gNB runs its functions on three hosts, so name them: the
+        # placement is the point of the mode, and a wrong one is otherwise only
+        # visible in the rendered values.
+        if gnb.is_split:
+            print(
+                f"      placement: CU-CP {gnb.cu_cp_node} / CU-UP {gnb.cu_up_node} "
+                f"/ DU {gnb.du_node}"
             )
         # Where each plane enters the emulated network (or that it does not).
         print(
@@ -261,6 +287,30 @@ def _render(plan, sh: Runner, outdir: Path) -> int:
     print(f"rendered {len(written)} file(s) under {outdir}")
     for path in written:
         print(f"  {path.relative_to(outdir)}")
+    return 0
+
+
+def _o1(plan, sh: Runner, args) -> int:
+    """Register / inspect / remove the gNB functions' O1 authorisations.
+
+    `apply` runs the `register` action as a step; this exists on its own so the
+    result can be checked (`status`) or removed (`deregister`) without touching
+    anything else on the testbed.
+    """
+    if not plan.testbed.o1.enabled:
+        print(
+            "error: O1 is not enabled in this config — add an `o1:` section with "
+            "`enabled: true`",
+            file=sys.stderr,
+        )
+        return 2
+    target = o1_mod.target_for(plan.testbed)
+    if args.action == "status":
+        return o1_mod.status(plan, sh, target)
+    if args.action == "deregister":
+        o1_mod.deregister(plan, sh, target)
+        return 0
+    o1_mod.register(plan, sh, target)
     return 0
 
 

@@ -116,6 +116,17 @@ _CCC_GATE = _argument_pattern("cccGate")
 #: carry a permanent red row (and an acting loop must not restart a Deployment
 #: the ACM never created).
 _RAPP_GATE = _argument_pattern("rappGate")
+#: The OCUDU gNB gate.  ON whenever the scenario deploys a real gNB.  Its width
+#: is data: `gnbFunctions` names one function for a monolithic gNB and three for
+#: a CU/DU split, so the loop runs one gate per function (see
+#: `verify-gnb-function.sh`).  "Real" excludes a simulated gNB, whose health is
+#: observed through the core's counters instead.
+_GNB_GATE = _argument_pattern("gnbGate")
+
+#: The functions each gNB gate must judge, as `["<deploy>:<role>", ...]`.  One
+#: list for the whole scenario, so the final assertion in `assert-healthy` sees
+#: the same rows the per-stack chain ran.
+_GNB_ASSERTIONS = _argument_pattern("gnbAssertions")
 #: The per-run ceiling, present in BOTH files (the template's spec and the
 #: CronWorkflow's workflowSpec).  It is duplicated by design -- the cron copy is
 #: the one visible on a real Workflow object -- so both are patched together.
@@ -217,6 +228,39 @@ def render_workflow_template(plan: AddressPlan) -> str:
             f"gated on a Deployment the ACM never created."
         )
 
+    gnb_gate = "true" if render_instances(plan)["gnbGate"] else "false"
+
+    def _replace_gnb_gate(match: re.Match[str]) -> str:
+        return f"{match.group('lead')}- name: gnbGate\n{match.group('ind')}value: \"{gnb_gate}\""
+
+    rendered, gnb_gate_count = _GNB_GATE.subn(_replace_gnb_gate, rendered)
+    if gnb_gate_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: gnbGate` argument to fill "
+            f"in, found {gnb_gate_count}. Leaving the manifest's literal would "
+            f"gate a scenario that deploys no real gNB, or skip one that does."
+        )
+
+    gnb_assertions = json.dumps(
+        render_instances(plan)["gnbAssertions"], separators=(",", ":")
+    )
+
+    def _replace_gnb_assertions(match: re.Match[str]) -> str:
+        return (
+            f"{match.group('lead')}- name: gnbAssertions\n"
+            f"{match.group('ind')}value: '{gnb_assertions}'"
+        )
+
+    rendered, gnb_assertions_count = _GNB_ASSERTIONS.subn(
+        _replace_gnb_assertions, rendered
+    )
+    if gnb_assertions_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: gnbAssertions` argument to "
+            f"fill in, found {gnb_assertions_count}. The final assertion reads "
+            f"the gNB rows from it."
+        )
+
     try:
         parsed = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:  # pragma: no cover - defensive
@@ -248,6 +292,15 @@ def render_workflow_template(plan: AddressPlan) -> str:
         raise RenderError(
             f"{path}: rendered rappGate is {parameters['rappGate']!r}, "
             f"expected {rapp_gate!r}"
+        )
+    if parameters["gnbGate"] != gnb_gate:
+        raise RenderError(
+            f"{path}: rendered gnbGate is {parameters['gnbGate']!r}, "
+            f"expected {gnb_gate!r}"
+        )
+    if json.loads(parameters["gnbAssertions"]) != render_instances(plan)["gnbAssertions"]:
+        raise RenderError(
+            f"{path}: the rendered `gnbAssertions` value did not round-trip"
         )
     return _apply_deadline(rendered, path, plan)
 
@@ -329,6 +382,28 @@ def render_cronworkflow(plan: AddressPlan) -> str:
     return _apply_deadline(rendered, path, plan)
 
 
+def _gnb_functions(gnb: Any, pair_by_id: dict[str, Any]) -> list[str]:
+    """``<deploy>:<role>`` for each gate the loop must run for this gNB.
+
+    The count is data, not a mode: a monolithic gNB is ONE function and a CU/DU
+    split is three, and both are judged by ``verify-gnb-function.sh`` — which
+    reads the deployment and the role from ``GNB_FUNCTION`` and therefore knows
+    which planes belong to the thing it is looking at.
+
+    Roles come from ``render.split`` so that the function naming (and the
+    container and log path each role implies) exists in exactly one place.
+    """
+    if not gnb.is_split:
+        return [f"{gnb_profile_for(gnb.kind).deploy}:monolithic"]
+
+    from .split import components as split_components
+
+    pair = pair_by_id.get(gnb.id)
+    if pair is None:  # pragma: no cover - the plan always carries its pairs
+        raise RenderError(f"{gnb.id}: no addressing pair, cannot name its functions")
+    return [f"{entry.name}:{entry.role}" for entry in split_components(pair)]
+
+
 def render_instances(plan: AddressPlan) -> dict[str, Any]:
     """The catalog of cores and gNBs the ops loop must check."""
     from .ueransim import releases as ueransim_releases
@@ -357,13 +432,22 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
             # The gate script targets this Deployment, so it has to follow the
             # implementation the config selects -- an "ocudu-gnb" here would
             # point every check at the wrong object once another kind is used.
-            # A simulated gNB has no gate yet (see `stacks`), so it names none.
+            # A simulated gNB and a split gNB have no gate yet (see `stacks`),
+            # so they name none.
             "gnbDeploy": (
-                None if gnb.simulated else gnb_profile_for(gnb.kind).deploy
+                None
+                if gnb.simulated or gnb.is_split
+                else gnb_profile_for(gnb.kind).deploy
             ),
+            #: ``monolithic`` runs as one Deployment; ``cu-du`` as three.
+            "split": gnb.split.value,
         }
         for gnb in testbed.gnbs
     ]
+    #: Real radios: everything the ops loop is expected to judge itself.
+    real_gnbs = [gnb for gnb in testbed.gnbs if not gnb.simulated]
+    #: The addressing plan of each gNB, needed to name the split functions.
+    pair_by_id = {pair.pair.gnb.id: pair for pair in plan.pairs}
     return {
         "transport": (
             {"namespace": testbed.transport.namespace}
@@ -381,16 +465,32 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
         # UERANSIM StatefulSet satisfies neither -- including it would make the
         # loop report a permanent failure for a healthy fleet.  Their health is
         # observed through the core's own counters (gNB-UEs, PDU sessions).
+        #
+        # A SPLIT gNB joins `stacks` like any other radio: since the gate is
+        # per FUNCTION (see `gnbFunctions`), three Deployments with three logs
+        # are exactly what it expects, and `gnbDeploy: None` says there is no
+        # single Deployment to name.  A simulated gNB still stays out -- its
+        # health is observed through the core's own counters.
         "stacks": [
             {
                 "id": gnb.id,
                 "nsCore": testbed.core(gnb.core).namespace,
                 "nsRan": gnb.namespace,
-                "gnbDeploy": gnb_profile_for(gnb.kind).deploy,
+                "gnbDeploy": (
+                    None if gnb.is_split else gnb_profile_for(gnb.kind).deploy
+                ),
                 "amfDeploy": CORE_AMF,
+                # One `<deploy>:<role>` per gate the loop must run for this
+                # radio: a single entry for a monolithic gNB, three for a split.
+                "gnbFunctions": _gnb_functions(gnb, pair_by_id),
             }
-            for gnb in testbed.gnbs
-            if not gnb.simulated
+            for gnb in real_gnbs
+        ],
+        # What the `gnbGate` parameter must be, and what `assert-healthy`
+        # re-checks: the same rule and the same list, derived once.
+        "gnbGate": bool(real_gnbs),
+        "gnbAssertions": [
+            function for gnb in real_gnbs for function in _gnb_functions(gnb, pair_by_id)
         ],
         # The simulated RAN, in the shape `verify-ueransim.sh` reads: one entry
         # per UERANSIM release (the unit the chart deploys), each naming its

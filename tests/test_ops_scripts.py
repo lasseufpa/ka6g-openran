@@ -74,3 +74,27 @@ def test_the_gate_still_consults_the_helper() -> None:
     assert 'xapp_too_young "$started" "$XAPP_HEALTH_MIN_AGE"' in gate
     # ... and it must answer a verdict that no remediation acts on.
     assert 'echo "$V_SKIPPED"' in gate
+
+
+CCC = REPO / "ops" / "scripts" / "verify-ccc-xapp.sh"
+
+
+def test_the_ccc_ack_witness_points_at_the_controlled_function() -> None:
+    """The ACK witness must read the log of the function that owns the node.
+
+    On a split gNB the monolithic release does not exist, so the default
+    ($GNB_DEPLOY=ocudu-gnb) found no pod, the witness was unreadable, and the
+    gate reported gate:ccc-ack although the RAN had acknowledged — which cost
+    every split pass a second full assertion attempt (measured 2026-12-01).
+    """
+    body = CCC.read_text(encoding="utf-8")
+    # The mapping is driven by the node prefix the xApp controls.
+    assert "gnbd_*)" in body and "ocudu-du" in body
+    assert "gnbc_*)" in body and "ocudu-cu-up" in body
+    assert "gnb_*)" in body and "ocudu-cu-cp" in body
+    # A monolithic release matches none of those names, so the defaults survive.
+    assert "[ -n \"$deploy\" ] || return 0" in body
+    # ... and it must actually be called before the witness reads the log.
+    witness = body.index("ccc_witness_point_at_target\n        if gnb_ack=")
+    assert witness > 0
+    assert "GNB_LOG_FILE=\"$log\"" in body

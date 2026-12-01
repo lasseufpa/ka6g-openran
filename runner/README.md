@@ -67,7 +67,7 @@ Only what is genuinely site specific:
 | `transport.namespace` / `.node` | Where it runs |
 | `transport.topology` | **Required when the transport is enabled.** The topology document the emulated network is built from: a name looked up in `topologies/` (scenario-specific) then the Mininet chart's `files/` (packaged examples), or an absolute path. Its switches are the only valid attachment points; its switches/links/hosts/QoS are kept and the scenario's gateway hosts are added to it |
 | `cores[]` | `id`, `namespace`, `control_node` (AMF/SMF/NRF/… and the N2 macvlan), `upf_node` (the UPF and the N3 macvlan; defaults to `control_node`), and **`attach`** — where each half joins the emulated fabric (`{amf: s5, upf: s6}`, a single switch, or `direct`) |
-| `gnbs[]` | `id`, `namespace`, `node`, **`core`** (the link), `radio`, **`attach`** (where N2/N3 enter the fabric, or `direct`), and the selectors `kind` / `split` / `radio.frontend` (see below) |
+| `gnbs[]` | `id`, `namespace`, `node` (monolithic) **or** `nodes` (split), **`core`** (the link), `radio`, **`attach`** (where N2/N3 enter the fabric, or `direct`), and the selectors `kind` / `split` / `radio.frontend` (see below) |
 | `gnbs[].kind: ueransim` | A **simulated** fleet: `count` gNBs (ids `<id>-1` … `<id>-N`), `ues` (`count` per gNB, `podSize`), optional `traffic`. No radio hardware, no `gnb_id`/`pci`/`frontend` |
 | `xapps` | `[kpm, ccc]` (order is normalised: KPM first) |
 | `rapps` | rApps packaged and deployed through the Non-Rt RIC rAppManager, e.g. `[slicing]`. Empty by default (below) |
@@ -175,7 +175,7 @@ the current deployment:
 | selector | values | what it decides |
 | --- | --- | --- |
 | `kind` | `ocudu`, `oai` | the gNB **software**: chart, image, config-file format, Deployment name |
-| `split` | `monolithic`, `cu-du` | where the CU/DU boundary is; `cu-du` needs F1 addressing and a second Deployment |
+| `split` | `monolithic`, `cu-du` | where the CU/DU boundary is: one process, or CU-CP + CU-UP + DU as three pods placed by `nodes:` (below) |
 | `radio.frontend` | `oran`, `usrp` | a 7.2 split to an external O-RU (SR-IOV VF + `ru_mac`) or an SDR on the host |
 | `radio.pf` / `radio.vf_pci` / `radio.sriov_resource` / `radio.ru_mac` | `oran` only, all required | which NIC on the node carries this fronthaul, the VF bound to DPDK, the extended resource it is exposed as, and the MAC presented to the O-RU |
 
@@ -189,8 +189,9 @@ and warns when two of them share a PF (legal — one VF each — but worth sayin
 > still read for a node that hosts a single gNB, with a warning; naming the
 > value in both places is an error.
 
-Only `ocudu` + `monolithic` + `oran` is implemented. The others are **recognised
-but refused**, with a message naming what this runner deploys:
+Only `ocudu` + `oran` is implemented, in both splits (`monolithic` and
+`cu-du`). The others are **recognised but refused**, with a message naming what
+this runner deploys:
 
 ```
 gnbs[0].kind: 'oai' is recognised but not implemented yet; this runner can deploy: ocudu
@@ -208,6 +209,66 @@ hardcoding `ocudu-gnb`. A new implementation is therefore: a renderer, a
 profile entry, and the value added to the `SUPPORTED_*` tuples in
 `runner/config.py`. `validate` prints the three choices per gNB so the plan
 shows what would run.
+
+
+### A split gNB: `split: cu-du`
+
+A split entry deploys the three O-RAN functions as three releases of the
+upstream split charts (`ocudu-cu-cp`, `ocudu-cu-up`, `ocudu-du`), each on the
+node named for it:
+
+```yaml
+gnbs:
+  - id: gnb1
+    namespace: ran
+    core: core1
+    split: cu-du
+    nodes:
+      cu_cp: worker-1     # N2, E1, F1-C
+      cu_up: worker-3     # N3, F1-U  (or `cu: worker-1` for both halves)
+      du: worker-2        # the radio: SR-IOV VF + PTP belong here
+    attach: {n2: s1, n3: s2}
+    radio: {...}
+```
+
+* `nodes:` replaces `node`, and `nodes.du` is required: `radio.*` describes the
+  DU's hardware, so that is the host that must have the VF and the PTP port.
+  Naming both `node` and `nodes` is refused.
+* `images:` optionally pins the three image references (`cu_cp`, `cu_up`,
+  `du`). Each function is published as its own image at its own tag; without
+  this the validated OCUDU build is used.
+* **N2/N3 move with the function that terminates them.** Both stay Multus NADs,
+  but the N2 NAD is built on the CU-CP's node and the N3 NAD on the CU-UP's.
+  F1-C, F1-U and E1 ride the cluster network between the charts' Services, so
+  they need no addresses in the file.
+* **The DU must advertise a real F1-U address.** `post-render-split.py`
+  substitutes the pod IP for `f1u.ext_addr: auto`; without it the DU advertises
+  `0.0.0.0`, the CU-UP drops all downlink, and the cell carries uplink only.
+* **E2 is configured on all three functions** (each is a separate E2 node at the
+  near-RT RIC), and **O1 runs on all three as well**. The CU halves ship no
+  NETCONF server, no O1 adapter and no `values-o1.yaml`, so this is done the same
+  way E2 was added to the monolithic chart: entirely in the post-renderer. It
+  injects the netconf-server + o1-adapter sidecars and the init container that
+  generates the config, mounts the per-function NRM datastore rendered by
+  `runner/render/split.py` (`gnb/<id>/<function>-o1.xml`) and the adapter
+  template overrides from `ran-helm-charts/ocudu-gnb/o1-split/`. `ocudu_helm/`
+  is still untouched. Each function registers as its own node at the netconf
+  server (`gnbc_001_001_<gnbid>_1`, `gnbd_001_001_<gnbid>_1`, …).
+* **F1-C and E1 are headless Services.** An SCTP association dialled through a
+  ClusterIP is DNAT'd to an arbitrary backend, so the DU lost F1-C (`Connection
+  completed` every second, then `refused`) and the CU-UP never completed E1.
+  `post-render-split.py` sets `clusterIP: None` + `publishNotReadyAddresses` on
+  `<release>-cu-cp-f1c` and `<release>-e1`, so both peers dial the CU-CP pod IP.
+* **The CU-CP TAI needs the site TAC.** The O1 adapter hardcodes `tac: 7` for the
+  CU-CP TAI, which the AMF rejects during NG Setup
+  (`misc-unknown_plmn_or_sn_pn`); the injected entrypoint substitutes the TAC
+  passed in `OCUDU_SPLIT_TAC`.
+* The three releases start CU-CP → CU-UP → DU (each waited for), and are removed
+  in the reverse order.
+* The ops loop's gNB gate is not pointed at a split gNB: `verify-gnb.sh` reads
+  one Deployment and one `gnb.log`, and a split gNB has three of each. It stays
+  out of the Argo `stacks` (as a simulated gNB does) instead of reporting a
+  healthy gNB as failed.
 
 
 ### Where each plane enters the emulated network (`attach`)
@@ -457,6 +518,84 @@ simulator that cannot reach E2Term is a secondary symptom of a missing RIC) and
 A finite `--simTime` ends the ns-3 run, the container exits and restarts, which
 reads as `gate:nori-e2` while it settles — use `--simTime=0` for a deployment
 the loop is supposed to check.
+
+## O1 (registering the gNB with the SMO)
+
+`o1:` makes the runner **authorise each deployed OCUDU function in ONAP's SDNC**
+before the loop starts checking, so the call-home session comes up on the first
+attempt instead of failing on every retry.
+
+```yaml
+o1:
+  enabled: true
+  # Everything below is the default; only `enabled` normally needs to be set.
+  namespace: onap                       # where SDNC runs
+  service: sdnc                         # the RESTCONF Service
+  port: 8282
+  credentials_secret: onap-sdnc-odl-creds   # keys: login, password
+  call_home: sdnc-callhome.onap.svc.cluster.local:4334
+  username: root                        # the gNB's NETCONF user
+```
+
+With it on, `runner apply` inserts one `o1` step **after** the radios and before
+the checks, and `destroy` prepends a matching `deregister` (with
+`ignore_failure`, so an unreachable SMO cannot block a teardown).
+
+The registration is **derived from the plan**, not listed by hand: for every
+non-simulated OCUDU gNB it registers one managed element — one for a monolithic
+gNB, three for a CU/DU split (`<id>-cu-cp`, `<id>-cu-up`, `<id>-du`). Rename a
+gNB or add a second one and the allow-list follows, because entries the plan no
+longer names are **deleted** on the next registration. Only ids carrying the
+`ocudu-` prefix are ever removed; anything else in SDNC belongs to another
+user and is left alone. That is what keeps the list from growing forever.
+
+### Per-function SSH host keys
+
+ODL identifies a call-home device **by the public key it presents**, so two
+functions presenting the same key are one device — the loser is dropped with
+`SSH channel unexpected EOF`, which is what happened before this existed. Each
+function therefore gets its own key, and three things hold that identity
+together:
+
+| Where | What |
+| --- | --- |
+| `<deploy>-netconf-hostkey` Secret (namespace of the gNB) | a generated RSA keypair; **created once and never rotated**, because the registration points at it |
+| `runner o1 register` | the base64 body of that key, as `ssh-client-params.host-key` for the device |
+| the chart's call-home script | imports the same key into the sidecar's sysrepo keystore and points the endpoint at it |
+
+The third row is the non-obvious one. The netconf image authenticates its
+call-home endpoint with a **keystore entry**, not with `/etc/ssh`; its own
+script references a baked entry called `genkey`, which is identical on every
+function of every gNB. Mounting a per-function key changes nothing on its own —
+`post-render-split.py` also mounts a replacement `setup_callhome.sh` that
+imports the function's key as `o1-hostkey` and references that. Verified on a
+CU/DU split: all three functions mount as `node=<deploy>/`.
+
+Two constraints come from ODL 5.0.7 itself, and both look like a gNB problem
+from the device side:
+
+* `CallHomeAuthProviderImpl` indexes the allow-list with
+  `AuthorizedKeysDecoder.decodePublicKey(host-key)`, which wants the **base64
+  body** only — an `ssh-rsa AAAA…` line cannot be parsed.
+* that decoder knows only `ssh-rsa`, `ssh-dss` and `ecdsa-sha2-nistp256`. An
+  **ed25519** key can never be authorised, so the Secrets are RSA.
+
+Both failure modes are one log line apart, and neither is obvious:
+`Repeating rejection of unlisted device with id of <ip>` on the SDNC side,
+`SSH_MSG_DISCONNECT: 9:Server key did not validate` on the device side.
+
+### Inspecting it
+
+```console
+runner --config testbed.yaml o1 status     # authorised vs. actually mounted
+runner --config testbed.yaml o1 register --dry-run
+runner --config testbed.yaml o1 deregister
+```
+
+`o1 status` reads SDNC through a `kubectl port-forward` (no NodePort, no
+cluster-wide service change) and prints the difference between *what the SMO was
+told* and *what is mounted*: a device in the first list and not the second is an
+identity or credential problem, not a connectivity one.
 
 ### Host NIC preparation (commercial radio unit)
 
@@ -737,6 +876,36 @@ reconcile (dag)
   `activeDeadlineSeconds`; the CronWorkflow carries its own copy. Keep both in
   sync (already documented in `ops/argo/`).
 
+### What a pass costs (measured 2026-12-01)
+
+The gates are cheap; **step-pod start-up is the whole cost**. One pass starts 13
+pods (7 singleton chains + core + 3 gNB functions + transport + assert), and the
+pinned step node serialises their creation at roughly **40 s per pod**: 8 pods
+took 240–285 s each, 12 took 507 s. A pass therefore lands at ~450–520 s.
+
+Two consequences worth knowing before "optimising" the template:
+
+* **Adding parallelism does not help; removing pods does.** Merging the stack's
+  three checks into one wave made it *slower* (the same 12 pods finished at
+  +507 s versus +401 s in waves of 8/3/1) because a single large burst thrashes
+  containerd. The waves are kept, and the template says why.
+* **The ceiling must stay below the tick.** `argo.deadline_seconds` (960) and
+  `argo.schedule` (`*/20`) are rendered from the site config; a run that outlives
+  its tick does not run late, it makes the next tick be skipped
+  (`concurrencyPolicy: Forbid`).
+
+`assert-healthy` re-checks **only the gates that failed** on a retry, so a
+flapping gate costs one gate's time instead of the whole set. The CCC gate's
+gNB-log witness follows `CCC_TARGET_PREFIX` (`gnbd_` → the DU), because on a
+CU/DU split the monolithic release it used to look for does not exist.
+
+> `kubectl apply` no longer works for these objects: the scripts ConfigMap and
+> the WorkflowTemplate are past the 256 KiB `last-applied-configuration`
+> annotation limit, and the apply was being rejected while `install.sh` carried
+> on — the loop ran a stale template for hours. `install.sh` now replaces them,
+> and after an `ops/` change you should check the LIVE object rather than the
+> command's exit status.
+
 ### What is implemented
 
 `ops/argo/workflowtemplate-ops.yaml` now fans out. The entrypoint is
@@ -750,11 +919,57 @@ ric -> [stack]xN -> influx -> xapp -> ccc -> [assert]xN
 | Template | Multiplicity | Content |
 | --- | --- | --- |
 | `chain-ric` | singleton | check/fix/settle RIC |
-| `reconcile-stack` | per stack | core -> gNB -> transport (check/fix/settle) |
+| `reconcile-stack` | per stack | core -> gNB (via `chain-gnb`) -> transport |
+| `chain-gnb` | per stack, `gnbGate` only | fans out one `gnb-unit` per gNB function |
+| `gnb-unit` | per gNB function | check/fix/settle that one Deployment |
 | `chain-influx` | singleton | check/fix/settle InfluxDB |
 | `chain-xapp` | singleton | check/fix/settle KPM |
 | `chain-ccc` | singleton | check/fix/settle CCC |
 | `assert-stack` | per stack | the decider, once per stack |
+
+### The gNB gate: one per function
+
+`stacks[i].gnbFunctions` is a generated list of `"<deploy>:<role>"`, and
+`chain-gnb` fans out over it. The count is data, not a mode:
+
+| shape | list | gates |
+| --- | --- | --- |
+| `split: monolithic` | `["ocudu-gnb:monolithic"]` | 1 |
+| `split: cu-du` | `["<gnb>-cu-cp:cu_cp", "<gnb>-cu-up:cu_up", "<gnb>-du:du"]` | 3 |
+
+All of them run `verify-gnb-function.sh`, which reads the deployment and the role
+from `GNB_FUNCTION` and judges **the planes that function initiates** plus its own
+E2 agent:
+
+| role | judged | evidence only |
+| --- | --- | --- |
+| `monolithic` | N2 (38412), E2 (36422) | — |
+| `cu_cp` | N2, E2 | E1 38462, F1-C 38472 (listeners) |
+| `cu_up` | E1 38462, E2 | — |
+| `du` | F1-C 38472, E2 | — |
+
+The listener column is the important half: when the DU cannot reach the CU-CP both
+ends see a dead F1-C, but only the DU can fix it by reconnecting. A verdict on the
+CU-CP would restart it and drop N2 for the whole cell.
+
+Liveness comes from the kernel (`/proc/net/sctp/assocs`, with `ss` when the image
+has it — the CU images do not), because the OCUDU log grows without bound and a
+disconnect ten minutes ago leaves no trace in a bounded read.
+
+`assert-healthy` re-runs the same list from the generated `gnbAssertions`
+parameter, so the summary shows one row per function (`gnb cu_cp`, `gnb cu_up`,
+`gnb du`) instead of a single `gnb` line that cannot say which one is broken.
+
+`chain-gnb` exists as its own template because Argo resolves a step's
+`steps.<name>.outputs.parameters.*` references **before** evaluating that step's
+`when`: with the gNB steps inline in `reconcile-stack`, a disabled `gnbGate` made
+`check` skip, and `fix`/`settle` then referenced an output that never existed —
+the whole stack step failed with *"output is an absent optional"*. `chain-ccc` is
+wired the same way (guarded at the entry point) for exactly this reason.
+
+`gnbGate` is ON whenever the scenario deploys a real gNB (a simulated one is
+observed through the core's counters instead), and `stacks` carries every real
+radio — a split gNB no longer has to stay out of it.
 
 `gate`, `wait`, `wait-short`, `remediate` and `assert-healthy` gained optional
 `nsCore`/`nsRan` inputs (defaults `core`/`ran`), exported to the scripts as

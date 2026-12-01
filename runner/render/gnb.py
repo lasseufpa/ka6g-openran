@@ -176,7 +176,7 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
     gnb_profile = profile(gnb.kind)
 
     if pair.uses_transport_n2:
-        n2 = _nad(
+        n2 = nad(
             name=gnb_profile.nad_n2,
             namespace=gnb.namespace,
             master=master,
@@ -188,7 +188,7 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
         )
     else:
         # Direct: the gNB sits on the core's own subnet, no gateway.
-        n2 = _nad(
+        n2 = nad(
             name=gnb_profile.nad_n2,
             namespace=gnb.namespace,
             master=master,
@@ -196,7 +196,7 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
         )
 
     if pair.uses_transport_n3:
-        n3 = _nad(
+        n3 = nad(
             name=gnb_profile.nad_n3,
             namespace=gnb.namespace,
             master=master,
@@ -204,7 +204,7 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
             routes=[{"dst": pair.n3_block, "gw": pair.gnb_access_n3_gw}],
         )
     else:
-        n3 = _nad(
+        n3 = nad(
             name=gnb_profile.nad_n3,
             namespace=gnb.namespace,
             master=master,
@@ -219,7 +219,7 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
 # --------------------------------------------------------------------------- //
 
 
-def _nad(
+def nad(
     *,
     name: str,
     namespace: str,
@@ -227,6 +227,12 @@ def _nad(
     address: str,
     routes: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
+    """One static-IP macvlan NetworkAttachmentDefinition.
+
+    Shared with the split renderer: the N2/N3 planes are the same object whether
+    one pod attaches both or two pods attach one each -- only ``master`` (the
+    CNI interface of the node that will own it) and the addresses differ.
+    """
     ipam: dict[str, Any] = {
         "type": "static",
         "addresses": [{"address": address}],
@@ -263,12 +269,27 @@ def _networks_annotation(namespace: str) -> str:
     against the hand-maintained one -- an empty diff is the cheapest possible
     regression check.
     """
-    return (
-        "[\n"
-        f'  {{"name": "{NAD_N2}", "namespace": "{namespace}", "interface": "n2"}},\n'
-        f'  {{"name": "{NAD_N3}", "namespace": "{namespace}", "interface": "n3"}}\n'
-        "]"
-    )
+    return networks_annotation(namespace)
+
+
+def networks_annotation(
+    namespace: str, planes: tuple[str, ...] = ("n2", "n3")
+) -> str:
+    """Multus annotation for the subset of planes one pod attaches.
+
+    A split gNB terminates N2 on the CU-CP and N3 on the CU-UP, so each of those
+    pods attaches exactly one NAD; the DU attaches neither.  Building the
+    annotation from a list keeps that a parameter instead of three copies of the
+    same JSON with different lines removed.
+    """
+    gnb_profile = PROFILES[GnbKind.OCUDU]
+    entries = [
+        f'  {{"name": "'
+        f'{gnb_profile.nad_n2 if plane == "n2" else gnb_profile.nad_n3}", '
+        f'"namespace": "{namespace}", "interface": "{plane}"}}'
+        for plane in planes
+    ]
+    return "[\n" + ",\n".join(entries) + "\n]"
 
 
 def _eal_args(pci: str) -> str:

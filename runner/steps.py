@@ -33,6 +33,7 @@ from .errors import ConfigError, StepError
 from .preflight import E2TERM_PORT
 from .render import nic, ptp
 from .render import rapps as rapps_render
+from .render import split as split_render
 from .render.gnb import profile as gnb_profile_for
 from .sh import Runner
 
@@ -224,6 +225,10 @@ def build_deploy(
     testbed = plan.testbed
     steps: list[Step] = []
     warnings: list[str] = []
+    # The gNB dials the SMO; where that is belongs to the config, so the
+    # post-renderer is told rather than keeping its own default.  None leaves
+    # the post-renderer's default alone (an O1-less bring-up).
+    call_home = testbed.o1.call_home if testbed.o1.enabled else None
 
     if (
         testbed.argo_enabled
@@ -258,9 +263,40 @@ def build_deploy(
     for pair in plan.pairs:
         if pair.pair.gnb.simulated:
             continue  # deployed by its UERANSIM release, not as a gNB release
+        if pair.pair.gnb.is_split:
+            # The three split images come straight from the upstream registry
+            # (the cluster pulls it anonymously), so the `images` step has
+            # nothing to build -- but the tag has to exist, which is why the
+            # default is a dated one and not the chart's appVersion.
+            if not pair.pair.gnb.images:
+                warnings.append(
+                    f"gNB {pair.pair.gnb.id} is split and pins no images: using "
+                    f"{split_render.UPSTREAM_REGISTRY} at "
+                    f"{split_render.DEFAULT_SPLIT_TAG}"
+                )
+            steps.append(
+                _split_gnb_step(
+                    pair,
+                    outdir,
+                    e2term_addr=e2term_addr,
+                    e2term_port=e2term_port,
+                    call_home=call_home,
+                )
+            )
+            continue
         steps.append(
-            _gnb_step(pair, outdir, e2term_addr=e2term_addr, e2term_port=e2term_port)
+            _gnb_step(
+                pair,
+                outdir,
+                e2term_addr=e2term_addr,
+                e2term_port=e2term_port,
+                call_home=call_home,
+            )
         )
+    # O1 comes after the radios: it needs their NETCONF servers to exist (the
+    # host-key Secrets are created here) and the auth Secret the gNB step writes.
+    if testbed.o1.enabled:
+        steps.append(_o1_step(plan))
     if testbed.nori.enabled:
         steps.append(
             _nori_step(
@@ -444,10 +480,43 @@ def build_destroy(
             )
         )
 
+    # Remove this scenario's O1 authorisations before the radios go away: after
+    # the uninstall there is nothing left to identify them by, and a leftover
+    # entry would authorise a device that no longer exists.
+    if testbed.o1.enabled:
+        config_path = (
+            testbed.source or Path("testbed.yaml")
+        ).expanduser().resolve()
+        steps.append(
+            Step(
+                name="o1",
+                title="O1: remove the gNB authorisations from the SMO",
+                commands=(
+                    Command(
+                        argv=(
+                            sys.executable,
+                            "-m",
+                            "runner",
+                            "--config",
+                            str(config_path),
+                            "o1",
+                            "deregister",
+                        ),
+                        cwd=REPO,
+                        ignore_failure=True,
+                        note="only entries this runner owns are deleted",
+                    ),
+                ),
+            )
+        )
+
     for pair in reversed(plan.pairs):
         if pair.pair.gnb.simulated:
             continue
         gnb_ns = pair.pair.gnb.namespace
+        if pair.pair.gnb.is_split:
+            steps.append(_split_gnb_teardown(pair))
+            continue
         gnb_profile = gnb_profile_for(pair.pair.gnb.kind)
         steps.append(
             Step(
@@ -910,7 +979,12 @@ def _ptp_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
 
 
 def _gnb_step(
-    pair, outdir: Path, *, e2term_addr: str | None, e2term_port: str = E2TERM_PORT
+    pair,
+    outdir: Path,
+    *,
+    e2term_addr: str | None,
+    e2term_port: str = E2TERM_PORT,
+    call_home: str | None = None,
 ) -> Step:
     gnb = pair.pair.gnb
     values = outdir / "gnb" / gnb.id / "values.yaml"
@@ -925,6 +999,8 @@ def _gnb_step(
         # The post-renderer injects the E2 block; the port is the RIC Service's
         # SCTP port, which a reinstall can move.
         env["OCUDU_O1_E2_PORT"] = e2term_port
+    if call_home:
+        env["OCUDU_O1_CALLHOME"] = call_home
 
     return Step(
         name=f"gnb-{gnb.id}",
@@ -986,6 +1062,190 @@ def _gnb_step(
                     "deployment/ocudu-gnb",
                 ),
             ),
+        ),
+    )
+
+
+def _o1_step(plan: AddressPlan) -> Step:
+    """Authorise the deployed gNB functions in the SMO (O1 call home).
+
+    Runs after the radios: it reads the NETCONF password the gNB step stored and
+    creates one host key per function, then registers each with SDNC.
+    Re-running is a no-op — an existing key is never rotated, because the SMO is
+    already authorised against it.
+    """
+    config_path = (plan.testbed.source or Path("testbed.yaml")).expanduser().resolve()
+    return Step(
+        name="o1",
+        title=(
+            "O1: authorise the gNB functions in the SMO "
+            f"({plan.testbed.o1.namespace}/{plan.testbed.o1.service})"
+        ),
+        commands=(
+            Command(
+                argv=(
+                    sys.executable,
+                    "-m",
+                    "runner",
+                    "--config",
+                    str(config_path),
+                    "o1",
+                    "register",
+                ),
+                cwd=REPO,
+                note=(
+                    "one host key per function (kept in a Secret) + one "
+                    "allow-list entry each; stale entries are removed"
+                ),
+            ),
+        ),
+    )
+
+
+def _split_gnb_step(
+    pair,
+    outdir: Path,
+    *,
+    e2term_addr: str | None,
+    e2term_port: str = E2TERM_PORT,
+    call_home: str | None = None,
+) -> Step:
+    """One gNB, three releases, started in dependency order.
+
+    The order is not cosmetic: the DU dials the CU-CP's F1-C endpoint at
+    start-up, the CU-UP dials the CU-CP's E1 endpoint, and the DU sends uplink
+    F1-U to the CU-UP.  Starting them the other way round leaves every function
+    retrying a peer that is not listening yet, and the DU ends up with no cell.
+    Each release is waited for before the next is installed, so the first
+    failure is the one reported.
+    """
+    gnb = pair.pair.gnb
+    base = outdir / "gnb" / gnb.id
+    commands: list[Command] = [
+        Command(
+            argv=("kubectl", "apply", "-f", str(base / "nads.yaml")),
+            note="NADs must exist before the pods: the CNI never retries",
+        ),
+        # One Secret for all three functions: each netconf-server sidecar
+        # authenticates root with it, and the O1 adapter passes the same value to
+        # its NETCONF client.  Created once, never rotated.
+        Command(
+            argv=(
+                "kubectl",
+                "-n",
+                gnb.namespace,
+                "create",
+                "secret",
+                "generic",
+                GNB_SECRET,
+                f"--from-literal=password={secrets.token_urlsafe(32)}",
+            ),
+            ignore_failure=True,
+            secret=True,
+            note="ignored when the Secret already exists (it is never rotated)",
+        ),
+    ]
+    for entry in split_render.components(pair):
+        env: dict[str, str] = {
+            # O1 for every function: the post-renderer injects the adapter, the
+            # netconf server and this function's datastore.
+            "OCUDU_O1_PROFILE": entry.profile,
+            "OCUDU_O1_XML": str(base / entry.o1_path),
+        }
+        if e2term_addr:
+            env["OCUDU_O1_E2_ADDR"] = e2term_addr
+            env["OCUDU_O1_E2_PORT"] = str(e2term_port)
+        if call_home:
+            env["OCUDU_O1_CALLHOME"] = call_home
+        if entry.role == "cu_up":
+            # The N3 address the UPF must be able to send downlink to.
+            env["OCUDU_N3_IP"] = split_render.n3_address(pair)
+        if entry.role == "cu_cp":
+            # The O1 adapter hardcodes TAC 7 in the CU-CP TAI; the AMF rejects
+            # an NG Setup for a TAC it does not serve.
+            env["OCUDU_SPLIT_TAC"] = str(gnb.radio.tac)
+        commands.append(
+            Command(
+                argv=(
+                    "helm",
+                    "upgrade",
+                    "--install",
+                    entry.name,
+                    f"./{GNB_CHART_SUBDIR}/{entry.chart}",
+                    "-n",
+                    gnb.namespace,
+                    # The rendered file carries the whole config: unlike the
+                    # monolithic wrapper there is no hand-maintained base layer
+                    # for a split gNB, so this is the only values file.
+                    "-f",
+                    str(base / entry.values_path),
+                    # Adds the O1 sidecars/objects for this function, fixes the
+                    # `auto` addresses and removes the CU entrypoints' pod-IP
+                    # injection, see ran-helm-charts/ocudu-gnb/post-render-split.py.
+                    "--post-renderer",
+                    "./post-render-split.py",
+                ),
+                cwd=GNB_DIR,
+                env=env,
+                note=f"{entry.role}: {entry.profile} profile, O1 + E2, F1/E1 from the rendered datastore",
+            )
+        )
+        commands.append(
+            Command(
+                argv=(
+                    "kubectl",
+                    "-n",
+                    gnb.namespace,
+                    "rollout",
+                    "status",
+                    f"deployment/{entry.deploy}",
+                    f"--timeout={HELM_TIMEOUT}",
+                ),
+                note="the next function dials this one, so it has to be up first",
+            )
+        )
+    return Step(
+        name=f"gnb-{gnb.id}",
+        title=(
+            f"gNB {gnb.id}: NADs + split OCUDU (CU-CP@{gnb.cu_cp_node}, "
+            f"CU-UP@{gnb.cu_up_node}, DU@{gnb.du_node}) in {gnb.namespace} "
+            f"(core {pair.pair.core.id})"
+        ),
+        commands=tuple(commands),
+    )
+
+
+def _split_gnb_teardown(pair) -> Step:
+    """Uninstall the three releases in reverse start order, then the NADs."""
+    gnb = pair.pair.gnb
+    releases = [entry.name for entry in reversed(split_render.components(pair))]
+    return Step(
+        name=f"gnb-{gnb.id}",
+        title=f"gNB {gnb.id}: uninstall the split CU/DU releases + delete NADs",
+        commands=tuple(
+            [
+                Command(
+                    argv=("helm", "uninstall", release, "-n", gnb.namespace),
+                    ignore_failure=True,
+                )
+                for release in releases
+            ]
+            + [
+                Command(
+                    argv=(
+                        "kubectl",
+                        "-n",
+                        gnb.namespace,
+                        "delete",
+                        "network-attachment-definitions",
+                        "ocudu-gnb-n2",
+                        "ocudu-gnb-n3",
+                        "--ignore-not-found",
+                    ),
+                    ignore_failure=True,
+                    note="NAD cleanup: a stale NAD makes a later pod attach to an old IP",
+                )
+            ]
         ),
     )
 

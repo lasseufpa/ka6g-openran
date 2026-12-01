@@ -40,7 +40,19 @@ def render_all(
     core are both `ueransim-<core>` and their values must be kept apart by
     namespace (see `ueransim.Release.values_path`).
     """
-    from . import argo, core, gnb, mininet, nic, nori, ptp, rapps, ueransim, xapps
+    from . import (
+        argo,
+        core,
+        gnb,
+        mininet,
+        nic,
+        nori,
+        ptp,
+        rapps,
+        split,
+        ueransim,
+        xapps,
+    )
 
     testbed = plan.testbed
     out: dict[str, Any] = {}
@@ -57,6 +69,18 @@ def render_all(
         if pair.pair.gnb.simulated:
             # A simulator is one entry of a UERANSIM release, rendered below: it
             # has no OCUDU values and no NADs of its own (the chart creates them).
+            continue
+        if pair.pair.gnb.is_split:
+            # Three Deployments instead of one, so the artifact tree is per
+            # FUNCTION (`cu-cp-values.yaml`, ...) and not a single values.yaml.
+            out.update(
+                split.artifacts(
+                    plan,
+                    pair,
+                    e2term_addr=e2term_addr,
+                    e2term_port=e2term_port,
+                )
+            )
             continue
         out[f"gnb/{pair.pair.gnb.id}/values.yaml"] = gnb.render(
             plan, pair, e2term_addr=e2term_addr, e2term_port=e2term_port

@@ -391,8 +391,10 @@ class GnbSplit(StrEnum):
     """Where the CU/DU boundary sits.
 
     ``monolithic`` runs CU and DU in one process, which is what the testbed
-    does today.  ``cu-du`` separates them: that introduces an F1 interface (its
-    own addressing) and a second Deployment per cell.
+    does today.  ``cu-du`` separates them into the three O-RAN functions the
+    upstream charts implement -- CU-CP, CU-UP and DU -- which adds two
+    interfaces (F1 between CU and DU, E1 between the two CU halves) and one
+    Deployment per function, each on the node named for it under ``nodes:``.
     """
 
     MONOLITHIC = "monolithic"
@@ -420,8 +422,13 @@ class RadioFrontend(StrEnum):
 #: something the file does not describe, and the first symptom would be a cell
 #: that starts and never carries traffic.
 SUPPORTED_GNB_KINDS: tuple[GnbKind, ...] = (GnbKind.OCUDU, GnbKind.UERANSIM)
-SUPPORTED_GNB_SPLITS: tuple[GnbSplit, ...] = (GnbSplit.MONOLITHIC,)
+SUPPORTED_GNB_SPLITS: tuple[GnbSplit, ...] = (GnbSplit.MONOLITHIC, GnbSplit.CU_DU)
 SUPPORTED_RADIO_FRONTENDS: tuple[RadioFrontend, ...] = (RadioFrontend.ORAN,)
+
+#: The nodes a split gNB places a function on, in the order they are started:
+#: CU-CP first (the DU dials its F1-C endpoint), then CU-UP (which dials the
+#: CU-CP's E1 endpoint), then the DU (which dials both).
+SPLIT_ROLES: tuple[str, ...] = ("cu_cp", "cu_up", "du")
 
 
 def _choice(
@@ -503,6 +510,12 @@ class Gnb:
     kind: GnbKind = GnbKind.OCUDU
     #: Where the CU/DU boundary is.  See :class:`GnbSplit`.
     split: GnbSplit = GnbSplit.MONOLITHIC
+    #: Node hosting the CU-CP, or ``None`` for a monolithic gNB.  A split gNB
+    #: states it under ``nodes:``; the CU halves need nothing from the host, so
+    #: anywhere in the cluster will do.
+    cu_cp_node: str | None = None
+    #: Node hosting the CU-UP, or ``None`` for a monolithic gNB.
+    cu_up_node: str | None = None
     #: Switch the N2 path enters the emulated fabric on, or ``None`` for direct.
     attach_n2: str | None = None
     #: Switch the N3 path enters the emulated fabric on, or ``None`` for direct.
@@ -512,10 +525,44 @@ class Gnb:
     #: Per-gNB traffic override for the simulator (``traffic`` in the entry).
     #: Only a simulated gNB has any; validated against the chart's keys.
     traffic: Mapping[str, Any] | None = None
+    #: Per-function image reference (``registry/repository:tag``), keyed by
+    #: ``cu_cp``/``cu_up``/``du``.  Only a split gNB has any: it pulls three
+    #: images, and their tags move independently of each other.
+    images: Mapping[str, str] | None = None
 
     @property
     def simulated(self) -> bool:
         return self.kind is GnbKind.UERANSIM
+
+    @property
+    def is_split(self) -> bool:
+        return self.split is GnbSplit.CU_DU
+
+    @property
+    def du_node(self) -> str:
+        """The node that hosts the radio.
+
+        ``node`` names it in both modes: a DU is the only function with
+        hardware, so it is the one placement a monolithic gNB has too.
+        """
+        return self.node
+
+    @property
+    def split_nodes(self) -> Mapping[str, str]:
+        """Every node this gNB places a function on, keyed by function.
+
+        Monolithic collapses to one entry -- the pod runs both halves -- so
+        callers that only validate "is this node declared" do not have to
+        special-case the split.
+        """
+        if not self.is_split:
+            return {"gnb": self.node}
+        # Config validation guarantees both are set for `split: cu-du`.
+        return {
+            "cu_cp": self.cu_cp_node or self.node,
+            "cu_up": self.cu_up_node or self.node,
+            "du": self.node,
+        }
 
 
 @dataclass(frozen=True)
@@ -538,6 +585,31 @@ class Nori:
     node: str | None
     command: tuple[str, ...]
     args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class O1:
+    """O-RAN O1: the SMO that manages the gNB over NETCONF.
+
+    The gNB exposes O1 as one NETCONF server per function and dials the SMO
+    with Call Home, so this section only says WHERE the SMO is.  Which gNBs
+    need registering is not configuration: it is derived from ``gnbs[]``, so a
+    new or renamed radio is picked up without anything to keep in sync here.
+
+    ``service``/``port``/``credentials_secret`` describe SDNC's RESTCONF, which
+    is where a device is authorised; ``call_home`` is the address the gNB
+    dials (the SMO's call-home listener, NOT the RESTCONF port).
+    """
+
+    enabled: bool
+    namespace: str = "onap"
+    service: str = "sdnc"
+    port: int = 8282
+    credentials_secret: str = "onap-sdnc-odl-creds"
+    call_home: str = "sdnc-callhome.onap.svc.cluster.local:4334"
+    #: NETCONF login the netconf sidecar installs for `root`; its PASSWORD is
+    #: read from the per-namespace `ocudu-netconf-auth` Secret at apply time.
+    username: str = "root"
 
 
 @dataclass(frozen=True)
@@ -569,6 +641,7 @@ class Testbed:
     argo_cron: bool = False
     argo_schedule: str = DEFAULT_ARGO_SCHEDULE
     argo_deadline_seconds: int = ARGO_RUN_CEILING_SECONDS
+    o1: O1 = field(default_factory=lambda: O1(enabled=False))
     source: Path | None = None
     warnings: tuple[str, ...] = field(default=())
 
@@ -1303,6 +1376,101 @@ def _parse_traffic(raw: Any, where: str) -> Mapping[str, Any]:
     return dict(data)
 
 
+def _parse_placement(
+    data: Mapping[str, Any], where: str, *, split: GnbSplit
+) -> tuple[str, str | None, str | None]:
+    """Resolve which node each function of one gNB runs on.
+
+    ``node`` names the host of a monolithic gNB (both halves in one pod).  A
+    split gNB states ``nodes:`` instead -- ``du`` plus either ``cu`` (both CU
+    halves on one host) or ``cu_cp``/``cu_up`` separately -- because one scalar
+    cannot say three things, and because guessing which of them a bare ``node``
+    meant is how a CU ends up scheduled onto the radio host.
+
+    Returns ``(du_node, cu_cp_node, cu_up_node)``; the CU nodes are ``None`` for
+    a monolithic gNB.
+    """
+    raw = data.get("nodes")
+    if raw is None:
+        if split is GnbSplit.CU_DU:
+            raise ConfigError(
+                f"{where}.nodes: required for `split: cu-du` -- name the hosts, "
+                f"e.g. `nodes: {{cu: <node>, du: <node>}}`, or "
+                f"`nodes: {{cu_cp: <node>, cu_up: <node>, du: <node>}}`"
+            )
+        return _as_str(_require(data, "node", where), f"{where}.node"), None, None
+
+    if split is not GnbSplit.CU_DU:
+        raise ConfigError(
+            f"{where}.nodes: only a `split: cu-du` gNB places its functions "
+            f"separately; a monolithic gNB runs both halves in one pod, so name "
+            f"its host with `node`"
+        )
+    if "node" in data:
+        raise ConfigError(
+            f"{where}.node: give `nodes:` or `node`, not both -- two sources for "
+            f"one placement is how a gNB ends up on the wrong host"
+        )
+    placement = _require_mapping(raw, f"{where}.nodes")
+    _reject_unknown(placement, {"cu", "cu_cp", "cu_up", "du"}, f"{where}.nodes")
+    if "du" not in placement:
+        raise ConfigError(
+            f"{where}.nodes.du: required -- the DU owns the radio hardware, so "
+            f"its host is the one placement the gNB cannot infer"
+        )
+    du = _as_str(placement["du"], f"{where}.nodes.du")
+    if "cu" in placement:
+        if "cu_cp" in placement or "cu_up" in placement:
+            raise ConfigError(
+                f"{where}.nodes: `cu` stands for BOTH CU halves; drop it or the "
+                f"individual `cu_cp`/`cu_up` entries"
+            )
+        cu = _as_str(placement["cu"], f"{where}.nodes.cu")
+        return du, cu, cu
+    missing = [role for role in ("cu_cp", "cu_up") if role not in placement]
+    if missing:
+        raise ConfigError(
+            f"{where}.nodes: {' and '.join(missing)} missing -- a split gNB needs "
+            f"both CU halves; use `cu: <node>` to put them on one host"
+        )
+    return (
+        du,
+        _as_str(placement["cu_cp"], f"{where}.nodes.cu_cp"),
+        _as_str(placement["cu_up"], f"{where}.nodes.cu_up"),
+    )
+
+
+def _parse_images(
+    raw: Any, where: str, *, split: GnbSplit
+) -> Mapping[str, str] | None:
+    """Per-function image references (``split: cu-du`` only).
+
+    Each split function is published as its own image with its own tag, so they
+    drift independently: pinning them per gNB keeps a scenario reproducible
+    without editing a chart.  A monolithic gNB has one image that the wrapper
+    chart already states, hence the refusal rather than a silent no-op.
+    """
+    if raw is None:
+        return None
+    if split is not GnbSplit.CU_DU:
+        raise ConfigError(
+            f"{where}: only a `split: cu-du` gNB pulls more than one image; a "
+            f"monolithic gNB's image comes from the chart's values"
+        )
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, set(SPLIT_ROLES), where)
+    out: dict[str, str] = {}
+    for role, value in data.items():
+        reference = _as_str(value, f"{where}.{role}")
+        if ":" not in reference.rsplit("/", 1)[-1]:
+            raise ConfigError(
+                f"{where}.{role}: {reference!r} needs an explicit tag "
+                f"(registry/repository:tag) -- the chart's appVersion is not one"
+            )
+        out[role] = reference
+    return out
+
+
 def _parse_gnbs(
     raw: Any, nodes: Mapping[str, NodeFacts], transport: Transport
 ) -> tuple[Gnb, ...]:
@@ -1330,11 +1498,13 @@ def _parse_gnbs(
                 "id",
                 "namespace",
                 "node",
+                "nodes",
                 "core",
                 "kind",
                 "split",
                 "radio",
                 "attach",
+                "images",
                 "count",
                 "ues",
                 "traffic",
@@ -1370,7 +1540,19 @@ def _parse_gnbs(
             else None
         )
 
-        node_name = _as_str(_require(data, "node", where), f"{where}.node")
+        split = _choice(
+            data.get("split", GnbSplit.MONOLITHIC.value),
+            GnbSplit,
+            f"{where}.split",
+            SUPPORTED_GNB_SPLITS,
+        )
+        if simulated and split is not GnbSplit.MONOLITHIC:
+            raise ConfigError(
+                f"{where}.split: a simulated gNB is a single process per cell; "
+                f"`monolithic` is the only split a `kind: ueransim` entry has"
+            )
+        node_name, cu_cp_node, cu_up_node = _parse_placement(data, where, split=split)
+        images = _parse_images(data.get("images"), f"{where}.images", split=split)
         radio = _parse_radio(data.get("radio"), f"{where}.radio", simulated=simulated)
         if not simulated:
             radio = _resolve_radio(radio, nodes.get(node_name), where)
@@ -1386,12 +1568,6 @@ def _parse_gnbs(
             _require(data, "namespace", where), f"{where}.namespace"
         )
         core_id = _as_str(_require(data, "core", where), f"{where}.core")
-        split = _choice(
-            data.get("split", GnbSplit.MONOLITHIC.value),
-            GnbSplit,
-            f"{where}.split",
-            SUPPORTED_GNB_SPLITS,
-        )
 
         instances = range(1, count + 1) if simulated else (1,)
         for ordinal in instances:
@@ -1406,10 +1582,13 @@ def _parse_gnbs(
                     radio=radio,
                     kind=kind,
                     split=split,
+                    cu_cp_node=cu_cp_node,
+                    cu_up_node=cu_up_node,
                     attach_n2=attach_n2,
                     attach_n3=attach_n3,
                     ues=ues,
                     traffic=traffic,
+                    images=images,
                 )
             )
     return tuple(gnbs)
@@ -1427,6 +1606,23 @@ def _validate(testbed: Testbed) -> list[str]:
     # -- node references -------------------------------------------------- //
     for index, gnb in enumerate(testbed.gnbs):
         where = f"gnbs[{index}].radio"
+        # A split gNB places three functions, so each of their hosts must be a
+        # declared node: the CNI interface of the CU-CP's node is what the N2
+        # NAD is built on, and a typo there would otherwise surface as a pod
+        # that never schedules.
+        for role, host in gnb.split_nodes.items():
+            if host not in testbed.nodes:
+                errors.append(
+                    f"gnbs[{index}].nodes.{role}: {host!r} is not declared under "
+                    f"`nodes:` (declared: {', '.join(sorted(testbed.nodes)) or 'none'})"
+                )
+        if gnb.is_split:
+            cu_hosts = {gnb.cu_cp_node, gnb.cu_up_node}
+            if cu_hosts == {gnb.du_node}:
+                warnings.append(
+                    f"gnbs[{index}].nodes: CU and DU share {gnb.du_node!r}; the "
+                    f"split then separates the processes, not the hosts"
+                )
         if gnb.node not in testbed.nodes:
             errors.append(
                 f"gnbs[{index}].node: {gnb.node!r} is not declared under `nodes:`"
@@ -1879,6 +2075,54 @@ def _parse_rapps(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
+def _parse_o1(raw: Any) -> O1:
+    """The `o1:` section — where the SMO is, not which gNBs exist.
+
+    Absent or ``enabled: false`` means "do not register anything", which is what
+    a testbed without an SMO needs.  Every other key has a default that matches
+    the ONAP install this repository drives, so a site only writes the ones it
+    changes.
+    """
+    if raw is None:
+        return O1(enabled=False)
+    data = _require_mapping(raw, "o1")
+    _reject_unknown(
+        data,
+        {
+            "enabled",
+            "namespace",
+            "service",
+            "port",
+            "credentials_secret",
+            "call_home",
+            "username",
+        },
+        "o1",
+    )
+    enabled = _as_bool(data.get("enabled", False), "o1.enabled")
+    port = data.get("port", 8282)
+    if isinstance(port, bool) or not isinstance(port, int):
+        raise ConfigError("o1.port: expected an integer")
+    call_home = _as_str(data.get("call_home", "sdnc-callhome.onap.svc.cluster.local:4334"), "o1.call_home")
+    if ":" not in call_home:
+        raise ConfigError(
+            "o1.call_home: expected <host>:<port> — the SMO's CALL-HOME listener "
+            "(e.g. sdnc-callhome.onap.svc.cluster.local:4334), not its RESTCONF port"
+        )
+    return O1(
+        enabled=enabled,
+        namespace=_as_str(data.get("namespace", "onap"), "o1.namespace"),
+        service=_as_str(data.get("service", "sdnc"), "o1.service"),
+        port=port,
+        credentials_secret=_as_str(
+            data.get("credentials_secret", "onap-sdnc-odl-creds"),
+            "o1.credentials_secret",
+        ),
+        call_home=call_home,
+        username=_as_str(data.get("username", "root"), "o1.username"),
+    )
+
+
 def _parse_argo(raw: Any) -> tuple[bool, bool, str, int]:
     if raw is None:
         return True, False, DEFAULT_ARGO_SCHEDULE, ARGO_RUN_CEILING_SECONDS
@@ -1995,6 +2239,7 @@ TOP_LEVEL_KEYS = {
     "rapps",
     "nori",
     "argo",
+    "o1",
 }
 
 
@@ -2009,6 +2254,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     cores = _parse_cores(data.get("cores"), transport)
     gnbs = _parse_gnbs(data.get("gnbs"), nodes, transport)
     nori = _parse_nori(data.get("nori"))
+    o1 = _parse_o1(data.get("o1"))
     xapps = _parse_xapps(data.get("xapps"))
     rapps = _parse_rapps(data.get("rapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))
@@ -2026,25 +2272,15 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
         argo_cron=argo_cron,
         argo_schedule=argo_schedule,
         argo_deadline_seconds=argo_deadline,
+        o1=o1,
         source=source,
     )
     warnings = _validate(testbed)
-    return Testbed(
-        cluster=testbed.cluster,
-        nodes=testbed.nodes,
-        transport=testbed.transport,
-        cores=testbed.cores,
-        gnbs=testbed.gnbs,
-        nori=testbed.nori,
-        xapps=testbed.xapps,
-        rapps=testbed.rapps,
-        argo_enabled=testbed.argo_enabled,
-        argo_cron=testbed.argo_cron,
-        argo_schedule=testbed.argo_schedule,
-        argo_deadline_seconds=testbed.argo_deadline_seconds,
-        source=testbed.source,
-        warnings=tuple(warnings),
-    )
+    # `replace`, not a second `Testbed(...)`: this used to re-list every field by
+    # hand, so a NEW field (the `o1` section) was silently reset to its default
+    # here -- the config said `enabled: true` and the runner acted as if it were
+    # false.
+    return replace(testbed, warnings=tuple(warnings))
 
 
 def load(path: str | Path) -> Testbed:

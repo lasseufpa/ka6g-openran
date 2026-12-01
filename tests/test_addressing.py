@@ -298,10 +298,6 @@ def test_gnb_selectors_are_read_from_the_config() -> None:
             "kind: 'oai' is recognised but not implemented yet",
         ),
         (
-            lambda g: g.update(split="cu-du"),
-            "split: 'cu-du' is recognised but not implemented yet",
-        ),
-        (
             lambda g: g["radio"].update(frontend="usrp"),
             "radio.frontend: 'usrp' is recognised but not implemented yet",
         ),
@@ -329,7 +325,10 @@ def test_supported_sets_name_what_is_implemented() -> None:
         config.GnbKind.OCUDU,
         config.GnbKind.UERANSIM,
     )
-    assert config.SUPPORTED_GNB_SPLITS == (config.GnbSplit.MONOLITHIC,)
+    assert config.SUPPORTED_GNB_SPLITS == (
+        config.GnbSplit.MONOLITHIC,
+        config.GnbSplit.CU_DU,
+    )
     assert config.SUPPORTED_RADIO_FRONTENDS == (config.RadioFrontend.ORAN,)
 
 

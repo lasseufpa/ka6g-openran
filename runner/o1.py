@@ -1,0 +1,638 @@
+"""O1: register the OCUDU gNB functions with the SMO's call-home server.
+
+The gNB exposes O1 as a NETCONF server and, instead of being mounted by the SMO,
+dials the SMO with **Call Home**. SDNC authorises a call-home session against
+its own allow-list, so a gNB it does not know is refused — the log says
+``Repeating rejection of unlisted device`` — and nothing ever appears in ODLUX.
+
+WHY A KEY PER FUNCTION
+----------------------
+All OCUDU functions run the same netconf image, and that image carries ONE baked
+SSH host key. ODL identifies a call-home device **by that key**, so three
+functions presenting the same key are one device: the first session mounts and
+the others are dropped with ``SSH channel unexpected EOF`` (measured 2026-12-01
+on a CU/DU split — the CU-UP won and the CU-CP/DU never appeared). Each function
+therefore gets its own keypair.
+
+The keypair lives in a Secret (``<deploy>-netconf-hostkey``) rather than in the
+pod, for two reasons: it survives pod restarts — otherwise every restart would
+need a new registration — and the runner can read the public key back to
+register it, without guessing what the pod will look like.
+
+WHAT IS REUSED
+--------------
+Authorisation is not multiplied per gNB more than it must be. Every OCUDU device
+shares ONE NETCONF credential (user ``root`` + the ``ocudu-netconf-auth``
+password, which is exactly what the netconf sidecar's init container installs),
+and the allow-list is **reconciled**, not appended to: entries this runner owns
+whose function has left the plan are deleted. A testbed that has hosted ten gNBs
+does not carry ten stale authorisations.
+
+Model in SDNC (``odl-netconf-callhome-server``, read from the live instance):
+
+    netconf-callhome-server:
+      global:
+        credentials {username, passwords}
+        accept-all-ssh-keys
+        mount-point-naming-strategy      # IP_PORT | IP_ONLY
+      allowed-devices:
+        device[]:
+          unique-id                      # list key, ours: "ocudu-<deploy>"
+          ssh-client-params:
+            host-key                     # BASE-64 public key
+            credentials {username, passwords}
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Iterator, Mapping
+
+from .addressing import AddressPlan
+from .errors import RenderError
+from .sh import Runner
+
+#: Secret the netconf sidecar takes its login password from.  It is created by
+#: the gNB step; the same value is installed as the `root` password inside the
+#: netconf container's private /etc/shadow.
+NETCONF_AUTH_SECRET = "ocudu-netconf-auth"
+
+#: NETCONF user the device accepts.  `post-render`'s auth init container runs
+#: `usermod --password <hash> root`, so every OCUDU function logs in as root.
+NETCONF_USER = "root"
+
+#: Prefix of the `unique-id` this runner writes.  It is what makes the
+#: allow-list reconcilable: entries outside this namespace are somebody else's
+#: and are never touched.
+NODE_ID_PREFIX = "ocudu-"
+
+#: The host keys the netconf image ships and reads from /etc/ssh.  All of them
+#: are overridden: the SMO picks whichever algorithm it prefers, and leaving one
+#: of them as the image's default would reintroduce the shared identity.
+HOST_KEY_FILES = (
+    "ssh_host_ed25519_key",
+    "ssh_host_ed25519_key.pub",
+    "ssh_host_ecdsa_key",
+    "ssh_host_ecdsa_key.pub",
+    "ssh_host_rsa_key",
+    "ssh_host_rsa_key.pub",
+)
+
+#: The key whose public half is registered in the SMO.  It must be one the ODL
+#: build in ONAP can *decode*: `CallHomeAuthProviderImpl` indexes an allowed
+#: device by running `ssh-client-params.host-key` through
+#: `org.opendaylight.netconf.callhome.protocol.AuthorizedKeysDecoder`, and that
+#: class (ODL 5.0.7) understands only ``ssh-rsa``, ``ssh-dss`` and
+#: ``ecdsa-sha2-nistp256``.  An ed25519 entry -- the natural choice -- fails to
+#: decode, the device is indexed under no key at all, and every call-home attempt
+#: is rejected as an "unlisted device" while the device sees "Server key did not
+#: validate".  The sidecar still ships an ed25519 key as well, so it can serve
+#: any client, but only the ECDSA one can be pre-authorised here.
+REGISTERED_KEY_KIND = "ssh_host_rsa_key"
+
+CALLHOME_SERVER = "odl-netconf-callhome-server:netconf-callhome-server"
+DEVICE_LIST_PATH = (
+    "/rests/data/odl-netconf-callhome-server:netconf-callhome-server/allowed-devices"
+)
+
+
+@dataclass(frozen=True)
+class Device:
+    """One O1 managed element: one OCUDU function."""
+
+    node_id: str
+    deploy: str
+    gnb: str
+    role: str
+    namespace: str
+    secret: str
+
+    @property
+    def mount_point(self) -> str:
+        return f"{NODE_ID_PREFIX}{self.node_id}"
+
+
+def devices(plan: AddressPlan) -> tuple[Device, ...]:
+    """Every OCUDU function the plan deploys, in deploy order.
+
+    Monolithic gNB: one device.  CU/DU split: three, one per function — each is
+    a separate O1 managed element with its own NETCONF server.
+    """
+    from .render.gnb import profile as gnb_profile
+    from .render.split import components
+
+    pairs = {pair.pair.gnb.id: pair for pair in plan.pairs}
+    found: list[Device] = []
+    for gnb in plan.testbed.gnbs:
+        if gnb.simulated or gnb.kind.value != "ocudu":
+            continue  # a simulated radio has no O1, and neither has OAI yet
+        if gnb.is_split:
+            pair = pairs.get(gnb.id)
+            if pair is None:  # pragma: no cover - the plan carries its pairs
+                raise RenderError(f"{gnb.id}: no addressing pair, cannot name it")
+            for entry in components(pair):
+                found.append(
+                    Device(
+                        node_id=entry.name,
+                        deploy=entry.name,
+                        gnb=gnb.id,
+                        role=entry.role,
+                        namespace=gnb.namespace,
+                        secret=f"{entry.name}-netconf-hostkey",
+                    )
+                )
+            continue
+        deploy = gnb_profile(gnb.kind).deploy
+        found.append(
+            Device(
+                node_id=gnb.id,
+                deploy=deploy,
+                gnb=gnb.id,
+                role="monolithic",
+                namespace=gnb.namespace,
+                secret=f"{deploy}-netconf-hostkey",
+            )
+        )
+    return tuple(found)
+
+
+def device_payload(device: Device, public_key: str, password: str) -> dict[str, Any]:
+    """The RESTCONF body that authorises one device.
+
+    ``public_key`` is the OpenSSH key *line* (``ssh-ed25519 AAAA…``) the device
+    presents: ODL decodes it and indexes the device by the resulting key, so the
+    algorithm prefix is part of the identity, not decoration.
+    """
+    return {
+        "odl-netconf-callhome-server:device": [
+            {
+                "unique-id": device.mount_point,
+                "ssh-client-params": {
+                    "host-key": public_key,
+                    "credentials": {
+                        "username": NETCONF_USER,
+                        "passwords": [password],
+                    },
+                },
+            }
+        ]
+    }
+
+
+def stale_node_ids(existing: tuple[str, ...], desired: tuple[str, ...]) -> tuple[str, ...]:
+    """Entries to delete: ours, and no longer planned.
+
+    Only ``ocudu-`` ids are considered — anything else in SDNC's allow-list
+    belongs to another user or another testbed and must not be touched. This is
+    what keeps the list from growing every time a gNB is renamed or removed.
+    """
+    desired_set = set(desired)
+    return tuple(
+        node_id
+        for node_id in existing
+        if node_id.startswith(NODE_ID_PREFIX) and node_id not in desired_set
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cluster I/O
+# ---------------------------------------------------------------------------
+
+
+def _require_ssh_keygen() -> str:
+    path = shutil.which("ssh-keygen")
+    if not path:  # pragma: no cover - host guard
+        raise RenderError(
+            "ssh-keygen is required to generate the per-function O1 host keys"
+        )
+    return path
+
+
+def secret_exists(run: Runner, namespace: str, secret: str) -> bool:
+    if run.dry_run:
+        return False
+    result = run.run(
+        ["kubectl", "-n", namespace, "get", "secret", secret],
+        check=False,
+        capture=True,
+        quiet=True,
+    )
+    return bool(result and result.returncode == 0)
+
+
+def public_key_from_secret(run: Runner, namespace: str, secret: str) -> str:
+    """The registered public key line, base64-encoded as a Secret value."""
+    return run.capture(
+        [
+            "kubectl",
+            "-n",
+            namespace,
+            "get",
+            "secret",
+            secret,
+            "-o",
+            f"jsonpath={{.data.{REGISTERED_KEY_KIND}\\.pub}}",
+        ]
+    ).strip()
+
+
+def ensure_host_keys(run: Runner, device: Device) -> None:
+    """Create the function's keypair once, and never rotate it.
+
+    Rotation would silently break the registration that already points at the
+    old public key, so an existing Secret is left exactly as it is.
+    """
+    if secret_exists(run, device.namespace, device.secret):
+        return
+    if run.dry_run:
+        # Nothing is executed in a dry run, so there is no key file to package:
+        # say what would happen and leave the filesystem alone.
+        print(
+            f"  DRY-RUN would generate {len(HOST_KEY_FILES)//2} host keys into "
+            f"{device.namespace}/{device.secret} (reused if it already exists)"
+        )
+        return
+    keygen = _require_ssh_keygen()
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        for args in (
+            ["-t", "ed25519", "-N", "", "-C", device.mount_point],
+            ["-t", "ecdsa", "-b", "256", "-N", "", "-C", device.mount_point],
+            ["-t", "rsa", "-b", "3072", "-N", "", "-C", device.mount_point],
+        ):
+            run.run(
+                [keygen, *args, "-f", str(directory / "key")],
+                capture=True,
+                quiet=True,
+                note=f"generate the {args[1]} host key for {device.deploy}",
+            )
+            produced = directory / "key"
+            stem = {
+                "ed25519": "ssh_host_ed25519_key",
+                "ecdsa": "ssh_host_ecdsa_key",
+                "rsa": "ssh_host_rsa_key",
+            }[args[1]]
+            produced.rename(directory / stem)
+            (directory / "key.pub").rename(directory / f"{stem}.pub")
+        files = [f"--from-file={name}={directory / name}" for name in HOST_KEY_FILES]
+        manifest = run.capture(
+            [
+                "kubectl",
+                "-n",
+                device.namespace,
+                "create",
+                "secret",
+                "generic",
+                device.secret,
+                *files,
+                "--dry-run=client",
+                "-o",
+                "yaml",
+            ]
+        )
+        manifest_path = directory / "secret.yaml"
+        manifest_path.write_text(manifest, encoding="utf-8")
+        run.run(
+            ["kubectl", "-n", device.namespace, "apply", "-f", str(manifest_path)],
+            capture=True,
+            quiet=True,
+            note=f"store the host keys of {device.deploy} (survives pod restarts)",
+        )
+
+
+def read_password(run: Runner, namespace: str) -> str:
+    value = run.capture(
+        [
+            "kubectl",
+            "-n",
+            namespace,
+            "get",
+            "secret",
+            NETCONF_AUTH_SECRET,
+            "-o",
+            "jsonpath={.data.password}",
+        ]
+    ).strip()
+    return base64.b64decode(value).decode() if value else ""
+
+
+def target_for(testbed: Any) -> SdncTarget:
+    """The SdncTarget described by the `o1:` section of the config."""
+    section = testbed.o1
+    return SdncTarget(
+        namespace=section.namespace,
+        service=section.service,
+        port=section.port,
+        credentials_secret=section.credentials_secret,
+    )
+
+
+@dataclass(frozen=True)
+class SdncTarget:
+    """Where SDNC's RESTCONF is, and how to authenticate."""
+
+    namespace: str
+    service: str
+    port: int
+    credentials_secret: str
+    def credentials(self, run: Runner) -> tuple[str, str]:
+        def field(name: str) -> str:
+            value = run.capture(
+                [
+                    "kubectl",
+                    "-n",
+                    self.namespace,
+                    "get",
+                    "secret",
+                    self.credentials_secret,
+                    "-o",
+                    f"jsonpath={{.data.{name}}}",
+                ]
+            ).strip()
+            return base64.b64decode(value).decode() if value else ""
+
+        return field("login"), field("password")
+
+
+@contextmanager
+def _port_forward(run: Runner, target: SdncTarget) -> Iterator[str]:
+    """A local port that reaches SDNC's RESTCONF, closed on the way out.
+
+    The SMO's container image has no curl (verified), so the call is made from
+    the host: the runner already drives this cluster with kubectl, and this
+    avoids deploying a helper pod just to send four requests.
+    """
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    if run.dry_run:
+        yield f"http://127.0.0.1:{port}"
+        return
+    process = subprocess.Popen(
+        [
+            "kubectl",
+            "-n",
+            target.namespace,
+            "port-forward",
+            f"svc/{target.service}",
+            f"{port}:{target.port}",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.4)
+        yield base
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:  # pragma: no cover - defensive
+            process.kill()
+
+
+class Sdnc:
+    """Minimal RESTCONF client for the call-home server's datastore."""
+
+    def __init__(self, base: str, user: str, password: str, *, verbose: bool = True):
+        self.base = base
+        self._auth = base64.b64encode(f"{user}:{password}".encode()).decode()
+        self.verbose = verbose
+
+    def _call(self, method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        url = f"{self.base}{path}"
+        data = None
+        headers = {"Accept": "application/json", "Authorization": f"Basic {self._auth}"}
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = response.read()
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            status = exc.code
+        except urllib.error.URLError as exc:  # pragma: no cover - transport
+            raise RenderError(f"SDNC {method} {path}: {exc}") from exc
+        parsed: Any = None
+        if payload:
+            try:
+                parsed = json.loads(payload)
+            except json.JSONDecodeError:
+                parsed = payload.decode(errors="replace")
+        if self.verbose:
+            print(f"  {method} {path} -> {status}", flush=True)
+        return status, parsed
+
+    def get(self, path: str) -> Any:
+        status, payload = self._call("GET", path)
+        if status == 404:
+            return None
+        if status >= 400:
+            raise RenderError(f"SDNC GET {path} failed: {status} {payload}")
+        return payload
+
+    def put(self, path: str, body: Any) -> None:
+        status, payload = self._call("PUT", path, body)
+        if status >= 400:
+            raise RenderError(f"SDNC PUT {path} failed: {status} {payload}")
+
+    def delete(self, path: str) -> None:
+        status, payload = self._call("DELETE", path)
+        if status >= 400 and status != 404:
+            raise RenderError(f"SDNC DELETE {path} failed: {status} {payload}")
+
+    # -- call-home server model -------------------------------------------
+
+    def global_config(self) -> Any:
+        return self.get(f"/rests/data/{CALLHOME_SERVER}?content=config")
+
+    def allowed_nodes(self) -> tuple[str, ...]:
+        payload = self.get(f"{DEVICE_LIST_PATH}?content=config")
+        if not payload:
+            return ()
+        devices = payload.get("odl-netconf-callhome-server:allowed-devices", {})
+        return tuple(
+            entry.get("unique-id") for entry in devices.get("device", []) if entry
+        )
+
+    def put_global(self, *, username: str, password: str) -> None:
+        """One credential for every device; per-device keys carry the identity.
+
+        ``accept-all-ssh-keys`` is explicitly false: once the allow-list is
+        populated, accepting anything that presents the shared password would
+        let any container mount into the SMO.
+        """
+        self.put(
+            f"/rests/data/{CALLHOME_SERVER}",
+            {
+                CALLHOME_SERVER: {
+                    "global": {
+                        "credentials": {
+                            "username": username,
+                            "passwords": [password],
+                        },
+                        "accept-all-ssh-keys": False,
+                        "mount-point-naming-strategy": "IP_ONLY",
+                    }
+                }
+            },
+        )
+
+    def put_device(self, device: Device, public_key: str, password: str) -> None:
+        self.put(
+            f"{DEVICE_LIST_PATH}/device={device.mount_point}",
+            device_payload(device, public_key, password),
+        )
+
+    def delete_device(self, mount_point: str) -> None:
+        self.delete(f"{DEVICE_LIST_PATH}/device={mount_point}")
+
+    def mounts(self) -> tuple[str, ...]:
+        payload = self.get("/apidoc/openapi3/apis/mounts")
+        if not isinstance(payload, list):
+            return ()
+        return tuple(entry.get("instance", "") for entry in payload)
+
+
+# ---------------------------------------------------------------------------
+# The operations
+# ---------------------------------------------------------------------------
+
+
+def register(
+    plan: AddressPlan,
+    run: Runner,
+    target: SdncTarget,
+) -> None:
+    """Make SDNC authorise every OCUDU function this plan deploys."""
+    wanted = devices(plan)
+    if not wanted:
+        print("o1: no OCUDU gNB in this plan — nothing to register")
+        return
+
+    print(f"o1: {len(wanted)} OCUDU function(s) to authorise in {target.namespace}")
+    for device in wanted:
+        ensure_host_keys(run, device)
+
+    if run.dry_run:
+        print("o1: dry run — the host keys would be created, SDNC left untouched")
+        return
+
+    passwords: dict[str, str] = {}
+    for namespace in {device.namespace for device in wanted}:
+        password = read_password(run, namespace)
+        if not password:
+            raise RenderError(
+                f"{namespace}/{NETCONF_AUTH_SECRET} has no password; the gNB step "
+                f"creates it, so run that first"
+            )
+        passwords[namespace] = password
+    public_keys = {
+        device.mount_point: _key_body(
+            public_key_from_secret(run, device.namespace, device.secret)
+        )
+        for device in wanted
+    }
+    user, smo_password = target.credentials(run)
+
+    with _port_forward(run, target) as base:
+        sdnc = Sdnc(base, user, smo_password)
+        sdnc.put_global(
+            username=NETCONF_USER,
+            password=passwords[wanted[0].namespace],
+        )
+        for device in wanted:
+            sdnc.put_device(
+                device,
+                public_keys[device.mount_point],
+                passwords[device.namespace],
+            )
+        for stale in stale_node_ids(
+            sdnc.allowed_nodes(), tuple(d.mount_point for d in wanted)
+        ):
+            print(f"  removing stale authorisation {stale}")
+            sdnc.delete_device(stale)
+        print(f"o1: allow-list is now {sdnc.allowed_nodes()}")
+
+
+def _key_body(pubkey_b64: str) -> str:
+    """'' -> ''; a base64 Secret value -> the base64 body ODL matches on.
+
+    The Secret stores the whole ``.pub`` line (``ssh-rsa AAAA… comment``),
+    base64-encoded because that is how a Kubernetes Secret holds it.  ODL wants
+    only the middle field: ``CallHomeAuthProviderImpl`` indexes an allowed device
+    by running ``ssh-client-params.host-key`` through
+    ``AuthorizedKeysDecoder.decodePublicKey``, which base64-decodes that string
+    and reads the algorithm out of the blob -- it does *not* accept the
+    ``ssh-rsa`` prefix (the operational datastore shows the same base64-only
+    form for the keys devices present).  Two further constraints follow from the
+    decoder's algorithm table, which only knows ``ssh-rsa``, ``ssh-dss`` and
+    ``ecdsa-sha2-nistp256``: an **ed25519** key can never be authorised, and a
+    bare ``ssh-ed25519`` line cannot be parsed while a bare body can.
+    """
+    if not pubkey_b64:
+        return ""
+    decoded = base64.b64decode(pubkey_b64).decode(errors="replace").strip()
+    parts = decoded.split()
+    return parts[1] if len(parts) >= 2 else decoded
+
+
+def status(plan: AddressPlan, run: Runner, target: SdncTarget) -> int:
+    """Report what SDNC has authorised and what it has actually mounted."""
+    wanted = devices(plan)
+    user, password = target.credentials(run)
+    with _port_forward(run, target) as base:
+        sdnc = Sdnc(base, user, password)
+        allowed = sdnc.allowed_nodes()
+        mounted = sdnc.mounts()
+    print(f"authorised devices: {len(allowed)}")
+    for node_id in allowed:
+        print(f"  {node_id}")
+    print(f"mounted: {len(mounted)}")
+    for instance in mounted:
+        print(f"  {instance}")
+    missing = [d for d in wanted if d.mount_point not in allowed]
+    if missing:
+        print("not authorised: " + ", ".join(d.mount_point for d in missing))
+        return 1
+    return 0
+
+
+def deregister(plan: AddressPlan, run: Runner, target: SdncTarget) -> None:
+    """Remove this plan's authorisations (teardown)."""
+    wanted = devices(plan)
+    if not wanted:
+        return
+    user, password = target.credentials(run)
+    if run.dry_run:
+        for device in wanted:
+            print(f"DRY-RUN would remove {device.mount_point}")
+        return
+    with _port_forward(run, target) as base:
+        sdnc = Sdnc(base, user, password)
+        existing = sdnc.allowed_nodes()
+        for device in wanted:
+            if device.mount_point in existing:
+                sdnc.delete_device(device.mount_point)
