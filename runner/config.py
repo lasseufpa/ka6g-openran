@@ -588,31 +588,6 @@ class Nori:
 
 
 @dataclass(frozen=True)
-class O1:
-    """O-RAN O1: the SMO that manages the gNB over NETCONF.
-
-    The gNB exposes O1 as one NETCONF server per function and dials the SMO
-    with Call Home, so this section only says WHERE the SMO is.  Which gNBs
-    need registering is not configuration: it is derived from ``gnbs[]``, so a
-    new or renamed radio is picked up without anything to keep in sync here.
-
-    ``service``/``port``/``credentials_secret`` describe SDNC's RESTCONF, which
-    is where a device is authorised; ``call_home`` is the address the gNB
-    dials (the SMO's call-home listener, NOT the RESTCONF port).
-    """
-
-    enabled: bool
-    namespace: str = "onap"
-    service: str = "sdnc"
-    port: int = 8282
-    credentials_secret: str = "onap-sdnc-odl-creds"
-    call_home: str = "sdnc-callhome.onap.svc.cluster.local:4334"
-    #: NETCONF login the netconf sidecar installs for `root`; its PASSWORD is
-    #: read from the per-namespace `ocudu-netconf-auth` Secret at apply time.
-    username: str = "root"
-
-
-@dataclass(frozen=True)
 class Pair:
     """A gNB and the core it serves — the unit the address plan works on."""
 
@@ -641,7 +616,6 @@ class Testbed:
     argo_cron: bool = False
     argo_schedule: str = DEFAULT_ARGO_SCHEDULE
     argo_deadline_seconds: int = ARGO_RUN_CEILING_SECONDS
-    o1: O1 = field(default_factory=lambda: O1(enabled=False))
     source: Path | None = None
     warnings: tuple[str, ...] = field(default=())
 
@@ -2075,54 +2049,6 @@ def _parse_rapps(raw: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _parse_o1(raw: Any) -> O1:
-    """The `o1:` section — where the SMO is, not which gNBs exist.
-
-    Absent or ``enabled: false`` means "do not register anything", which is what
-    a testbed without an SMO needs.  Every other key has a default that matches
-    the ONAP install this repository drives, so a site only writes the ones it
-    changes.
-    """
-    if raw is None:
-        return O1(enabled=False)
-    data = _require_mapping(raw, "o1")
-    _reject_unknown(
-        data,
-        {
-            "enabled",
-            "namespace",
-            "service",
-            "port",
-            "credentials_secret",
-            "call_home",
-            "username",
-        },
-        "o1",
-    )
-    enabled = _as_bool(data.get("enabled", False), "o1.enabled")
-    port = data.get("port", 8282)
-    if isinstance(port, bool) or not isinstance(port, int):
-        raise ConfigError("o1.port: expected an integer")
-    call_home = _as_str(data.get("call_home", "sdnc-callhome.onap.svc.cluster.local:4334"), "o1.call_home")
-    if ":" not in call_home:
-        raise ConfigError(
-            "o1.call_home: expected <host>:<port> — the SMO's CALL-HOME listener "
-            "(e.g. sdnc-callhome.onap.svc.cluster.local:4334), not its RESTCONF port"
-        )
-    return O1(
-        enabled=enabled,
-        namespace=_as_str(data.get("namespace", "onap"), "o1.namespace"),
-        service=_as_str(data.get("service", "sdnc"), "o1.service"),
-        port=port,
-        credentials_secret=_as_str(
-            data.get("credentials_secret", "onap-sdnc-odl-creds"),
-            "o1.credentials_secret",
-        ),
-        call_home=call_home,
-        username=_as_str(data.get("username", "root"), "o1.username"),
-    )
-
-
 def _parse_argo(raw: Any) -> tuple[bool, bool, str, int]:
     if raw is None:
         return True, False, DEFAULT_ARGO_SCHEDULE, ARGO_RUN_CEILING_SECONDS
@@ -2239,13 +2165,22 @@ TOP_LEVEL_KEYS = {
     "rapps",
     "nori",
     "argo",
-    "o1",
 }
 
 
 def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     """Build a :class:`Testbed` from an already-loaded mapping."""
     data = _require_mapping(raw, "testbed")
+    # Retired on purpose, and refused rather than ignored: O1 is not a switch
+    # any more.  It is always on (every OCUDU function is registered), and its
+    # endpoint is derived from the SMO that `infra` installs, like the RIC's.
+    if "o1" in data:
+        raise ConfigError(
+            "o1: no longer configurable — O1 is always on and its endpoint is "
+            "derived from the SMO `infra` installs (the onap/sdnc Service). "
+            "Remove the `o1:` section; `runner o1 status` inspects the "
+            "registration."
+        )
     _reject_unknown(data, TOP_LEVEL_KEYS, "testbed")
 
     cluster = _parse_cluster(_require(data, "cluster", "testbed"))
@@ -2254,7 +2189,6 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     cores = _parse_cores(data.get("cores"), transport)
     gnbs = _parse_gnbs(data.get("gnbs"), nodes, transport)
     nori = _parse_nori(data.get("nori"))
-    o1 = _parse_o1(data.get("o1"))
     xapps = _parse_xapps(data.get("xapps"))
     rapps = _parse_rapps(data.get("rapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))
@@ -2272,14 +2206,12 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
         argo_cron=argo_cron,
         argo_schedule=argo_schedule,
         argo_deadline_seconds=argo_deadline,
-        o1=o1,
         source=source,
     )
     warnings = _validate(testbed)
     # `replace`, not a second `Testbed(...)`: this used to re-list every field by
-    # hand, so a NEW field (the `o1` section) was silently reset to its default
-    # here -- the config said `enabled: true` and the runner acted as if it were
-    # false.
+    # hand, so a NEW field was silently reset to its default here and the file
+    # said something the runner did not act on.
     return replace(testbed, warnings=tuple(warnings))
 
 

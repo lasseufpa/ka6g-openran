@@ -296,15 +296,22 @@ def _o1(plan, sh: Runner, args) -> int:
     `apply` runs the `register` action as a step; this exists on its own so the
     result can be checked (`status`) or removed (`deregister`) without touching
     anything else on the testbed.
+
+    The endpoint is resolved from the cluster, so a testbed without the SMO is
+    a skip (register/deregister) rather than an error -- but `status` was asked
+    a question and answers it.
     """
-    if not plan.testbed.o1.enabled:
-        print(
-            "error: O1 is not enabled in this config — add an `o1:` section with "
-            "`enabled: true`",
-            file=sys.stderr,
+    target = o1_mod.target(sh)
+    if target is None:
+        message = (
+            f"no SMO in this cluster ({o1_mod.SMO_NAMESPACE}/"
+            f"{o1_mod.SDNC_SERVICE} not found)"
         )
-        return 2
-    target = o1_mod.target_for(plan.testbed)
+        if args.action == "status":
+            print(f"error: {message}", file=sys.stderr)
+            return 2
+        print(f"o1: {message} — skipping {args.action}", file=sys.stderr)
+        return 0
     if args.action == "status":
         return o1_mod.status(plan, sh, target)
     if args.action == "deregister":

@@ -30,6 +30,7 @@ from typing import Any, Mapping
 from .addressing import AddressPlan
 from .config import PtpRole
 from .errors import ConfigError, StepError
+from . import o1 as o1_mod
 from .preflight import E2TERM_PORT
 from .render import nic, ptp
 from .render import rapps as rapps_render
@@ -225,10 +226,11 @@ def build_deploy(
     testbed = plan.testbed
     steps: list[Step] = []
     warnings: list[str] = []
-    # The gNB dials the SMO; where that is belongs to the config, so the
-    # post-renderer is told rather than keeping its own default.  None leaves
-    # the post-renderer's default alone (an O1-less bring-up).
-    call_home = testbed.o1.call_home if testbed.o1.enabled else None
+    # The gNB dials the SMO.  The address is a constant of the install (see
+    # `o1.CALL_HOME`), passed explicitly so the chart's own default cannot drift
+    # from it -- and there is no switch to leave it out: every OCUDU function is
+    # an O1 managed element.
+    call_home = o1_mod.CALL_HOME
 
     if (
         testbed.argo_enabled
@@ -295,7 +297,10 @@ def build_deploy(
         )
     # O1 comes after the radios: it needs their NETCONF servers to exist (the
     # host-key Secrets are created here) and the auth Secret the gNB step writes.
-    if testbed.o1.enabled:
+    # A plan with no OCUDU radio has nothing to register, so the step is not
+    # created at all -- and on a cluster without the SMO it skips itself with a
+    # warning (`runner o1 register` resolves the endpoint at run time).
+    if o1_mod.devices(plan):
         steps.append(_o1_step(plan))
     if testbed.nori.enabled:
         steps.append(
@@ -483,7 +488,7 @@ def build_destroy(
     # Remove this scenario's O1 authorisations before the radios go away: after
     # the uninstall there is nothing left to identify them by, and a leftover
     # entry would authorise a device that no longer exists.
-    if testbed.o1.enabled:
+    if o1_mod.devices(plan):
         config_path = (
             testbed.source or Path("testbed.yaml")
         ).expanduser().resolve()
@@ -1079,7 +1084,7 @@ def _o1_step(plan: AddressPlan) -> Step:
         name="o1",
         title=(
             "O1: authorise the gNB functions in the SMO "
-            f"({plan.testbed.o1.namespace}/{plan.testbed.o1.service})"
+            f"({o1_mod.SMO_NAMESPACE}/{o1_mod.SDNC_SERVICE})"
         ),
         commands=(
             Command(

@@ -23,6 +23,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
+from . import o1 as o1_mod
 from .addressing import AddressPlan
 from .observability import resolve as resolve_influx
 from .sh import Runner
@@ -242,6 +243,25 @@ def run(plan: AddressPlan, sh: Runner) -> Preflight:
         result.e2term_addr is not None,
         f"{RIC_NAMESPACE}/{E2TERM_SERVICE} -> "
         f"{result.e2term_addr or 'not found'}:{result.e2term_port}",
+    )
+
+    # -- O1 (the SMO `infra` installs; reported, never fatal) -------------- //
+    # Every OCUDU function is an O1 managed element, so the registration step
+    # is always in the plan -- but a cluster without the SMO is a valid
+    # deployment, and the step skips itself there.  A warning row keeps "not
+    # registered" distinguishable from "never asked" without blocking an apply
+    # that has nothing to do with O1.
+    sdnc = o1_mod.target(sh)
+    result.add(
+        "o1:sdnc",
+        sdnc is not None,
+        (
+            f"{o1_mod.SMO_NAMESPACE}/{o1_mod.SDNC_SERVICE} -> port {sdnc.port}"
+            if sdnc is not None
+            else f"{o1_mod.SMO_NAMESPACE}/{o1_mod.SDNC_SERVICE} not found: "
+            "O1 registration will be skipped"
+        ),
+        fatal=False,
     )
 
     # -- rApp prerequisites (Non-Rt RIC + ChartMuseum, neither ours) -------- //

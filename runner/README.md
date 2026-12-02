@@ -521,25 +521,27 @@ the loop is supposed to check.
 
 ## O1 (registering the gNB with the SMO)
 
-`o1:` makes the runner **authorise each deployed OCUDU function in ONAP's SDNC**
-before the loop starts checking, so the call-home session comes up on the first
-attempt instead of failing on every retry.
+There is no `o1:` key.  Every deployed OCUDU function is an O1 managed element,
+and the runner **always** authorises it in ONAP's SDNC, so the call-home session
+comes up on the first attempt instead of failing on every retry.
 
-```yaml
-o1:
-  enabled: true
-  # Everything below is the default; only `enabled` normally needs to be set.
-  namespace: onap                       # where SDNC runs
-  service: sdnc                         # the RESTCONF Service
-  port: 8282
-  credentials_secret: onap-sdnc-odl-creds   # keys: login, password
-  call_home: sdnc-callhome.onap.svc.cluster.local:4334
-  username: root                        # the gNB's NETCONF user
-```
+The endpoint is not configuration either: `infra` installs the SMO, so it is
+known the same way the RIC's E2 terminator is — as a constant plus a value read
+back from the cluster.
 
-With it on, `runner apply` inserts one `o1` step **after** the radios and before
-the checks, and `destroy` prepends a matching `deregister` (with
-`ignore_failure`, so an unreachable SMO cannot block a teardown).
+| Value | Origin |
+| --- | --- |
+| namespace `onap`, Service `sdnc` | constants in `runner/o1.py`, next to `RIC_NAMESPACE`/`E2TERM_SERVICE` in `runner/preflight.py` |
+| RESTCONF port | `{.spec.ports[0].port}` of the `onap/sdnc` Service (`8282` only as a fallback) |
+| credentials | Secret `onap-sdnc-odl-creds` (keys `login`, `password`) |
+| call-home target | `sdnc-callhome.onap.svc.cluster.local:4334` — what the gNB **dials**, not the RESTCONF port |
+
+`runner apply` inserts one `o1` step **after** the radios and before the checks,
+and `destroy` prepends a matching `deregister` (with `ignore_failure`, so an
+unreachable SMO cannot block a teardown).  A plan with no OCUDU radio has no
+`o1` step at all, and on a cluster without the SMO the step skips itself with a
+warning; `preflight` reports the same as a non-fatal `o1:sdnc` row, which keeps
+"not registered" distinguishable from "never asked".
 
 The registration is **derived from the plan**, not listed by hand: for every
 non-simulated OCUDU gNB it registers one managed element — one for a monolithic

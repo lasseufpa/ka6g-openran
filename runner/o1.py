@@ -62,6 +62,26 @@ from .addressing import AddressPlan
 from .errors import RenderError
 from .sh import Runner
 
+#: Where the SMO lives.  Constants, not configuration: `infra` installs ONAP
+#: (`non_rt_ric`) the same way it installs the RIC, so the namespace and the
+#: Service names come from that install -- exactly like ``RIC_NAMESPACE`` and
+#: ``E2TERM_SERVICE`` in :mod:`runner.preflight`.  The RESTCONF port is read
+#: back from the Service, because a chart bump can move it.
+SMO_NAMESPACE = "onap"
+
+#: SDNC's RESTCONF Service: where the call-home allow-list is written.
+SDNC_SERVICE = "sdnc"
+SDNC_PORT_FALLBACK = 8282
+
+#: Secret holding SDNC's RESTCONF credentials (keys: ``login``, ``password``).
+SDNC_CREDENTIALS_SECRET = "onap-sdnc-odl-creds"
+
+#: The listener the gNB DIALS, which is not the RESTCONF port above: SDN-R
+#: accepts call-home sessions on 4334, the datastore is served on 8282.
+CALLHOME_SERVICE = "sdnc-callhome"
+CALLHOME_PORT = 4334
+CALL_HOME = f"{CALLHOME_SERVICE}.{SMO_NAMESPACE}.svc.cluster.local:{CALLHOME_PORT}"
+
 #: Secret the netconf sidecar takes its login password from.  It is created by
 #: the gNB step; the same value is installed as the `root` password inside the
 #: netconf container's private /etc/shadow.
@@ -326,14 +346,45 @@ def read_password(run: Runner, namespace: str) -> str:
     return base64.b64decode(value).decode() if value else ""
 
 
-def target_for(testbed: Any) -> SdncTarget:
-    """The SdncTarget described by the `o1:` section of the config."""
-    section = testbed.o1
+def target(run: Runner) -> SdncTarget | None:
+    """SDNC's RESTCONF endpoint, read from the cluster; ``None`` without an SMO.
+
+    Read rather than configured, for the same reason :func:`resolve_e2term`
+    reads the RIC's Service: `infra` installs the SMO, and a chart bump can move
+    the port.  A missing Service is not an error -- a testbed without ONAP is a
+    valid deployment -- so the caller decides: the ``o1`` step skips itself with
+    a warning, while an explicit ``runner o1 status`` reports the absence.
+    """
+    raw = run.capture(
+        [
+            "kubectl",
+            "-n",
+            SMO_NAMESPACE,
+            "get",
+            "service",
+            SDNC_SERVICE,
+            "-o",
+            "jsonpath={.spec.ports[0].port}",
+        ],
+        check=False,
+    )
+    text = (raw or "").strip()
+    if not text:
+        # The Service name is the truth, the port is an optimisation: read it
+        # when possible, fall back only for a Service that really is there.
+        if not run.ok(["kubectl", "-n", SMO_NAMESPACE, "get", "service", SDNC_SERVICE]):
+            return None
+        port = SDNC_PORT_FALLBACK
+    else:
+        try:
+            port = int(text)
+        except ValueError:
+            port = SDNC_PORT_FALLBACK
     return SdncTarget(
-        namespace=section.namespace,
-        service=section.service,
-        port=section.port,
-        credentials_secret=section.credentials_secret,
+        namespace=SMO_NAMESPACE,
+        service=SDNC_SERVICE,
+        port=port,
+        credentials_secret=SDNC_CREDENTIALS_SECRET,
     )
 
 

@@ -186,10 +186,7 @@ def _step_names(raw: dict) -> list[str]:
 
 
 def test_o1_registration_runs_after_the_radio_and_before_nori() -> None:
-    raw = reference_config()
-    raw["o1"] = {"enabled": True}
-
-    names = _step_names(raw)
+    names = _step_names(reference_config())
 
     assert "o1" in names
     # The registration reads the auth Secret the radio step writes, so it cannot
@@ -198,34 +195,34 @@ def test_o1_registration_runs_after_the_radio_and_before_nori() -> None:
     assert names.index("o1") < names.index("xapps")
 
 
-def test_no_o1_step_when_o1_is_disabled() -> None:
-    assert "o1" not in _step_names(reference_config())
-
-
-def test_the_o1_section_survives_parsing() -> None:
-    """A `Testbed` is built twice in `parse`; a field must not be reset there."""
+def test_an_o1_section_is_refused() -> None:
+    """O1 is not a switch: the endpoint is derived, so the key was retired."""
     raw = reference_config()
-    raw["o1"] = {"enabled": True, "call_home": "sdnc-callhome.onap.svc:4334"}
-    testbed = config.parse(raw)
+    raw["o1"] = {"enabled": True}
 
-    assert testbed.o1.enabled is True
-    assert testbed.o1.call_home == "sdnc-callhome.onap.svc:4334"
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.parse(raw)
+
+    # The message has to say what to do, not just that the key is unknown.
+    assert "no longer configurable" in str(excinfo.value)
+    assert "o1 status" in str(excinfo.value)
 
 
-def test_o1_is_off_by_default() -> None:
-    testbed = config.parse(reference_config())
-
-    assert testbed.o1.enabled is False
-    assert testbed.o1.namespace == "onap"
-    assert testbed.o1.username == "root"
+def test_the_smo_endpoint_is_derived_not_typed() -> None:
+    """`infra` installs the SMO, so its coordinates are constants."""
+    assert o1.SMO_NAMESPACE == "onap"
+    assert o1.SDNC_SERVICE == "sdnc"
+    assert o1.SDNC_CREDENTIALS_SECRET == "onap-sdnc-odl-creds"
+    assert o1.SDNC_PORT_FALLBACK == 8282
+    # The listener the gNB dials is NOT the RESTCONF port.
+    assert o1.CALL_HOME == "sdnc-callhome.onap.svc.cluster.local:4334"
+    assert o1.CALLHOME_PORT != o1.SDNC_PORT_FALLBACK
 
 
 def test_destroy_deregisters_before_tearing_the_radio_down() -> None:
     from runner.steps import build_destroy, outdir_default
 
-    raw = reference_config()
-    raw["o1"] = {"enabled": True}
-    plan = addressing.build(config.parse(raw))
+    plan = addressing.build(config.parse(reference_config()))
 
     steps = build_destroy(plan, outdir_default())
     names = steps.step_names()
