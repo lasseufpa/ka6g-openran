@@ -57,10 +57,16 @@ nodes:
   # one node: everything in it shares the AMF address, the node and the macvlan
   # parent NIC.  A second node needs its own namespace (or its own core).
   worker-1:
+    # Parent NIC of the Multus macvlans on this node: the core's AMF (N2) and
+    # UPF (N3) as well as every simulated gNB of the fleet below.  It is also the
+    # node's uplink, so the UPF's internet breakout (N6) leaves through it.
     cni_iface: ens18
 
   # The real radio.
   worker-2:
+    # Parent NIC of the gNB's N2/N3 macvlan; the emulated fabric starts at the
+    # gateway built on this NIC.  The O-RU is reached over the VF under `nics`,
+    # never over this interface.
     cni_iface: eno1
     nics:
       ens1f0:

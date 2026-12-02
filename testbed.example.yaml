@@ -39,12 +39,20 @@ cluster:
 # (which NIC, which VF, which O-RU MAC) lives on the gNB, further down.
 nodes:
   worker-1:
-    # Host NIC a Multus macvlan attaches to when this node runs a core.  The AMF
-    # (N2) and the UPF (N3) each take one, on the node they are placed on — see
-    # `cores[].control_node` / `cores[].upf_node` below.
+    # Parent NIC of every Multus macvlan the runner renders on this node, and a
+    # required key.  Name it as soon as the node carries a core half: the AMF
+    # (N2) and the UPF (N3) each take a macvlan on it, on the node they are
+    # placed on — see `cores[].control_node` / `cores[].upf_node` below.  It is
+    # normally the NIC holding the node's own address and default route, i.e.
+    # the one the UPF's internet breakout (N6) leaves through.
     cni_iface: ens18
 
   worker-2:
+    # Same key, radio-node role: the gNB's N2/N3 macvlan is created on this NIC
+    # (when the transport is enabled the fabric starts at the gateway built
+    # here; with it disabled the core node's `cni_iface` must be on the same L2).
+    # It is NOT the fronthaul to the O-RU — that is the PF/VF under `nics` plus
+    # the gNB's `radio.pf` / `radio.vf_pci`.
     cni_iface: eno1
 
     # Host NIC preparation for commercial radio units.  Optional; when present

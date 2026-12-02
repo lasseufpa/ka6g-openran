@@ -189,6 +189,31 @@ def test_the_no_fabric_control_runs_before_the_fabric_probe() -> None:
     assert "control (no fabric) ALSO FAILED -> core-wide" in BODY
 
 
+def test_the_split_leg_is_judged_on_the_ue_own_traffic() -> None:
+    """An inbound ping is not a fair probe: some boards drop ICMP.
+
+    The live UE (2026-12-02) passed traffic normally but never answered an
+    inbound echo, so the first version reported gate:userplane-downlink.
+    """
+    assert "USERPLANE_TRAFFIC_WINDOW" in BODY
+    branch = BODY[BODY.index("live PDU session(s) on"):]
+    assert 'sleep "$USERPLANE_TRAFFIC_WINDOW"' in branch
+    assert "_nat_bytes" in branch
+    assert "the UE's uplink was NATed" in branch
+
+
+def test_the_cu_up_live_session_uses_the_e1_identity() -> None:
+    """The E1 log says `cu_cp_ue=N`; a bare `ue=N` match finds no session at all.
+
+    The first version matched `ue=` and reported "no live PDU session" while the
+    UE was passing traffic (live, 2026-12-02), which hid the whole split leg.
+    """
+    body = BODY[BODY.index("_cuup_live_ues()"):]
+    body = body[:body.index("_recent_ue_ips")]
+    assert "/^cu_cp_ue=[0-9]+$/" in body
+    assert "/^ue=[0-9]+$/" not in body
+
+
 def test_wiring_alone_is_not_healthy() -> None:
     """A reachable N3 leg is a wiring fact; only a measured packet is a pass."""
     assert "local measured=0" in BODY

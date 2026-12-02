@@ -649,10 +649,13 @@ def _cu_up_config(
             },
             # F1-U and N3 both want 2152 in the pod; the chart's Service maps
             # 2152 -> 2151 so the DU's uplink and the UPF's downlink can coexist
-            # on one pod IP.  The bind port must match that targetPort.
+            # on one pod IP.  The bind port must match that targetPort.  The
+            # advertised address is the pod IP, substituted at start-up by the
+            # post-renderer: `auto` here would resolve to the 0.0.0.0 bind
+            # address and black-hole the DU's uplink.
             "f1u": {
                 "bind_port": F1U_BIND_PORT,
-                "socket": [{"bind_addr": "0.0.0.0"}],
+                "socket": [{"bind_addr": "0.0.0.0", "ext_addr": "auto"}],
             },
         }
     }

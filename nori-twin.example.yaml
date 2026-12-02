@@ -37,10 +37,15 @@ cluster:
 nodes:
   # Carries the core (and is the node NORI and the fleet would run on).
   worker-1:
+    # Parent NIC of the Multus macvlans on this node — the AMF (N2) and the UPF
+    # (N3) — and the host's uplink, so the UPF's internet breakout leaves here.
     cni_iface: ens18
 
   # Carries the radio: SR-IOV VF for the O-RU fronthaul and PTP.
   worker-2:
+    # Parent NIC of the gNB's N2/N3 macvlan.  With the transport disabled it
+    # must share an L2 with worker-1's `cni_iface`; the O-RU fronthaul is the VF
+    # below, not this NIC.
     cni_iface: eno1
     nics:
       ens1f0:

@@ -322,6 +322,13 @@ def test_the_cu_up_binds_f1u_where_its_service_forwards() -> None:
     # N3 is the NAD's job; a Service on the same port would be a second path.
     assert values["n3Service"] == {"enabled": False}
 
+    # The advertised F1-U address is the pod IP, substituted by the post-renderer
+    # at start-up (the app validates ext_addr as a literal IPv4).  `auto` is the
+    # token, exactly like the DU's; `0.0.0.0` would black-hole the DU's uplink.
+    cu_up = yaml.safe_load(values["config"]["cu-up-config.yml"])
+    socket = cu_up["cu_up"]["f1u"]["socket"][0]
+    assert socket["ext_addr"] == "auto"
+
 
 def test_the_cu_up_advertises_the_n3_nad_address() -> None:
     plan = _plan()
@@ -516,6 +523,27 @@ spec:
           args: ["/bin/bash", "-c", "/etc/entrypoint/entrypoint-ocudu-du.sh /etc/config/du-config.yml"]
 """
 
+CU_UP_MANIFEST = """\
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb1-cu-up
+spec:
+  template:
+    spec:
+      containers:
+        - name: ocudu-cu-up
+          image: example/cu-up
+          command: ["/usr/bin/tini", "--"]
+          args: ["/bin/bash", "-c", "/etc/entrypoint/entrypoint-ocudu-cu-up.sh /etc/config/cu-up-config.yml"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/config/
+      volumes:
+        - name: config
+          emptyDir: {}
+"""
+
 CU_ENTRYPOINT_MANIFEST = """\
 apiVersion: v1
 kind: ConfigMap
@@ -539,20 +567,63 @@ def test_the_post_renderer_makes_the_du_substitute_its_pod_ip() -> None:
     assert "exec /etc/entrypoint/entrypoint-ocudu-du.sh /tmp/du-config.yml" in script
 
 
+def test_the_cu_up_advertises_its_pod_ip_for_f1u(tmp_path) -> None:
+    """The app rejects a hostname; the address must be the pod IP, substituted at start-up.
+
+    Without the substitution the CU-UP advertises its `0.0.0.0` bind address,
+    the DU sends the UE's uplink GTP-U to 0.0.0.0 and no user data reaches the
+    UPF (live failure 2026-12-02: RRC/PDU session fine, NAT counter frozen).
+    """
+    docs = _run_post_render_o1(
+        CU_UP_MANIFEST, tmp_path, callhome="false", profile="cuup"
+    )
+    deployment = _documents(docs, "Deployment")[0]
+    container = deployment["spec"]["template"]["spec"]["containers"][0]
+    # `command` becomes ['/bin/bash'] and `args` ['-c', script]; take the last.
+    script = container["args"][-1]
+    # N3 still gets the NAD address...
+    assert "ext_addr:[[:space:]]*)(auto)?" in script
+    # ... and F1-U gets the pod IP from the downward API.
+    assert ': "${POD_IP:?POD_IP must be set by the downward API}"' in script
+    assert 'sed -e "s#__F1U_EXT_ADDR__#${POD_IP}#"' in script
+    templates = [
+        d
+        for d in _documents(docs, "ConfigMap")
+        if d["metadata"]["name"].endswith("-o1-templates")
+    ]
+    assert len(templates) == 1
+    assert "__F1U_EXT_ADDR__" in templates[0]["data"]["_cu_up.yaml"]
+
+
+def test_the_du_targets_the_cu_up_f1u_bind_port(tmp_path) -> None:
+    """The DU dials the CU-UP's F1-U bind port (2151), not the GTP-U default."""
+    docs = _run_post_render_o1(DU_MANIFEST, tmp_path, callhome="false", profile="du")
+    template = next(
+        d["data"]["du.yaml"]
+        for d in _documents(docs, "ConfigMap")
+        if d["metadata"]["name"].endswith("-o1-templates")
+    )
+    assert "peer_port:" in template
+    assert "default(2151)" in template
+
+
 # --------------------------------------------------------------------------- #
 # the O1 identity the call-home endpoint presents
 # --------------------------------------------------------------------------- #
 
 
-def _run_post_render_o1(manifest: str, tmp_path: Path, *, callhome: str) -> list[dict]:
+def _run_post_render_o1(
+    manifest: str, tmp_path: Path, *, callhome: str, profile: str = "du"
+) -> list[dict]:
     """Run the post-renderer as the runner does: with an O1 profile and an XML."""
     xml = tmp_path / "o1.xml"
     xml.write_text("<o1/>", encoding="utf-8")
     env = {
         **os.environ,
-        "OCUDU_O1_PROFILE": "du",
+        "OCUDU_O1_PROFILE": profile,
         "OCUDU_O1_XML": str(xml),
         "OCUDU_O1_CALLHOME": callhome,
+        "OCUDU_N3_IP": "10.0.3.92",
     }
     result = subprocess.run(
         [sys.executable, str(SPLIT_POST_RENDER)],
