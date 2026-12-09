@@ -419,6 +419,29 @@ def nrm_config(pair: PairPlan, entry: Component) -> str:
             )
         )
 
+    # The cell centre lives on the DU only (the CU halves have no cell), so
+    # these patterns simply match zero times in their blocks.  TDD uses one
+    # ARFCN for both directions, as the chart's datastore does.
+    if radio.dl_arfcn is not None:
+        substitutions.append(
+            (
+                r"<arfcnDL>\d+</arfcnDL>",
+                f"<arfcnDL>{radio.dl_arfcn}</arfcnDL>",
+                "DL ARFCN",
+            )
+        )
+        substitutions.append(
+            (
+                r"<arfcnUL>\d+</arfcnUL>",
+                f"<arfcnUL>{radio.dl_arfcn}</arfcnUL>",
+                "UL ARFCN",
+            )
+        )
+    if radio.band is not None:
+        substitutions.append(
+            (r"<band>\d+</band>", f"<band>{radio.band}</band>", "band")
+        )
+
     for pattern, replacement, label in substitutions:
         block, count = re.subn(pattern, replacement, block)
         expected = len(re.findall(pattern, _function_block(template, tag)))
@@ -732,6 +755,12 @@ def _du_config(
     cell["pci"] = radio.pci
     cell["plmn"] = radio.plmn.digits
     cell["tac"] = radio.tac
+    # Cell centre: the chart carries one ARFCN/band, so a site that tunes
+    # elsewhere must override both leaves here as well as in the O1 datastore.
+    if radio.dl_arfcn is not None:
+        cell["dl_arfcn"] = radio.dl_arfcn
+    if radio.band is not None:
+        cell["band"] = radio.band
     if cell.get("slicing"):
         served = [
             entry

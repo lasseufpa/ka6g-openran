@@ -205,6 +205,83 @@ def test_direct_mode_still_allocates_core_side_addresses() -> None:
     assert plan.uses_transport is False
 
 
+def _direct_two_radio_config() -> dict:
+    """Two radios on ONE core, no fabric: both need a core-side address."""
+    from tests.conftest import shared_core_config
+
+    cfg = shared_core_config()
+    cfg["transport"] = {"enabled": False}
+    return cfg
+
+
+def test_direct_host_start_moves_the_gnbs_inside_their_core_block() -> None:
+    """A core may move its direct-mode gNB addresses away from .96/.97.
+
+    The core's subnets are not necessarily empty: a machine left running on the
+    site's L2 (another testbed, a physical gNB) can already own an address
+    there, and nothing inside the cluster can see it.  A duplicate N2 address
+    makes Open5GS refuse the second NG Setup from that address, so the gNB never
+    attaches -- moving the start is the supported way out.
+    """
+    cfg = _direct_two_radio_config()
+    cfg["cores"][0]["direct_host_start"] = 120
+    plan = addressing.build(config.parse(cfg))
+
+    # Sequential, distinct, and still inside the core's own /22.
+    assert [p.gnb_direct_n2_ip for p in plan.pairs] == [
+        "172.21.6.120/22",
+        "172.21.6.121/22",
+    ]
+    assert [p.gnb_direct_n3_ip for p in plan.pairs] == [
+        "172.21.8.120/22",
+        "172.21.8.121/22",
+    ]
+    # The core keeps its own addresses.
+    assert plan.pairs[0].amf_n2_ip == "172.21.6.94/22"
+    assert plan.pairs[0].upf_n3_ip == "172.21.8.95/22"
+
+
+def test_direct_host_start_defaults_to_the_historic_offset() -> None:
+    cfg = _direct_two_radio_config()
+    assert "direct_host_start" not in cfg["cores"][0]
+    plan = addressing.build(config.parse(cfg))
+
+    assert [p.gnb_direct_n2_ip for p in plan.pairs] == [
+        "172.21.6.96/22",
+        "172.21.6.97/22",
+    ]
+
+
+@pytest.mark.parametrize(
+    "start, expected",
+    [
+        # Would hand a gNB an address the core itself uses.
+        (94, "must be greater than the AMF"),
+        (95, "must be greater than the AMF"),
+        # Two radios, and only 199 is left before the transport gateway.
+        (199, "leaves only"),
+    ],
+)
+def test_direct_host_start_is_validated(start, expected) -> None:
+    cfg = _direct_two_radio_config()
+    cfg["cores"][0]["direct_host_start"] = start
+
+    with pytest.raises(config.ConfigError) as excinfo:
+        addressing.build(config.parse(cfg))
+
+    assert expected in str(excinfo.value)
+
+
+def test_direct_host_start_must_be_an_integer() -> None:
+    cfg = _direct_two_radio_config()
+    cfg["cores"][0]["direct_host_start"] = "low"
+
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.parse(cfg)
+
+    assert "direct_host_start" in str(excinfo.value)
+
+
 @pytest.mark.parametrize(
     "mutate, expected",
     [

@@ -178,6 +178,7 @@ the current deployment:
 | `split` | `monolithic`, `cu-du` | where the CU/DU boundary is: one process, or CU-CP + CU-UP + DU as three pods placed by `nodes:` (below) |
 | `radio.frontend` | `oran`, `usrp` | a 7.2 split to an external O-RU (SR-IOV VF + `ru_mac`) or an SDR on the host |
 | `radio.pf` / `radio.vf_pci` / `radio.sriov_resource` / `radio.ru_mac` | `oran` only, all required | which NIC on the node carries this fronthaul, the VF bound to DPDK, the extended resource it is exposed as, and the MAC presented to the O-RU |
+| `radio.dl_arfcn` / `radio.band` | optional | the cell centre as an NR-ARFCN (623334 = 3350.01 MHz in n78) and its NR band (78 = n78). Both default to the chart's value; they are written into the O1 datastore and the non-O1 config. They must agree — the runner does not derive one from the other |
 
 `radio.pf` is what makes **two gNBs on one node** possible: they name different
 PFs (or the same PF with different VFs) and nothing else has to change. The

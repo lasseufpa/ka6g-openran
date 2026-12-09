@@ -500,7 +500,13 @@ def build(testbed: Testbed) -> AddressPlan:
 
         # Direct mode: the radio sits on the core's own subnets, so the host
         # offset has to differ from the AMF (.94) / UPF (.95) and from siblings.
-        gnb_host = GNB_DIRECT_HOST + (index_in_core - 1)
+        # The core may move the start (see Core.direct_host_start) when the
+        # site's L2 already carries hosts inside these blocks.
+        gnb_host = (
+            pair.core.direct_host_start
+            if pair.core.direct_host_start is not None
+            else GNB_DIRECT_HOST
+        ) + (index_in_core - 1)
         n2_octet = int(core_plan.n2_block.split(".")[2])
         n3_octet = int(core_plan.n3_block.split(".")[2])
 
@@ -583,6 +589,27 @@ def _static_addresses(plan: AddressPlan) -> list[tuple[str, str]]:
 def _assert_consistent(plan: AddressPlan) -> None:
     """Fail loudly on any collision.  Called before a single command runs."""
     errors: list[str] = []
+
+    # 0. A core that moves its direct-mode gNB host start must stay inside the
+    #    block it allocates and clear of the offsets the core itself uses.
+    for c in plan.cores:
+        start = c.core.direct_host_start
+        if start is None:
+            continue
+        radios = sum(1 for p in plan.pairs if p.pair.core.id == c.core.id)
+        highest = start + max(radios, 1) - 1
+        if start <= UPF_HOST:
+            errors.append(
+                f"core {c.core.id}: direct_host_start {start} must be greater "
+                f"than the AMF ({AMF_HOST}) and UPF ({UPF_HOST}) host offsets, "
+                f"or a gNB would take an address the core itself uses"
+            )
+        if highest >= MININET_HOST:
+            errors.append(
+                f"core {c.core.id}: direct_host_start {start} leaves only "
+                f"{MININET_HOST - start} host address(es) before the transport "
+                f"gateway offset ({MININET_HOST}); {radios} radio(s) need one each"
+            )
 
     # 1. No two interfaces may share an address.  Two macvlans with the same IP
     #    on one NIC is an ARP conflict that presents as random packet loss, so

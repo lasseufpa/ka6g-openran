@@ -127,6 +127,9 @@ gnbs:
       gnb_id: 411
       pci: 1
       slices: [1, 2, 3]
+      # Cell centre: 623334 = 3350.01 MHz in n78. `band` must agree with it.
+      dl_arfcn: 623334
+      band: 78
       pf: ens1f0
       vf_pci: "0000:01:00.1"
       sriov_resource: openshift.io/ocududpdkresource

@@ -125,6 +125,13 @@ def test_core_values_match_reference(reference_plan) -> None:
     assert multus["amf"]["namespace"] == "core"
     assert multus["upf"]["ipAdd"] == "172.21.8.95"
     assert multus["upf"]["master"] == "ens18"
+    # Pinned MACs: the radio caches this IP -> MAC pair, so a random one per
+    # core pod recreation blackholes NGAP/GTP-U towards the previous pod.
+    from runner.render.gnb import mac_for
+
+    assert multus["amf"]["mac"] == mac_for("172.21.6.94")
+    assert multus["upf"]["mac"] == mac_for("172.21.8.95")
+    assert multus["amf"]["mac"] != multus["upf"]["mac"]
     assert multus["mininetRoutes"]["amf"] == [
         {"dst": "10.0.2.0/24", "gw": "172.21.6.200"}
     ]
@@ -220,7 +227,14 @@ def test_core_values_match_the_hand_maintained_file(reference_plan) -> None:
     assert_subset(values["open5gs"]["amf"]["config"], ref_open5gs["amf"]["config"], "amf")
     assert_subset(values["open5gs"]["nssf"]["config"], ref_open5gs["nssf"]["config"], "nssf")
     assert_subset(values["open5gs"]["nrf"]["config"], ref_open5gs["nrf"]["config"], "nrf")
-    assert_subset(values["multus"], reference["multus"], "multus", ("multus",))
+
+    # The `multus` block is scenario data from top to bottom: NIC names,
+    # N2/N3 addresses, MACs, routes.  The chart deliberately ships none of it
+    # (one address per core), so only the KEY NAMES are compared -- a renamed
+    # key would silently stop being honoured by the NAD template.
+    assert set(values["multus"]) == set(reference["multus"])
+    for half in ("amf", "upf"):
+        assert set(values["multus"][half]) == set(reference["multus"][half])
 
 
 def test_core_placement_comes_from_the_config() -> None:
@@ -325,6 +339,28 @@ def test_gnb_nads_mininet_vs_direct(two_radio_plan) -> None:
     dn2 = json.loads(direct_nads[0]["spec"]["config"])
     assert dn2["ipam"]["addresses"] == [{"address": "172.21.6.96/22"}]
     assert "routes" not in dn2["ipam"]
+
+
+def test_nads_pin_a_deterministic_mac(two_radio_plan) -> None:
+    """The IP<->MAC pair must survive pod recreations (2026-12-07).
+
+    macvlan invents a random MAC per pod SANDBOX while the address is static, so
+    a peer's cached ARP entry is invalidated by every restart of the other side.
+    On the live testbed that turned a gNB restart into an N2 outage: the AMF kept
+    sending NGAP to the previous pod's MAC.
+    """
+    from runner.render.gnb import mac_for
+
+    pair = two_radio_plan.pairs[0]
+    nads = gnb_render.render_nads(two_radio_plan, pair)
+    configs = [json.loads(n["spec"]["config"]) for n in nads]
+    for config in configs:
+        address = config["ipam"]["addresses"][0]["address"]
+        assert config["mac"] == mac_for(address)
+        # locally administered + unicast, and stable for the same address
+        assert config["mac"].startswith("02:aa:")
+        assert config["mac"] == mac_for(address)
+    assert configs[0]["mac"] != configs[1]["mac"]
 
 
 def test_mininet_values_expose_every_attachment_host(two_radio_plan) -> None:
@@ -449,6 +485,27 @@ def test_radio_hardware_is_patched_into_the_chart_config(two_radio_plan) -> None
     o1 = values["o1Config"]["o1-config.xml"]
     assert "<network_interface>0000:01:00.2</network_interface>" in o1
     assert "<network_interface>0000:01:00.1</network_interface>" not in o1
+
+
+def test_the_configured_cell_centre_reaches_both_datastores() -> None:
+    """A site that tunes elsewhere must not deploy the reference frequency."""
+    from runner import config as config_mod
+    from tests.conftest import reference_config
+
+    raw = reference_config()
+    raw["gnbs"][0]["radio"].update(dl_arfcn=632192, band=77)
+    plan = addressing.build(config_mod.parse(raw))
+    values = gnb_render.render(plan, plan.pairs[0])
+
+    o1 = values["o1Config"]["o1-config.xml"]
+    assert "<arfcnDL>632192</arfcnDL>" in o1
+    assert "<arfcnUL>632192</arfcnUL>" in o1
+    assert "<band>77</band>" in o1
+    assert "<arfcnDL>623334</arfcnDL>" not in o1
+
+    config = yaml.safe_load(values["config"]["gnb-config.yml"])
+    assert config["cell_cfg"]["dl_arfcn"] == 632192
+    assert config["cell_cfg"]["band"] == 77
 
 
 # --------------------------------------------------------------------------- #

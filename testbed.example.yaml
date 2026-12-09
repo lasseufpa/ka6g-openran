@@ -218,6 +218,17 @@ transport:
 #                                  every gNB that talks to it must be direct too
 #
 # The switch names must exist in `transport.topology`.
+#
+# `direct_host_start` (optional) is the first host offset, inside this core's
+# N2/N3 blocks, that a DIRECT-mode gNB may use; each radio of the core takes the
+# next one.  Default 96, i.e. the first radio gets 172.21.6.96/22.  Move it when
+# the site's L2 is not empty -- another testbed, a physical gNB or any machine
+# left running there can already own an address inside these blocks.  Nothing in
+# the cluster can see such a host (it is not a pod, so no pod/NAD/netns query
+# finds it), and a duplicate N2 address makes Open5GS refuse the second NG Setup
+# from that address, so the gNB never attaches.  The value must stay above the
+# AMF (94) / UPF (95) offsets and leave one address per radio below 200 (the
+# transport gateway offset).
 # -----------------------------------------------------------------------------
 cores:
   - id: core1
@@ -227,6 +238,7 @@ cores:
     attach:
       amf: s5
       upf: s6
+    # direct_host_start: 120
 
 # -----------------------------------------------------------------------------
 # gNBs.  Each entry names the core it serves: that single link decides the AMF
@@ -296,6 +308,12 @@ gnbs:
       pci: 1
       slices: [1, 2, 3] # SSTs served; the first one is the default slice
 
+      # --- cell centre (optional; unset = the chart's 623334 / n78) --------
+      # `dl_arfcn` is the NR-ARFCN the gNB tunes to: 623334 = 3350.01 MHz in
+      # n78. `band` must agree with it -- neither is derived from the other.
+      dl_arfcn: 623334
+      band: 78
+
       # --- hardware this RADIO uses (not the machine's) --------------------
       # `pf` is which NIC on the node carries this fronthaul.  It is per radio
       # so a node can host two gNBs on two NICs (or two VFs of one NIC): they
@@ -347,6 +365,8 @@ gnbs:
   #     tac: 1
   #     gnb_id: 414
   #     pci: 4
+  #     dl_arfcn: 623334          # cell centre (NR-ARFCN); 623334 = 3350.01 MHz
+  #     band: 78                  # NR band, must agree with dl_arfcn
   #     pf: ens1f0
   #     vf_pci: "0000:01:00.3"
   #     sriov_resource: openshift.io/ocududpdkresource

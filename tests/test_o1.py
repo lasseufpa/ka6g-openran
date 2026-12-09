@@ -179,10 +179,19 @@ def test_a_renamed_gnb_releases_its_old_registration() -> None:
 
 
 def _step_names(raw: dict) -> list[str]:
-    from runner.steps import build_deploy, outdir_default
+    from pathlib import Path
+
+    from runner.render import xapps as xapps_render
+    from runner.steps import build_deploy
 
     plan = addressing.build(config.parse(raw))
-    return build_deploy(plan, outdir_default()).step_names()
+    # The descriptors are passed explicitly.  The default would read
+    # `runner/generated/xapps/descriptors.json`, a gitignored artifact of
+    # whichever scenario was rendered last, so this list would otherwise depend
+    # on the developer's previous run (and fail with KeyError on any xApp the
+    # stale file does not know).
+    descriptors = xapps_render.render(plan)
+    return build_deploy(plan, Path("/tmp"), descriptors=descriptors).step_names()
 
 
 def test_o1_registration_runs_after_the_radio_and_before_nori() -> None:

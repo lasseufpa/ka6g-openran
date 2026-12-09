@@ -280,6 +280,22 @@ def test_the_nads_are_built_on_the_node_that_attaches_them() -> None:
     assert masters == {"ocudu-gnb-n2": "ens18", "ocudu-gnb-n3": "ens20"}
 
 
+def test_split_nads_pin_a_deterministic_mac() -> None:
+    """A split deployment keeps the same IP<->MAC pair as the monolithic one.
+
+    The NADs are shared between the two shapes (same names, same addresses), so
+    switching a gNB from monolithic to cu-du must not change its MAC: the core's
+    cached ARP entry has to stay valid across that switch too.
+    """
+    from runner.render.gnb import mac_for
+
+    rendered = render_all(_plan(), e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+    for nad in rendered["gnb/gnb1/nads.yaml"]:
+        config = json.loads(nad["spec"]["config"])
+        address = config["ipam"]["addresses"][0]["address"]
+        assert config["mac"] == mac_for(address)
+
+
 def test_only_the_function_that_owns_a_plane_attaches_its_nad() -> None:
     plan = _plan()
     rendered = render_all(plan, e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
@@ -358,6 +374,25 @@ def test_the_du_keeps_the_radio_and_drops_the_central_unit() -> None:
     assert cell["network_interface"] == "0000:01:00.1"
     assert cell["ru_mac_addr"] == "02:00:00:00:00:01"
     assert "-a 0000:01:00.1" in du["hal"]["eal_args"]
+
+
+def test_the_du_tunes_to_the_configured_cell_centre() -> None:
+    """The split DU must not fall back to the chart's reference frequency."""
+    raw = split_config()
+    raw["gnbs"][0]["radio"].update(dl_arfcn=632192, band=77)
+    plan = addressing.build(config.parse(raw))
+
+    du = _configs(plan)["du"]
+    assert du["cell_cfg"]["dl_arfcn"] == 632192
+    assert du["cell_cfg"]["band"] == 77
+
+    xml = _nrm(plan, "du")
+    assert "<arfcnDL>632192</arfcnDL>" in xml
+    assert "<arfcnUL>632192</arfcnUL>" in xml
+    assert "<band>77</band>" in xml
+    # The CU halves have no cell, so their datastores must not gain one.
+    for role in ("cu_cp", "cu_up"):
+        assert "<arfcnDL>632192</arfcnDL>" not in _nrm(plan, role)
 
 
 def test_the_du_asks_for_the_radio_hardware() -> None:

@@ -355,6 +355,19 @@ class Core:
     amf_attach: str | None = None
     #: Switch the UPF's N3 host attaches to, or ``None`` for direct.
     upf_attach: str | None = None
+    #: First host offset, inside this core's N2/N3 blocks, that a DIRECT-mode
+    #: gNB may use; each radio of the core takes the next one.  ``None`` keeps
+    #: the default (``addressing.GNB_DIRECT_HOST``).
+    #:
+    #: It exists because the core's subnets are not necessarily empty: another
+    #: testbed, a physical gNB or a machine left running on the site's L2 can
+    #: already own an address there.  Nothing in the cluster can see such a
+    #: host (it is not a pod, so no pod/NAD/netns query finds it), and a
+    #: duplicate N2 address makes Open5GS refuse the second NG Setup from that
+    #: address -- the gNB then never attaches.  Moving this start is the
+    #: supported way out; the value must stay inside the block and clear of the
+    #: AMF/UPF/gateway offsets.
+    direct_host_start: int | None = None
 
     @property
     def amf_via_transport(self) -> bool:
@@ -484,6 +497,14 @@ class Radio:
     sriov_resource: str | None = None
     #: MAC presented to the O-RU.
     ru_mac: str | None = None
+    #: NR-ARFCN of the cell centre -- the value OCUDU actually tunes to
+    #: (623334 = 3350.01 MHz in n78).  ``None`` keeps the chart's value.
+    dl_arfcn: int | None = None
+    #: NR operating band of the cell (78 = n78).  It has to agree with
+    #: ``dl_arfcn``; the runner cannot derive one from the other, so a site
+    #: that moves the cell to another band states both.  ``None`` keeps the
+    #: chart's value.
+    band: int | None = None
 
 
 @dataclass(frozen=True)
@@ -694,6 +715,24 @@ def _as_str(value: Any, where: str) -> str:
     return value.strip()
 
 
+def _as_arfcn(value: Any, where: str) -> int:
+    """An NR-ARFCN: 0..3279165 (3GPP TS 38.104, section 5.4.2.1)."""
+    arfcn = _as_int(value, where)
+    if not 0 <= arfcn <= 3_279_165:
+        raise ConfigError(
+            f"{where}: {arfcn} is outside the NR-ARFCN range 0..3279165"
+        )
+    return arfcn
+
+
+def _as_band(value: Any, where: str) -> int:
+    """An NR operating band number, n1..n256."""
+    band = _as_int(value, where)
+    if not 1 <= band <= 256:
+        raise ConfigError(f"{where}: {band} is not an NR band number (1..256)")
+    return band
+
+
 #: Why each real-radio key is refused on a simulated gNB.  Used verbatim in the
 #: error, so the message says what the runner would otherwise have ignored.
 _SIMULATED_REFUSAL = {
@@ -702,6 +741,8 @@ _SIMULATED_REFUSAL = {
     "vf_pci": "SR-IOV VF",
     "sriov_resource": "SR-IOV resource",
     "ru_mac": "radio unit MAC",
+    "dl_arfcn": "cell centre of its own (the UERANSIM chart fixes it)",
+    "band": "operating band of its own (the UERANSIM chart fixes it)",
     "gnb_id": "identity of its own (UERANSIM derives it from its position in "
     "the release)",
     "pci": "cell identity of its own (UERANSIM derives it from its position in "
@@ -1143,7 +1184,16 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
         data = _require_mapping(item, where)
         _reject_unknown(
             data,
-            {"id", "namespace", "node", "control_node", "upf_node", "transport", "attach"},
+            {
+                "id",
+                "namespace",
+                "node",
+                "control_node",
+                "upf_node",
+                "transport",
+                "attach",
+                "direct_host_start",
+            },
             where,
         )
         core_id = _as_str(_require(data, "id", where), f"{where}.id")
@@ -1198,6 +1248,13 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
                 ),
                 amf_attach=amf_attach,
                 upf_attach=upf_attach,
+                direct_host_start=(
+                    _as_int(
+                        data["direct_host_start"], f"{where}.direct_host_start"
+                    )
+                    if data.get("direct_host_start") is not None
+                    else None
+                ),
             )
         )
     return tuple(cores)
@@ -1205,7 +1262,15 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
 
 def _parse_radio(raw: Any, where: str, *, simulated: bool) -> Radio:
     data = _require_mapping(raw if raw is not None else {}, where)
-    hardware_keys = {"frontend", "pf", "vf_pci", "sriov_resource", "ru_mac"}
+    hardware_keys = {
+        "frontend",
+        "pf",
+        "vf_pci",
+        "sriov_resource",
+        "ru_mac",
+        "dl_arfcn",
+        "band",
+    }
     identity_keys = {"gnb_id", "pci"}
     allowed = {"plmn", "tac", "slices"}
     allowed |= set() if simulated else hardware_keys | identity_keys
@@ -1241,6 +1306,12 @@ def _parse_radio(raw: Any, where: str, *, simulated: bool) -> Radio:
             raise ConfigError(
                 f"{where}.ru_mac: {ru_mac!r} is not a MAC address (aa:bb:cc:dd:ee:ff)"
             )
+    dl_arfcn = (
+        _as_arfcn(data["dl_arfcn"], f"{where}.dl_arfcn")
+        if "dl_arfcn" in data
+        else None
+    )
+    band = _as_band(data["band"], f"{where}.band") if "band" in data else None
     return Radio(
         plmn=parse_plmn(data.get("plmn", DEFAULT_PLMN), f"{where}.plmn"),
         tac=_as_int(data.get("tac", DEFAULT_TAC), f"{where}.tac"),
@@ -1271,6 +1342,8 @@ def _parse_radio(raw: Any, where: str, *, simulated: bool) -> Radio:
             else None
         ),
         ru_mac=ru_mac,
+        dl_arfcn=dl_arfcn,
+        band=band,
     )
 
 

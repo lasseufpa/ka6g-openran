@@ -150,6 +150,31 @@ def test_stating_the_vf_in_both_places_is_refused() -> None:
     assert "state it in one place" in str(excinfo.value)
 
 
+def test_a_radio_can_state_its_cell_centre() -> None:
+    """`dl_arfcn` is the cell centre; `band` is the band it belongs to."""
+    raw = reference_config()
+    raw["gnbs"][0]["radio"].update(dl_arfcn=632192, band=78)
+    radio = config.parse(raw).gnbs[0].radio
+    assert radio.dl_arfcn == 632192
+    assert radio.band == 78
+
+
+def test_an_arfcn_outside_the_nr_range_is_refused() -> None:
+    raw = reference_config()
+    raw["gnbs"][0]["radio"]["dl_arfcn"] = 4_000_000
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.parse(raw)
+    assert "outside the NR-ARFCN range" in str(excinfo.value)
+
+
+def test_a_band_outside_the_nr_bands_is_refused() -> None:
+    raw = reference_config()
+    raw["gnbs"][0]["radio"]["band"] = 0
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.parse(raw)
+    assert "not an NR band number" in str(excinfo.value)
+
+
 # --------------------------------------------------------------------------- #
 # the converge script
 # --------------------------------------------------------------------------- #

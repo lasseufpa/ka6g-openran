@@ -122,3 +122,101 @@ def test_the_final_assertion_keeps_its_summary_output() -> None:
     body = assert_healthy["container"]["args"][0]
     assert "verify-gnb-function.sh@" in body
     assert 'GNB_FUNCTION="$gnb_fn"' in body
+
+
+# ---------------------------------------------------------------------------
+# N2 is confirmed by the AMF, not only by the kernel (2026-12-07).
+#
+# `ss`/`/proc/net/sctp/assocs` reported the N2 association as ESTABLISHED for
+# hours while the AMF held zero gNBs and refused every reconnect, so both gNB
+# gates said `healthy` for a gNB that was not attached to the core at all. The
+# witness must stay in lib.sh (shared by both gates) and must never turn an
+# unreadable AMF into a failure verdict.
+# ---------------------------------------------------------------------------
+LIB = REPO / "ops" / "scripts" / "lib.sh"
+
+
+def test_both_gnb_gates_ask_the_amf_before_trusting_the_sctp_table() -> None:
+    for gate in (GATE, REPO / "ops" / "scripts" / "verify-gnb.sh"):
+        body = gate.read_text(encoding="utf-8")
+        assert "gnb_n2_is_stale" in body, gate.name
+    # The verdict it maps to is the actionable one (remediate.sh restarts the
+    # Deployment named by GNB_DEPLOY for it).
+    assert 'echo "gate:gnb-n2"' in GATE.read_text(encoding="utf-8")
+
+
+def _amf_call(log_text: str = "", metrics: str = "") -> str:
+    """Run one lib.sh AMF helper against a stubbed `kubectl`.
+
+    The stub answers `logs` with $STUB_LOG and `exec ... curl` with $STUB_METRICS,
+    so the parsing is exercised exactly as written, without a cluster.
+    """
+    script = (
+        f'. "{LIB}" >/dev/null 2>&1\n'
+        "kubectl() {\n"
+        '  case "$*" in\n'
+        '    *logs*) printf "%s\\n" "$STUB_LOG" ;;\n'
+        '    *exec*) printf "%s\\n" "$STUB_METRICS" ;;\n'
+        "  esac\n"
+        "}\n"
+        'amf_n2_verdict 172.21.6.96\n'
+    )
+    done = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "STUB_LOG": log_text,
+            "STUB_METRICS": metrics,
+            "GNB_E2_PEER_PORT": "36421",
+            "GNB_N2_RECHECK": "0",
+        },
+    )
+    return done.stdout.strip().splitlines()[-1] if done.stdout.strip() else ""
+
+
+def test_a_refusal_after_an_acceptance_is_read_as_refused() -> None:
+    log = (
+        "12/07 18:27:29.773: [amf] INFO: gNB-N2 accepted[172.21.6.96]:49538 in ng-path module\n"
+        "12/07 18:28:03.096: [amf] INFO: gNB-N2[172.21.6.96] connection refused!!!\n"
+    )
+    assert _amf_call(log_text=log) == "refused"
+    # ... and the other order is a healthy attach.
+    assert _amf_call(log_text="\n".join(reversed(log.splitlines()))) == "accepted"
+
+
+def test_another_gnbs_traffic_is_not_mistaken_for_ours() -> None:
+    """A second gNB on the same AMF must not decide this gNB's verdict.
+
+    The address is matched with its closing bracket, so `172.21.6.97` (and the
+    prefix-sharing `172.21.6.971`) cannot match `172.21.6.96`.
+    """
+    log = (
+        "12/07 18:26:46.552: [amf] INFO: gNB-N2[172.21.6.97] connection refused!!!\n"
+        "12/07 18:27:08.593: [amf] INFO: gNB-N2 accepted[172.21.6.971]:47418 in ng-path module\n"
+    )
+    assert _amf_call(log_text=log) == "absent"
+
+
+def test_an_empty_window_is_not_a_failure() -> None:
+    """A 46-hour-old attach logs nothing in the window: the log must not vote."""
+    assert _amf_call(log_text="") == "absent"
+
+
+def test_an_unreadable_amf_is_never_a_failure() -> None:
+    """`unknown`, not `refused`/`0`: a broken measurement must not restart a gNB."""
+    script = (
+        f'. "{LIB}" >/dev/null 2>&1\n'
+        "kubectl() { return 1; }\n"
+        'printf "%s|%s|%s\\n" "$(amf_n2_verdict 172.21.6.96)" '
+        '"$(amf_gnb_count || echo EMPTY)" "$(gnb_n2_is_stale)"\n'
+    )
+    done = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "GNB_E2_PEER_PORT": "36421", "GNB_N2_RECHECK": "0"},
+    )
+    assert done.stdout.strip().splitlines()[-1] == "unknown|EMPTY|unknown"
+

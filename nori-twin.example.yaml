@@ -81,6 +81,11 @@ cores:
     namespace: core
     control_node: worker-1
     upf_node: worker-1
+    # First host offset inside the core's N2/N3 blocks for a DIRECT-mode gNB
+    # (default 96).  Move it when the site's L2 already carries hosts in that
+    # range: a duplicate N2 address makes Open5GS refuse the gNB's NG Setup, so
+    # it never attaches -- and nothing inside the cluster can see such a host.
+    # direct_host_start: 120
 
 gnbs:
   # The real radio only. No `attach`: with the transport disabled every plane is

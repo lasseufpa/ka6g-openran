@@ -622,6 +622,10 @@ def test_derived_ids_and_release_names_are_unique() -> None:
             lambda g: g["radio"].update(vf_pci="0000:01:00.1"),
             "a simulated gNB has no SR-IOV VF",
         ),
+        (
+            lambda g: g["radio"].update(dl_arfcn=632192),
+            "a simulated gNB has no cell centre of its own",
+        ),
         (lambda g: g.update(count=0), "needs at least one gNB"),
         (lambda g: g["ues"].update(podSize=0), "podSize: must be >= 1"),
         (lambda g: g["ues"].update(count=-1), "count: must be >= 0"),

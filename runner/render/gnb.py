@@ -244,6 +244,8 @@ def nad(
         "type": "macvlan",
         "master": master,
         "mode": "bridge",
+        # PINNED, not random -- see mac_for().
+        "mac": mac_for(address),
         "ipam": ipam,
     }
     return {
@@ -253,6 +255,31 @@ def nad(
         # The chart/CNI expects the CNI config as a JSON *string*.
         "spec": {"config": _json_string(config)},
     }
+
+
+def mac_for(address: str) -> str:
+    """A deterministic, locally-administered MAC for one static NAD address.
+
+    WHY (2026-12-07): macvlan invents a random MAC per pod SANDBOX while the
+    address is static, so every pod recreation invalidates every peer's ARP
+    entry for that address -- the entries are keyed by IP and keep pointing at
+    the previous pod's MAC. Observed on the live testbed: after the AMF was
+    recreated, the gNB's neighbour entry for 172.21.6.94 was a dead MAC, its N2
+    connect timed out, and the gNB re-opened NGAP associations until Open5GS
+    dropped the duplicate. Deriving the MAC from the address makes the
+    IP<->MAC pair stable for the lifetime of the address, so a cached entry
+    stays VALID across restarts of either side.
+
+    The 02 prefix sets the locally-administered and unicast bits; the last three
+    octets come from the address, which the addressing plan keeps unique. A
+    ``/prefix`` suffix (the NAD stores "addr/len") is ignored.
+    """
+    parts = address.split("/", 1)[0].split(".")
+    if len(parts) != 4 or any(not p.isdigit() for p in parts):
+        raise RenderError(f"cannot derive a MAC address from {address!r}")
+    o2, o3, o4 = (int(p) for p in parts[1:])
+    return f"02:aa:00:{o2:02x}:{o3:02x}:{o4:02x}"
+
 
 
 def _json_string(value: Any) -> str:
@@ -392,6 +419,41 @@ def _patch_gnb_text(
     if eal:
         replacements.append((str(eal), _eal_args(dpdk_pci), "EAL args"))
 
+    # The cell centre is a property of the RADIO: the chart ships one ARFCN and
+    # one band, and a site that tunes elsewhere must not deploy the reference
+    # frequency.  Both leaves live under `cell_cfg`; a layout change is an
+    # error, never a silent fallback to the chart's value.
+    cell = parsed.get("cell_cfg") or {}
+    if radio.dl_arfcn is not None:
+        old_arfcn = cell.get("dl_arfcn")
+        if old_arfcn is None:
+            raise RenderError(
+                f"{where}: could not patch the non-O1 config (dl_arfcn): no "
+                f"cell_cfg.dl_arfcn leaf found. The chart's layout changed - "
+                f"update runner/render/gnb.py rather than deploying a wrong "
+                f"frequency."
+            )
+        if int(old_arfcn) != radio.dl_arfcn:
+            replacements.append(
+                (
+                    f"dl_arfcn: {old_arfcn}",
+                    f"dl_arfcn: {radio.dl_arfcn}",
+                    "downlink ARFCN",
+                )
+            )
+    if radio.band is not None:
+        old_band = cell.get("band")
+        if old_band is None:
+            raise RenderError(
+                f"{where}: could not patch the non-O1 config (band): no "
+                f"cell_cfg.band leaf found. The chart's layout changed - "
+                f"update runner/render/gnb.py rather than deploying a wrong band."
+            )
+        if int(old_band) != radio.band:
+            replacements.append(
+                (f"band: {old_band}", f"band: {radio.band}", "band")
+            )
+
     patched = content
     for old, new, label in replacements:
         if old not in patched:
@@ -496,6 +558,28 @@ def _patched_o1_config(pair: PairPlan) -> dict[str, str]:
                 f"<ru_mac_addr>{radio.ru_mac}</ru_mac_addr>",
                 "OFH RU MAC",
             )
+        )
+
+    # The cell centre: TDD (n78) uses one ARFCN for both directions, exactly as
+    # the chart's datastore does, so both leaves move together.
+    if radio.dl_arfcn is not None:
+        substitutions.append(
+            (
+                r"<arfcnDL>\d+</arfcnDL>",
+                f"<arfcnDL>{radio.dl_arfcn}</arfcnDL>",
+                "DL ARFCN",
+            )
+        )
+        substitutions.append(
+            (
+                r"<arfcnUL>\d+</arfcnUL>",
+                f"<arfcnUL>{radio.dl_arfcn}</arfcnUL>",
+                "UL ARFCN",
+            )
+        )
+    if radio.band is not None:
+        substitutions.append(
+            (r"<band>\d+</band>", f"<band>{radio.band}</band>", "band")
         )
 
     counts = {label: 0 for _, _, label in substitutions}

@@ -319,11 +319,17 @@ gnbs:
       gnb_id: 411
       pci: 1
       slices: [1, 2, 3]
+      dl_arfcn: 623334     # cell centre: 623334 = 3350.01 MHz in n78
+      band: 78             # NR band, must agree with dl_arfcn
       pf: ens1f0
       vf_pci: "0000:01:00.1"
       sriov_resource: openshift.io/ocududpdkresource
       ru_mac: "02:00:00:00:00:01"
 ```
+
+`radio.dl_arfcn` / `radio.band` are optional: unset, the chart's 623334 / n78
+is kept. Both are written into the O1 datastore (and the non-O1 config) of the
+monolithic gNB and the split DU.
 
 Only `ocudu + monolithic + oran` is currently implemented. Add another radio
 by adding another `gnbs[]` entry. The runner refuses duplicate VFs or O-RU MAC

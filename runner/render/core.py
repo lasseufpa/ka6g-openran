@@ -22,6 +22,7 @@ from typing import Any
 from ..addressing import AddressPlan, CorePlan, PairPlan
 from ..errors import RenderError
 from .credentials import SIM_UE_KEY, SIM_UE_OPC
+from .gnb import mac_for
 
 #: DNNs of the UE pools.  These are part of the 5G payload config, not of the
 #: cluster, so they are constants here rather than user knobs.
@@ -95,6 +96,10 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
             "type": "macvlan",
             "master": testbed.cni_iface(core.control_node),
             "mode": "bridge",
+            # Deterministic, like the gNB's NADs (render/gnb.py::mac_for): a
+            # random MAC per pod sandbox would invalidate the radio's cached
+            # entry for this static address on every core pod recreation.
+            "mac": mac_for(amf_ip),
             "ipamType": "static",
             "ipAdd": amf_ip,
             "netmask": amf_mask,
@@ -106,6 +111,7 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
             "type": "macvlan",
             "master": testbed.cni_iface(core.upf_node),
             "mode": "bridge",
+            "mac": mac_for(upf_ip),
             "ipamType": "static",
             "ipAdd": upf_ip,
             "netmask": upf_mask,
