@@ -1014,9 +1014,18 @@ def _gnb_step(
             f"{gnb.namespace} (core {pair.pair.core.id})"
         ),
         commands=(
-            Command(
-                argv=("kubectl", "apply", "-f", str(nads)),
-                note="NADs must exist before the pod: the CNI never retries",
+            # A `pod-net` gNB attaches no NAD: it dials the core's pinned
+            # ClusterIP over the pod network. Applying an empty list would fail
+            # (`no objects passed to apply`) and take the helm upgrade with it.
+            *(
+                (
+                    Command(
+                        argv=("kubectl", "apply", "-f", str(nads)),
+                        note="NADs must exist before the pod: the CNI never retries",
+                    ),
+                )
+                if pair.needs_core_nad
+                else ()
             ),
             Command(
                 argv=(

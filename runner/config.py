@@ -368,6 +368,14 @@ class Core:
     #: supported way out; the value must stay inside the block and clear of the
     #: AMF/UPF/gateway offsets.
     direct_host_start: int | None = None
+    #: PINNED ClusterIPs of the core's N2/N3 rendezvous Services, for gNBs whose
+    #: ``n2n3`` is ``pod-net``.  They must be free addresses in the cluster's
+    #: service CIDR: the gNB's config carries them as literals (the O1 datastore
+    #: types ``remoteAddress`` as an ip-address, so a Service NAME cannot be
+    #: used), and a pinned ClusterIP is what keeps those literals valid across
+    #: every NF restart.
+    n2_service_ip: str | None = None
+    n3_service_ip: str | None = None
 
     @property
     def amf_via_transport(self) -> bool:
@@ -520,6 +528,39 @@ class Ues:
     pod_size: int
 
 
+class N2N3Mode(StrEnum):
+    """How a gNB reaches the core's N2 (NGAP/SCTP) and N3 (GTP-U/UDP) endpoints.
+
+    ``core-l2`` (default) is the historic behaviour: a macvlan NAD on the node's
+    NIC, with a static address in the core's own blocks.  It is the only option
+    for a gNB that must be reachable on the site's L2 -- a physical radio box, or
+    a scenario whose transport emulation needs the traffic routed through the
+    Mininet fabric.
+
+    ``pod-net`` uses the cluster's pod network instead: the gNB dials a PINNED
+    ClusterIP published by the core's chart.  No address is taken from the
+    core's blocks, no NAD names a host NIC, and nothing on the site's L2 can
+    collide with it -- which is exactly the failure mode ``core-l2`` has (a host
+    outside the cluster holding the address the plan derived).
+
+    A `pod-net` plane is only meaningful while it is DIRECT: forwarding through
+    the emulated fabric needs the NAD, so the two cannot be combined.
+    """
+
+    CORE_L2 = "core-l2"
+    POD_NET = "pod-net"
+
+
+#: What the runner can actually deploy TODAY, per plane mode.  Split and
+#: simulated gNBs render their NADs from the same helpers but have not been
+#: converted yet, so naming `pod-net` there is refused rather than half-honoured.
+SUPPORTED_N2N3_MODES: dict[str, tuple[N2N3Mode, ...]] = {
+    "monolithic": (N2N3Mode.CORE_L2, N2N3Mode.POD_NET),
+    "cu-du": (N2N3Mode.CORE_L2,),
+    "ueransim": (N2N3Mode.CORE_L2,),
+}
+
+
 @dataclass(frozen=True)
 class Gnb:
     id: str
@@ -527,6 +568,8 @@ class Gnb:
     node: str
     core: str
     radio: Radio
+    #: How this gNB reaches the core's N2/N3 endpoints.  See :class:`N2N3Mode`.
+    n2n3: N2N3Mode = N2N3Mode.CORE_L2
     #: Which gNB software this entry deploys.  See :class:`GnbKind`.
     kind: GnbKind = GnbKind.OCUDU
     #: Where the CU/DU boundary is.  See :class:`GnbSplit`.
@@ -1193,6 +1236,8 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
                 "transport",
                 "attach",
                 "direct_host_start",
+                "n2_service_ip",
+                "n3_service_ip",
             },
             where,
         )
@@ -1253,6 +1298,16 @@ def _parse_cores(raw: Any, transport: Transport) -> tuple[Core, ...]:
                         data["direct_host_start"], f"{where}.direct_host_start"
                     )
                     if data.get("direct_host_start") is not None
+                    else None
+                ),
+                n2_service_ip=(
+                    _as_str(data["n2_service_ip"], f"{where}.n2_service_ip")
+                    if data.get("n2_service_ip") is not None
+                    else None
+                ),
+                n3_service_ip=(
+                    _as_str(data["n3_service_ip"], f"{where}.n3_service_ip")
+                    if data.get("n3_service_ip") is not None
                     else None
                 ),
             )
@@ -1555,6 +1610,7 @@ def _parse_gnbs(
                 "count",
                 "ues",
                 "traffic",
+                "n2n3",
             },
             where,
         )
@@ -1610,6 +1666,23 @@ def _parse_gnbs(
             planes=("n2", "n3"),
             switches=transport.switches if transport.enabled else (),
         )
+        # How this gNB reaches the core.  `pod-net` publishes the core through a
+        # pinned ClusterIP, so it needs the pod network to be the path: a plane
+        # forwarded through the emulated fabric needs its NAD by construction.
+        n2n3 = _choice(
+            data.get("n2n3", N2N3Mode.CORE_L2.value),
+            N2N3Mode,
+            f"{where}.n2n3",
+            SUPPORTED_N2N3_MODES[
+                "ueransim" if simulated else ("cu-du" if split is GnbSplit.CU_DU else "monolithic")
+            ],
+        )
+        if n2n3 is N2N3Mode.POD_NET and (attach_n2 or attach_n3):
+            raise ConfigError(
+                f"{where}.n2n3: 'pod-net' is only for DIRECT planes — this entry "
+                f"attaches N2/N3 to the emulated fabric, which needs the NAD. "
+                f"Use 'core-l2' (the default) for a gNB behind the transport."
+            )
         entry_id = _as_str(_require(data, "id", where), f"{where}.id")
         namespace = _as_str(
             _require(data, "namespace", where), f"{where}.namespace"
@@ -1627,6 +1700,7 @@ def _parse_gnbs(
                     node=node_name,
                     core=core_id,
                     radio=radio,
+                    n2n3=n2n3,
                     kind=kind,
                     split=split,
                     cu_cp_node=cu_cp_node,
@@ -2009,6 +2083,11 @@ def _validate(testbed: Testbed) -> list[str]:
             continue
         routed = testbed.transport.enabled and core.upf_attach is not None
         if routed:
+            continue
+        # A radio that reaches the core over the pod network does not need the
+        # underlay to be flat: N3 is routed by the cluster, not by the site's
+        # ARP domain.
+        if all(str(getattr(g.n2n3, "value", g.n2n3)) == "pod-net" for g in radios):
             continue
         gnb_nodes = {g.node for g in radios}
         if core.upf_node not in gnb_nodes:

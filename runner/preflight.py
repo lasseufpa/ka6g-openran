@@ -358,16 +358,20 @@ def _check_duplicate_addresses(plan: AddressPlan, sh: Runner, result: Preflight)
     clashes: list[str] = []
     planned: set[str] = set()
     for pair in plan.pairs:
-        planned |= {
-            _addr(pair.amf_n2_ip),
-            _addr(pair.upf_n3_ip),
-            _addr(pair.gnb_direct_n2_ip),
-            _addr(pair.gnb_direct_n3_ip),
-            _addr(pair.gnb_access_n2_ip),
-            _addr(pair.gnb_access_n3_ip),
-            _addr(pair.mininet_n2_gw_ip),
-            _addr(pair.mininet_n3_gw_ip),
-        }
+        # A `pod-net` gNB holds no address from the core's blocks, so there is
+        # nothing of its own to compare with the live NADs (its rendezvous is a
+        # ClusterIP, not a NAD address).
+        own = [
+            pair.amf_n2_ip,
+            pair.upf_n3_ip,
+            pair.gnb_direct_n2_ip,
+            pair.gnb_direct_n3_ip,
+            pair.gnb_access_n2_ip,
+            pair.gnb_access_n3_ip,
+            pair.mininet_n2_gw_ip,
+            pair.mininet_n3_gw_ip,
+        ]
+        planned |= {_addr(one) for one in own if one}
     # Planned addresses that already exist are fine if they belong to this
     # deployment (idempotent re-apply); a clash between two *planned* addresses
     # is caught earlier by addressing._assert_consistent.  What matters here is

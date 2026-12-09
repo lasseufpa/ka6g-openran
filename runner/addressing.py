@@ -47,7 +47,7 @@ import ipaddress
 from dataclasses import dataclass
 
 from . import fabric
-from .config import Core, GnbKind, Pair, Testbed
+from .config import Core, Gnb, GnbKind, Pair, Testbed
 from .errors import ConfigError
 
 #: First /22 handed out.  172.21.4.0/22 is the reference deployment's N2 block.
@@ -131,6 +131,12 @@ class CorePlan:
     sim_ue_start_imsi: str | None = None
     sim_ue_count: int = 0
 
+    #: PINNED ClusterIPs of the core's N2/N3 rendezvous Services.  Only set when
+    #: the core declares them; a gNB with ``n2n3: pod-net`` requires them, and
+    #: they are what the gNB dials instead of an address on the core's L2.
+    amf_n2_service_ip: str | None = None
+    upf_n3_service_ip: str | None = None
+
     @property
     def amf_switch(self) -> str | None:
         """Switch the AMF's N2 host attaches to, or ``None`` for direct."""
@@ -187,9 +193,11 @@ class PairPlan:
     #: 1-based position of this gNB among the radios attached to the same core.
     index_in_core: int
 
-    # Addresses of *this* gNB inside its core's blocks (direct mode).
-    gnb_direct_n2_ip: str
-    gnb_direct_n3_ip: str
+    # Addresses of *this* gNB inside its core's blocks (direct mode).  ``None``
+    # when the gNB reaches the core over the pod network (`n2n3: pod-net`): that
+    # mode takes no address from the core's blocks at all.
+    gnb_direct_n2_ip: str | None
+    gnb_direct_n3_ip: str | None
 
     # Emulated-access side (gNB <-> Mininet pod).
     n2_access_net: str
@@ -225,6 +233,34 @@ class PairPlan:
     @property
     def n3_block(self) -> str:
         return self.core_plan.n3_block
+
+    @property
+    def uses_pod_network(self) -> bool:
+        """True when this gNB reaches the core over the pod network.
+
+        Such a gNB takes NO address from the core's blocks, so the plan holds
+        none for it and the renderer emits no N2/N3 NAD: the core is reached
+        through a pinned ClusterIP instead (see ``amf_target``).
+        """
+        return str(getattr(self.pair.gnb.n2n3, "value", self.pair.gnb.n2n3)) == "pod-net"
+
+    @property
+    def amf_target(self) -> str:
+        """The address this gNB's N2 (NGAP) socket dials -- bare, no prefix."""
+        if self.uses_pod_network:
+            return self.core_plan.amf_n2_service_ip or ""
+        return _addr_only(self.amf_n2_ip)
+
+    @property
+    def upf_target(self) -> str:
+        """The address this gNB's N3 (GTP-U) socket dials -- bare, no prefix."""
+        if self.uses_pod_network:
+            return self.core_plan.upf_n3_service_ip or ""
+        return _addr_only(self.upf_n3_ip)
+
+    @property
+    def needs_core_nad(self) -> bool:
+        return not self.uses_pod_network
 
     @property
     def amf_n2_ip(self) -> str:
@@ -315,15 +351,15 @@ class PairPlan:
     # direct plane (or the reverse) in one template and the other in another.
     @property
     def gnb_n2_ip(self) -> str:
-        return (
-            self.gnb_access_n2_ip if self.uses_transport_n2 else self.gnb_direct_n2_ip
-        )
+        if self.uses_transport_n2:
+            return self.gnb_access_n2_ip
+        return self.gnb_direct_n2_ip or ""
 
     @property
     def gnb_n3_ip(self) -> str:
-        return (
-            self.gnb_access_n3_ip if self.uses_transport_n3 else self.gnb_direct_n3_ip
-        )
+        if self.uses_transport_n3:
+            return self.gnb_access_n3_ip
+        return self.gnb_direct_n3_ip or ""
 
     @property
     def sim_ues(self) -> int:
@@ -368,6 +404,20 @@ def _n2(octet: int, host: int) -> str:
 
 def _n3(octet: int, host: int) -> str:
     return f"172.21.{octet}.{host}/{PREFIX}"
+
+
+def _uses_pod_network(gnb: Gnb) -> bool:
+    """True when this gNB reaches the core over the pod network.
+
+    Decided *before* an address is allocated: a `pod-net` gNB takes none from
+    the core's blocks, so the plan must not reserve one for it either.
+    """
+    return str(getattr(gnb.n2n3, "value", gnb.n2n3)) == "pod-net"
+
+
+def _addr_only(cidr: str) -> str:
+    """Strip the prefix length: the gNB configs take a bare address."""
+    return cidr.split("/", 1)[0]
 
 
 def _imsi(plmn: str, core_ordinal: int, msin_offset: int) -> str:
@@ -467,6 +517,8 @@ def build(testbed: Testbed) -> AddressPlan:
             upf_n3_ip=_n3(n3_octet, UPF_HOST),
             mininet_n2_gw_ip=_n2(n2_octet, MININET_HOST),
             mininet_n3_gw_ip=_n3(n3_octet, MININET_HOST),
+            amf_n2_service_ip=core.n2_service_ip,
+            upf_n3_service_ip=core.n3_service_ip,
             ue_pool_data=f"10.{43 + 2 * ordinal}.0.0/16",
             ue_pool_ims=f"10.{44 + 2 * ordinal}.0.0/16",
             webui_nodeport=WEBUI_NODEPORT_BASE + NODEPORT_STRIDE * (ordinal - 1),
@@ -526,8 +578,12 @@ def build(testbed: Testbed) -> AddressPlan:
                 pair=pair,
                 core_plan=core_plan,
                 index_in_core=index_in_core,
-                gnb_direct_n2_ip=_n2(n2_octet, gnb_host),
-                gnb_direct_n3_ip=_n3(n3_octet, gnb_host),
+                gnb_direct_n2_ip=(
+                    None if _uses_pod_network(gnb) else _n2(n2_octet, gnb_host)
+                ),
+                gnb_direct_n3_ip=(
+                    None if _uses_pod_network(gnb) else _n3(n3_octet, gnb_host)
+                ),
                 n2_access_net=f"{n2_access}",
                 n3_access_net=f"{n3_access}",
                 gnb_access_n2_ip=f"{n2_access.network_address + GNB_ACCESS_HOST}/24",
@@ -573,9 +629,11 @@ def _static_addresses(plan: AddressPlan) -> list[tuple[str, str]]:
         ]
     for p in plan.pairs:
         label = f"gNB {p.pair.gnb.id}"
+        if p.gnb_direct_n2_ip:
+            out.append((f"{label} N2 (direct)", p.gnb_direct_n2_ip))
+        if p.gnb_direct_n3_ip:
+            out.append((f"{label} N3 (direct)", p.gnb_direct_n3_ip))
         out += [
-            (f"{label} N2 (direct)", p.gnb_direct_n2_ip),
-            (f"{label} N3 (direct)", p.gnb_direct_n3_ip),
             (f"{label} access N2", p.gnb_access_n2_ip),
             (f"{label} access N3", p.gnb_access_n3_ip),
             (f"{label} <->AMF link", p.gnb_amf_link_ip),
@@ -589,6 +647,23 @@ def _static_addresses(plan: AddressPlan) -> list[tuple[str, str]]:
 def _assert_consistent(plan: AddressPlan) -> None:
     """Fail loudly on any collision.  Called before a single command runs."""
     errors: list[str] = []
+
+    # 0a. A gNB that reaches the core over the pod network dials a pinned
+    #     ClusterIP; without one there is nothing to dial, and the gNB would come
+    #     up with an empty AMF address.
+    for p in plan.pairs:
+        if not p.uses_pod_network:
+            continue
+        if not p.core_plan.amf_n2_service_ip:
+            errors.append(
+                f"gNB {p.pair.gnb.id}: n2n3 is 'pod-net' but core "
+                f"{p.core_plan.core.id} declares no n2_service_ip to dial"
+            )
+        if not p.core_plan.upf_n3_service_ip:
+            errors.append(
+                f"gNB {p.pair.gnb.id}: n2n3 is 'pod-net' but core "
+                f"{p.core_plan.core.id} declares no n3_service_ip to dial"
+            )
 
     # 0. A core that moves its direct-mode gNB host start must stay inside the
     #    block it allocates and clear of the offsets the core itself uses.
@@ -682,11 +757,19 @@ def describe(plan: AddressPlan) -> list[list[str]]:
     """Rows for the ``plan`` command's address table."""
     rows: list[list[str]] = []
     for p in plan.pairs:
+        # A `pod-net` gNB holds no address of its own: naming the rendezvous it
+        # dials is the useful answer, an empty cell is not.
+        gnb_n2 = (
+            f"{p.amf_target} (pod-net)" if p.uses_pod_network else p.gnb_n2_ip
+        )
+        gnb_n3 = (
+            f"{p.upf_target} (pod-net)" if p.uses_pod_network else p.gnb_n3_ip
+        )
         rows += [
             [str(p.ordinal), "AMF N2", p.amf_n2_ip, p.pair.core.namespace],
             [str(p.ordinal), "UPF N3", p.upf_n3_ip, p.pair.core.namespace],
-            [str(p.ordinal), "gNB N2", p.gnb_n2_ip, p.pair.gnb.namespace],
-            [str(p.ordinal), "gNB N3", p.gnb_n3_ip, p.pair.gnb.namespace],
+            [str(p.ordinal), "gNB N2", gnb_n2, p.pair.gnb.namespace],
+            [str(p.ordinal), "gNB N3", gnb_n3, p.pair.gnb.namespace],
             [
                 str(p.ordinal),
                 "mininet N2 gw",

@@ -396,7 +396,7 @@ def nrm_config(pair: PairPlan, entry: Component) -> str:
         # and are added below, after this substitution has run.
         (
             r"<remoteAddress>[\d.]+</remoteAddress>",
-            f"<remoteAddress>{_addr_only(pair.amf_n2_ip)}</remoteAddress>",
+            f"<remoteAddress>{pair.amf_target}</remoteAddress>",
             "AMF address",
         ),
         (
@@ -614,7 +614,7 @@ def _cu_cp_config(
     config: dict[str, Any] = {
         "cu_cp": {
             "amf": {
-                "addrs": [_addr_only(pair.amf_n2_ip)],
+                "addrs": [pair.amf_target],
                 # 0.0.0.0 so the kernel picks the NAD interface: the AMF dials
                 # the NAD address, so binding the pod IP breaks the SCTP
                 # association exactly as it does for the monolithic gNB.

@@ -151,7 +151,7 @@ def render(plan: AddressPlan, release: Release) -> dict[str, Any]:
             "pullPolicy": "IfNotPresent",
         },
         "network": {
-            "amfIp": _addr_only(core_plan.amf_n2_ip),
+            "amfIp": pair.amf_target,
             "mcc": radio.plmn.mcc,
             "mnc": radio.plmn.mnc,
             "tac": radio.tac,
