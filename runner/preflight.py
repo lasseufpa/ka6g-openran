@@ -288,6 +288,7 @@ def run(plan: AddressPlan, sh: Runner) -> Preflight:
 
     # -- address plan vs the cluster -------------------------------------- //
     _check_duplicate_addresses(plan, sh, result)
+    _check_l2_collisions(plan, sh, result)
 
     for warning in testbed.warnings:
         result.add("config-warning", False, warning, fatal=False)
@@ -358,9 +359,6 @@ def _check_duplicate_addresses(plan: AddressPlan, sh: Runner, result: Preflight)
     clashes: list[str] = []
     planned: set[str] = set()
     for pair in plan.pairs:
-        # A `pod-net` gNB holds no address from the core's blocks, so there is
-        # nothing of its own to compare with the live NADs (its rendezvous is a
-        # ClusterIP, not a NAD address).
         own = [
             pair.amf_n2_ip,
             pair.upf_n3_ip,
@@ -389,6 +387,112 @@ def _check_duplicate_addresses(plan: AddressPlan, sh: Runner, result: Preflight)
         not clashes,
         "; ".join(clashes) if clashes else f"{len(existing)} NAD addresses scanned",
     )
+
+
+# The AMF carries a macvlan interface on the radios' own L2, which makes its pod
+# the one vantage inside the cluster from which a candidate address can be
+# probed. The name is the chart's release-derived deployment name, the same one
+# ops/scripts/lib.sh uses.
+_AMF_DEPLOY = "open5gs-amf"
+
+
+def _check_l2_collisions(plan: AddressPlan, sh: Runner, result: Preflight) -> None:
+    """Refuse an address that the shared L2 already answers for.
+
+    The site's L2 is shared with equipment the cluster cannot see, so nothing the
+    API server knows can say whether a planned address is free. On 2026-12-07 two
+    foreign radios held two addresses this runner was about to hand to a gNB, and
+    the failure that followed (NG Setup refused, gNB crash loop) looked like a
+    cluster fault from every angle available in-cluster.
+
+    Two things make the answer trustworthy:
+
+    * the expected MAC is the one the NAD pins for the address
+      (``render.gnb.mac_for``), so a reply carrying OUR mac is an ordinary
+      re-apply of a working deployment -- without that distinction every
+      re-apply would report a collision;
+    * "no reply because there is no route" is NOT evidence of a free address. A
+      host without a route into the plane's subnet answers nothing at all, which
+      is exactly how the red herring started in the first place.
+    """
+    from runner.render.gnb import mac_for  # render/__init__ imports preflight
+
+    candidates: list[tuple[str, str]] = []  # (address, mac this NAD pins)
+    for pair in plan.pairs:
+        # Only a plane that sits on the core's own L2 is probeable here: a plane
+        # the transport carries lives in an address space this runner generates,
+        # and the core reaches it through the Mininet gateway rather than by ARP,
+        # so there would be no MAC evidence either way.
+        planned_pairs = []
+        if not pair.uses_transport_n2:
+            planned_pairs.append(pair.gnb_direct_n2_ip)
+        if not pair.uses_transport_n3:
+            planned_pairs.append(pair.gnb_direct_n3_ip)
+        for cidr in planned_pairs:
+            address = _addr(cidr)
+            candidates.append((address, mac_for(address).lower()))
+    if not candidates:
+        return
+
+    core = plan.cores[0].core
+    # `$3 == "0x2"` is ATF_COM: only a COMPLETE entry carries a real MAC. An
+    # unresolved entry prints 00:00:00:00:00:00, which is the signature of a
+    # probe nobody answered -- reading that as an occupant blocked a free address
+    # the first time this ran against the live L2.
+    script = (
+        "for a in " + " ".join(address for address, _ in candidates) + "; do "
+        'out=$(ping -c1 -W1 "$a" 2>&1); '
+        "m=$(awk -v ip=\"$a\" '$1==ip && $3==\"0x2\" {print $4}' /proc/net/arp); "
+        'case "$out" in '
+        '*"Network is unreachable"*) echo "$a unreachable ${m:-none}";; '
+        '*) echo "$a probed ${m:-none}";; '
+        "esac; done"
+    )
+    out = sh.capture(
+        ["kubectl", "-n", core.namespace, "exec", f"deploy/{_AMF_DEPLOY}",
+         "--", "sh", "-c", script],
+        check=False,
+    )
+    if not out:
+        result.add(
+            "addresses:l2-free",
+            False,
+            f"could not probe the L2 (no {core.namespace}/{_AMF_DEPLOY} to probe "
+            "from): the radio addresses below will be used UNVERIFIED",
+            fatal=False,
+        )
+        return
+
+    expected = dict(candidates)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 3:
+            continue
+        address, how, mac = parts
+        name = f"addresses:l2-free:{address}"
+        if how == "unreachable":
+            result.add(
+                name,
+                False,
+                f"{address}: the probe has no route here, so the L2 was NOT "
+                "checked",
+                fatal=False,
+            )
+        elif mac == "none":
+            result.add(name, True, f"{address}: nothing answers on the L2")
+        elif mac.lower() == expected.get(address):
+            result.add(
+                name,
+                True,
+                f"{address}: held by this deployment's own MAC {mac} (re-apply)",
+            )
+        else:
+            result.add(
+                name,
+                False,
+                f"{address}: answers from {mac}, which is not this deployment — "
+                f"another device holds it; move the radio (cores[].direct_host_start)",
+            )
 
 
 def _addr(cidr: str) -> str:

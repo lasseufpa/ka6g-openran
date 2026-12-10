@@ -87,21 +87,15 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
     node_selector_core = {"kubernetes.io/hostname": core.control_node}
     node_selector_upf = {"kubernetes.io/hostname": core.upf_node}
 
-    # One NAD set for the whole core: if ANY attached radio still uses the
-    # core's own L2 (a physical gNB, or a fabric path), that half must stay
-    # reachable there.
-    needs_core_l2 = any(not p.uses_pod_network for p in attached)
-
+    # One NAD set for the whole core, always on: every radio reaches these
+    # halves over the site's L2, one interface per plane.  There is no
+    # single-interface mode -- forwarding N2 and N3 through the transport
+    # topology needs a distinct port for each, and the pod network cannot be a
+    # port into the emulated fabric.
     multus: dict[str, Any] = {
         "mode": "mininet" if uses_transport else "direct",
         "amf": {
-            # A NAD is only an ADDRESS on the site's L2.  When every attached
-            # gNB reaches this half over the pod network (`n2n3: pod-net`),
-            # there is nobody to serve on that L2 -- and keeping the NAD there
-            # is actively harmful: it is the door any foreign host on the site's
-            # switch can knock on (2026-12-09: two of them kept re-connecting
-            # and raced the AMF into `Assertion 'gnb' failed`).
-            "enabled": needs_core_l2,
+            "enabled": True,
             "name": "open5gs-amf-n2",
             "namespace": core_ns,
             "type": "macvlan",
@@ -114,13 +108,9 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
             "ipamType": "static",
             "ipAdd": amf_ip,
             "netmask": amf_mask,
-            # Rendezvous for gNBs on the POD network (`n2n3: pod-net`). Empty
-            # means no Service, and only core-L2 gNBs can be served.
-            "serviceIp": core.n2_service_ip or "",
-            "serviceName": "open5gs-amf-n2-svc",
         },
         "upf": {
-            "enabled": needs_core_l2,
+            "enabled": True,
             "name": "open5gs-upf-n3",
             "namespace": core_ns,
             "type": "macvlan",
@@ -130,8 +120,6 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
             "ipamType": "static",
             "ipAdd": upf_ip,
             "netmask": upf_mask,
-            "serviceIp": core.n3_service_ip or "",
-            "serviceName": "open5gs-upf-n3-svc",
         },
     }
     if uses_transport:
@@ -209,8 +197,9 @@ def render(plan: AddressPlan, core_plan: CorePlan) -> dict[str, Any]:
                     # N3 is not dialled -- the SMF hands each radio the UPF's
                     # GTP-U address inside the PDU session, taken from whatever
                     # interface the UPF bound.  So unlike N2 there is nothing to
-                    # pin: it just has to be an address the radios can reach.
-                    "upf": {"gtpu": {"dev": "n3" if needs_core_l2 else "eth0"}},
+                    # pin: it just has to be an address the radios can reach,
+                    # which is the `n3` NAD's.
+                    "upf": {"gtpu": {"dev": "n3"}},
                     # NOTE: `config.subnetList`, not `upf.subnetList` -- the
                     # chart reads the pools from inside `config`, so a top-level
                     # key is silently ignored.

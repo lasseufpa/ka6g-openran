@@ -134,19 +134,12 @@ def render(
         "image": {"repository": f"{testbed.cluster.registry}/{OCUDU_IMAGE}"},
         "nodeSelector": {"kubernetes.io/hostname": gnb.node},
         "persistence": {"hostPath": {"path": log_path}},
-        # No N2/N3 NAD in `pod-net` mode: the core is dialled through a pinned
-        # ClusterIP over the pod network, so this pod needs no extra interface
-        # and takes no address from the core's blocks.
-        #
-        # `None` (YAML null), not an omitted key: the chart's own values.yaml
-        # ships this annotation, and Helm merges the layers -- leaving the key
-        # out would silently keep it, and the pod would ask the CNI for a NAD
-        # that no longer exists (it never starts).
-        "podAnnotations": (
-            {"k8s.v1.cni.cncf.io/networks": _networks_annotation(gnb.namespace)}
-            if pair.needs_core_nad
-            else None
-        ),
+        # One interface per plane, always: N2 and N3 each get their own NAD so
+        # the transport topology can route them to different switches, and so an
+        # outage on one does not have to be an outage on the other.
+        "podAnnotations": {
+            "k8s.v1.cni.cncf.io/networks": _networks_annotation(gnb.namespace)
+        },
         "sriovConfig": {
             "enabled": True,
             "extendedResourceName": radio.sriov_resource,
@@ -184,10 +177,6 @@ def render_nads(plan: AddressPlan, pair: PairPlan) -> list[dict[str, Any]]:
     gnb = pair.pair.gnb
     master = testbed.cni_iface(gnb.node)
     gnb_profile = profile(gnb.kind)
-
-    if not pair.needs_core_nad:
-        # `pod-net`: no NAD at all (see N2N3Mode).
-        return []
 
     if pair.uses_transport_n2:
         n2 = nad(
@@ -410,8 +399,8 @@ def _patch_gnb_text(
 
     amf = ((parsed.get("cu_cp") or {}).get("amf") or {})
     old_amf = amf.get("addr")
-    # `amf_target`, not `amf_n2_ip`: in `pod-net` mode the gNB dials the core's
-    # pinned ClusterIP instead of an address on the core's L2.
+    # `amf_target` rather than `amf_n2_ip`: the target is the bare address the
+    # socket dials, while the NAD address carries its prefix length.
     new_amf = pair.amf_target
     if old_amf and old_amf != new_amf:
         replacements.append((f"addr: {old_amf}", f"addr: {new_amf}", "AMF address"))

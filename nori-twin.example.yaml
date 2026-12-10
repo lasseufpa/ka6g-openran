@@ -81,18 +81,13 @@ cores:
     namespace: core
     control_node: worker-1
     upf_node: worker-1
-    # First host offset inside the core's N2/N3 blocks for a DIRECT-mode gNB
-    # (default 96).  Move it when the site's L2 already carries hosts in that
-    # range: a duplicate N2 address makes Open5GS refuse the gNB's NG Setup, so
-    # it never attaches -- and nothing inside the cluster can see such a host.
+    # First host offset inside the core's N2/N3 blocks for its gNBs (default
+    # 96).  Move it when the site's L2 already carries hosts in that range: a
+    # duplicate N2 address makes Open5GS refuse the gNB's NG Setup, so it never
+    # attaches -- and nothing inside the cluster can see such a host, which is
+    # why `runner preflight` probes these addresses on the L2 and refuses one
+    # that already answers.
     # direct_host_start: 120
-    #
-    # Rendezvous for gNBs that use `n2n3: pod-net` (see gnbs below): a PINNED
-    # ClusterIP, published as a Service by the core chart.  Both must be free
-    # addresses in the cluster's service CIDR.  Required only for pod-net gNBs;
-    # leave them out for a core-L2 scenario.
-    # n2_service_ip: 10.233.50.94
-    # n3_service_ip: 10.233.50.95
 
 gnbs:
   # The real radio only. No `attach`: with the transport disabled every plane is
@@ -102,15 +97,9 @@ gnbs:
     node: worker-2
     core: core1
     kind: ocudu
-    # How N2/N3 reach the core:
-    #   core-l2 (default) - a macvlan NAD on the node's NIC, with an address from
-    #                       the core's blocks. Needed by a PHYSICAL gNB, or when
-    #                       the transport emulation must carry the traffic.
-    #   pod-net           - no NAD, no core-subnet address: the gNB dials the
-    #                       core's pinned ClusterIP over the pod network. Use it
-    #                       whenever the radio is a pod and the site's L2 is
-    #                       shared with machines you do not control.
-    # n2n3: pod-net
+    # Every radio owns one interface per plane: a macvlan NAD on the node's NIC
+    # with an address from the core's blocks, so N2 and N3 can be attached to
+    # different switches and routed independently through the transport.
     split: monolithic
     radio:
       frontend: oran
