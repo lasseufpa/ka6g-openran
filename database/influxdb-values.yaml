@@ -14,6 +14,23 @@ persistence:
   accessMode: ReadWriteOnce
   size: 10Gi
 
+# The engine's rewrite behaviour is tuned for a slow disk rather than for lowest
+# write latency: the continuous KPM pipeline churns a 10Gi volume (WAL plus
+# repeated cache flushes and compactions), and on a shared volume that shows up
+# as I/O pressure on every other workload on the node.
+#   - fsync delay batches WAL syncs (the default of 0s fsyncs every write batch);
+#   - a longer cold-snapshot window rewrites the cache into new TSM files less;
+#   - a longer full-compaction window rewrites whole shards less often.
+# Trade-off: at most ~200 ms of the newest metrics can be lost on an unclean
+# shutdown.  influxd reads these as INFLUXD_<FLAG> for every --flag it accepts.
+env:
+  - name: INFLUXD_STORAGE_WAL_FSYNC_DELAY
+    value: 200ms
+  - name: INFLUXD_STORAGE_CACHE_SNAPSHOT_WRITE_COLD_DURATION
+    value: 60m
+  - name: INFLUXD_STORAGE_COMPACT_FULL_WRITE_COLD_DURATION
+    value: 24h
+
 adminUser:
   organization: "lasse"
   bucket: "default"

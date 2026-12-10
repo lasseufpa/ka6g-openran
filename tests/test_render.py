@@ -286,8 +286,25 @@ def test_gnb_values_carry_node_hardware_and_e2(reference_plan) -> None:
 
     config = yaml.safe_load(values["config"]["gnb-config.yml"])
     assert config["hal"]["eal_args"] == (
-        "--lcores (0-15)@(4-19) --socket-mem=2048 -a 0000:01:00.1"
+        "--lcores (0-15)@(6-21) --socket-mem=2048 -a 0000:01:00.1"
     )
+    # The EAL mask is a physical-CPU mask: every CPU the app pins threads to must
+    # lie inside it, else sched_setaffinity fails and the DU aborts at boot. The
+    # mask was 4-19 while the affinities named 19-21, i.e. a latent boot failure.
+    def _cpus(spec: object) -> set[int]:
+        out: set[int] = set()
+        for part in str(spec).split(","):
+            lo, _, hi = part.partition("-")
+            out.update(range(int(lo), int(hi or lo) + 1))
+        return out
+
+    eal = config["hal"]["eal_args"]
+    lcore_cpus = _cpus(eal.split("@", 1)[1].split(" ", 1)[0].strip("()"))
+    affinities = config["expert_execution"]["affinities"]
+    assert _cpus(affinities["main_pool_cpus"]) <= lcore_cpus
+    assert _cpus(affinities["ofh"]["timing_cpu"]) <= lcore_cpus
+    for txrx_cpu in affinities["ofh"]["txrx_cpus"]:
+        assert _cpus(txrx_cpu) <= lcore_cpus
     assert config["e2"]["addr"] == "10.233.21.173"
     assert values["o1"]["netconfServer"]["service"]["nodePort"] == 30831
     assert values["persistence"]["hostPath"]["path"] == "/mnt/debugging-logs"

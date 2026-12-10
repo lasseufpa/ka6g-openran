@@ -323,8 +323,17 @@ def networks_annotation(
 
 
 def _eal_args(pci: str) -> str:
-    """DPDK EAL arguments with the node's VF.  CPU map kept from the chart."""
-    return f"--lcores (0-15)@(4-19) --socket-mem=2048 -a {pci}"
+    """DPDK EAL arguments with the node's VF.
+
+    The lcore map is a physical-CPU mask and must satisfy two constraints:
+    it has to cover every CPU the app pins threads to (``expert_execution.
+    affinities``: main_pool 6-21, OFH timing 19-20, txrx 21 in the non-O1 config
+    path, and the equivalent app defaults in O1 mode), and it has to stay
+    inside the container's cpuset (6-31 on the RAN node).  A mask narrower than
+    the affinities makes sched_setaffinity fail and the DU aborts at startup;
+    keep it equal to <eal_args> in the chart's O1 template.
+    """
+    return f"--lcores (0-15)@(6-21) --socket-mem=2048 -a {pci}"
 
 
 def _addr_only(cidr: str) -> str:
