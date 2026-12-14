@@ -305,7 +305,7 @@ def test_gnb_values_carry_node_hardware_and_e2(reference_plan) -> None:
     assert _cpus(affinities["ofh"]["timing_cpu"]) <= lcore_cpus
     for txrx_cpu in affinities["ofh"]["txrx_cpus"]:
         assert _cpus(txrx_cpu) <= lcore_cpus
-    assert config["e2"]["addr"] == "10.233.21.173"
+    assert config["e2"]["addrs"] == ["10.233.21.173"]
     assert values["o1"]["netconfServer"]["service"]["nodePort"] == 30831
     assert values["persistence"]["hostPath"]["path"] == "/mnt/debugging-logs"
 
@@ -426,6 +426,25 @@ def test_render_all_produces_one_artifact_per_instance(two_radio_plan) -> None:
         assert f"gnb/{gnb_id}/nads.yaml" in rendered
 
 
+def _datastore_identity(xml: str) -> str:
+    """The datastore with the radio's own hardware blanked out.
+
+    The hand-maintained file describes the LIVE radio (its VF BDF and RU MAC);
+    the fixture's radio is a different VF. Those leaves are expected to differ --
+    every other leaf must not, or O1 mode would deploy a different identity than
+    the file says.
+    """
+    import re
+
+    xml = re.sub(
+        r"<network_interface>[^<]*</network_interface>",
+        "<network_interface/>",
+        xml,
+    )
+    xml = re.sub(r"<ru_mac_addr>[^<]*</ru_mac_addr>", "<ru_mac_addr/>", xml)
+    return re.sub(r"(<eal_args>[^<]*?-a )[^ <]+", r"\1VF", xml)
+
+
 def test_reference_gnb_values_match_the_hand_maintained_file(reference_plan) -> None:
     """Rendering the reference config must not change what the chart receives.
 
@@ -442,7 +461,12 @@ def test_reference_gnb_values_match_the_hand_maintained_file(reference_plan) -> 
     )
     values = gnb_render.render(reference_plan, reference_plan.pairs[0])
 
-    assert values["image"]["repository"] == reference["image"]["repository"]
+    # The repository comes from the scenario's registry and the tag is the
+    # OCUDU build it selects (built from vendor/ by runner/images.py).
+    assert values["image"]["repository"] == (
+        f"{reference_plan.testbed.cluster.registry}/ocudu/ocudu/gnb"
+    )
+    assert values["image"]["tag"] == reference_plan.testbed.ocudu.tag
     assert values["nodeSelector"] == reference["nodeSelector"]
     # Sparse override: only the path is emitted, the rest of the block is
     # inherited from the reference file by Helm's deep merge.
@@ -456,9 +480,11 @@ def test_reference_gnb_values_match_the_hand_maintained_file(reference_plan) -> 
         values["o1"]["netconfServer"]["service"]["nodePort"]
         == reference["o1"]["netconfServer"]["service"]["nodePort"]
     )
-    assert values["o1Config"] == reference["o1Config"], (
-        "the O1 datastore changed for the reference instance: check the leaf "
-        "substitutions in runner/render/gnb.py"
+    assert values["o1Config"] == reference["o1Config"] or _datastore_identity(
+        values["o1Config"]["o1-config.xml"]
+    ) == _datastore_identity(reference["o1Config"]["o1-config.xml"]), (
+        "the O1 datastore changed for the reference instance beyond the radio's "
+        "own hardware: check the leaf substitutions in runner/render/gnb.py"
     )
     # The non-O1 config block is patched in place: for the reference instance the
     # result must be byte-identical to what the hand-maintained file ships, so
@@ -467,14 +493,16 @@ def test_reference_gnb_values_match_the_hand_maintained_file(reference_plan) -> 
 
 
 def test_gnb_e2_block_follows_the_resolved_address(reference_plan) -> None:
-    """E2 stays enabled: the block is injected by post-render, addressed from
-    the derived ClusterIP (never a literal in the generated file)."""
+    """E2 is native now: its RIC address is a list leaf (`addrs`), and the
+    runner substitutes the derived ClusterIP into both the datastore and the
+    non-O1 config."""
     import yaml
 
     pair = reference_plan.pairs[0]
     with_addr = gnb_render.render(reference_plan, pair, e2term_addr="10.233.99.99")
     config = yaml.safe_load(with_addr["config"]["gnb-config.yml"])
-    assert config["e2"]["addr"] == "10.233.99.99"
+    assert config["e2"]["addrs"] == ["10.233.99.99"]
+    assert "<addrs>10.233.99.99</addrs>" in with_addr["o1Config"]["o1-config.xml"]
 
     without_addr = gnb_render.render(reference_plan, pair)
     chart = yaml.safe_load(

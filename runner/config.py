@@ -192,6 +192,43 @@ class Cluster:
 
 
 @dataclass(frozen=True)
+class Ocudu:
+    """Which OCUDU build this site runs, and how to obtain it.
+
+    The images are built from ``vendor/ocudu`` (a git submodule pinned to
+    :attr:`tag`) and pushed to the lab registry, so a deployment never depends
+    on the OCUDU GitLab registry, which prunes dated tags after about a month.
+    The two O1 sidecars (``vendor/ocudu_o1_adapter``, ``vendor/ocudu_netconf``)
+    are built and tagged the same way.
+
+    ``march`` selects the build target: ``auto`` reads the nodes' NFD labels
+    (``feature.node.kubernetes.io/cpu-cpuid.AVX512F``) and picks
+    ``x86-64-v4`` when every node scheduling a RAN pod has it, ``x86-64-v3``
+    otherwise. Set it explicitly to override the detection.
+
+    ``build`` decides whether the runner builds at all: ``auto`` builds only
+    when the tag is absent from the registry, ``always`` rebuilds and
+    re-pushes, ``never`` refuses to deploy a missing tag.
+    """
+
+    tag: str = "release_26_10"
+    march: str = "auto"
+    build: str = "auto"
+    os: str = "ubuntu"
+    os_version: str = "24.04"
+
+    #: Image repositories published to ``cluster.registry`` (built from the
+    #: submodules); the O1 sidecars drop the upstream ``..._nightly_amd64``
+    #: suffix of the GitLab project.
+    GNB_REPO = "ocudu/ocudu/gnb"
+    CU_CP_REPO = "ocudu/ocudu/cu-cp"
+    CU_UP_REPO = "ocudu/ocudu/cu-up"
+    DU_REPO = "ocudu/ocudu/du"
+    O1_ADAPTER_REPO = "ocudu/o1_adapter"
+    NETCONF_REPO = "ocudu/netconf"
+
+
+@dataclass(frozen=True)
 class VfSettings:
     """Per-VF attributes the SR-IOV operator cannot express.
 
@@ -638,6 +675,8 @@ class Testbed:
     argo_cron: bool = False
     argo_schedule: str = DEFAULT_ARGO_SCHEDULE
     argo_deadline_seconds: int = ARGO_RUN_CEILING_SECONDS
+    #: OCUDU image identity/build policy (see :class:`Ocudu`).
+    ocudu: Ocudu = field(default_factory=Ocudu)
     source: Path | None = None
     warnings: tuple[str, ...] = field(default=())
 
@@ -831,6 +870,48 @@ def _parse_cluster(raw: Any) -> Cluster:
         argo_node=_as_str(argo_node, "cluster.argo_node") if argo_node else None,
         influx_bucket=influx_bucket,
         chartmuseum_port=chartmuseum_port,
+    )
+
+
+#: Build targets for ``ocudu.march``. The OCUDU CI publishes the avx512 family
+#: as x86-64-v4 and the avx2 family as x86-64-v3, so these two names keep the
+#: local builds comparable to what the project tests.
+_OCUDU_MARCH = {"x86-64-v3": "x86-64-v3", "x86-64-v4": "x86-64-v4", "auto": "auto"}
+_OCUDU_BUILD = {"auto", "always", "never"}
+
+
+def _parse_ocudu(raw: Any) -> Ocudu:
+    """Parse the optional ``ocudu:`` section (image tag and build policy)."""
+    if raw is None:
+        return Ocudu()
+    data = _require_mapping(raw, "ocudu")
+    _reject_unknown(data, {"tag", "march", "build", "os", "os_version"}, "ocudu")
+
+    tag = _as_str(data.get("tag", Ocudu.tag), "ocudu.tag")
+    if ":" in tag or "/" in tag:
+        raise ConfigError(
+            f"ocudu.tag: {tag!r} looks like a reference; give only the tag "
+            "(the repository is derived from cluster.registry)"
+        )
+
+    march = _as_str(data.get("march", Ocudu.march), "ocudu.march").lower()
+    if march not in _OCUDU_MARCH:
+        raise ConfigError(
+            f"ocudu.march: {march!r} is not one of {', '.join(sorted(_OCUDU_MARCH))}"
+        )
+
+    build = _as_str(data.get("build", Ocudu.build), "ocudu.build").lower()
+    if build not in _OCUDU_BUILD:
+        raise ConfigError(
+            f"ocudu.build: {build!r} is not one of {', '.join(sorted(_OCUDU_BUILD))}"
+        )
+
+    return Ocudu(
+        tag=tag,
+        march=_OCUDU_MARCH[march],
+        build=build,
+        os=_as_str(data.get("os", Ocudu.os), "ocudu.os"),
+        os_version=_as_str(data.get("os_version", Ocudu.os_version), "ocudu.os_version"),
     )
 
 
@@ -2242,6 +2323,7 @@ TOP_LEVEL_KEYS = {
     "rapps",
     "nori",
     "argo",
+    "ocudu",
 }
 
 
@@ -2269,6 +2351,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     xapps = _parse_xapps(data.get("xapps"))
     rapps = _parse_rapps(data.get("rapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))
+    ocudu = _parse_ocudu(data.get("ocudu"))
 
     testbed = Testbed(
         cluster=cluster,
@@ -2283,6 +2366,7 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
         argo_cron=argo_cron,
         argo_schedule=argo_schedule,
         argo_deadline_seconds=argo_deadline,
+        ocudu=ocudu,
         source=source,
     )
     warnings = _validate(testbed)

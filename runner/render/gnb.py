@@ -30,10 +30,14 @@ from ..config import GnbKind
 from ..errors import RenderError
 from ..preflight import E2TERM_PORT
 
-#: Image path inside the registry.  The tag is left to the chart (OCUDU
-#: publishes dated nightly tags that are pruned upstream, so pinning it here
-#: would rot).
-OCUDU_IMAGE = "ocudu/ocudu/ocudu_nightly_avx512"
+#: Image repositories inside ``cluster.registry``.  The tag is the OCUDU build
+#: selected by ``ocudu.tag`` (built from ``vendor/`` by runner/images.py): the
+#: upstream dated tags are pruned after about a month, so pinning one here would
+#: rot.  The two O1 sidecars are separate repositories, built from the commits
+#: the chart's values-o1.yaml pins.
+OCUDU_IMAGE = "ocudu/ocudu/gnb"
+O1_ADAPTER_IMAGE_REPO = "ocudu/o1_adapter"
+NETCONF_IMAGE_REPO = "ocudu/netconf"
 
 #: Historical log directory of the reference deployment; later gNBs get a
 #: per-instance subdirectory so two gNBs can never share one log file.
@@ -131,7 +135,13 @@ def render(
     )
 
     values: dict[str, Any] = {
-        "image": {"repository": f"{testbed.cluster.registry}/{OCUDU_IMAGE}"},
+        # Repository AND tag: the tag names a locally built OCUDU image (see
+        # runner/images.py), not a dated GitLab one that would be pruned.
+        "image": {
+            "repository": f"{testbed.cluster.registry}/{OCUDU_IMAGE}",
+            "tag": testbed.ocudu.tag,
+            "pullPolicy": "IfNotPresent",
+        },
         "nodeSelector": {"kubernetes.io/hostname": gnb.node},
         "persistence": {"hostPath": {"path": log_path}},
         # One interface per plane, always: N2 and N3 each get their own NAD so
@@ -147,7 +157,27 @@ def render(
         "o1": {
             "netconfServer": {
                 "service": {"nodePort": pair.netconf_nodeport},
-            }
+                # The per-release host key + known_hosts Secret the runner also
+                # registers with the SMO (runner/o1.py); it keeps the NETCONF
+                # identity stable across pod recreations.
+                "ssh": {"hostKeySecret": f"{profile(gnb.kind).deploy}-netconf-hostkey"},
+                # No StorageClass on the lab clusters: a claim would stay
+                # Pending. The host key above is what has to survive, not the
+                # running config.
+                "persistence": {"enabled": False},
+                "image": {
+                    "repository": f"{testbed.cluster.registry}/{NETCONF_IMAGE_REPO}",
+                    "tag": testbed.ocudu.tag,
+                    "pullPolicy": "IfNotPresent",
+                },
+            },
+            "o1Adapter": {
+                "image": {
+                    "repository": f"{testbed.cluster.registry}/{O1_ADAPTER_IMAGE_REPO}",
+                    "tag": testbed.ocudu.tag,
+                    "pullPolicy": "IfNotPresent",
+                }
+            },
         },
         # Same shape as the chart: a mapping of filename -> file contents.  It is
         # ignored while O1 is enabled, but it is what the gNB runs on in the
@@ -160,7 +190,9 @@ def render(
         ),
     }
 
-    values["o1Config"] = _patched_o1_config(pair)
+    values["o1Config"] = _patched_o1_config(
+        pair, e2term_addr=e2term_addr, e2term_port=e2term_port
+    )
     return values
 
 
@@ -414,7 +446,10 @@ def _patch_gnb_text(
     if old_amf and old_amf != new_amf:
         replacements.append((f"addr: {old_amf}", f"addr: {new_amf}", "AMF address"))
 
-    old_e2 = (parsed.get("e2") or {}).get("addr")
+    # 26.10 takes `e2.addrs`/`e2.bind_addrs` lists (SCTP multi-homing); the old
+    # scalar `addr` survives only as a deprecated alias, so both are handled.
+    e2 = ((parsed.get("e2") or {}))
+    old_e2 = e2.get("addr")
     if e2term_addr and old_e2 and old_e2 != e2term_addr:
         replacements.append(
             (f"addr: {old_e2}", f"addr: {e2term_addr}", "E2 address")
@@ -478,6 +513,21 @@ def _patch_gnb_text(
             )
         patched = patched.replace(old, new, 1)
 
+    # E2 addresses are a YAML flow list, so they are rewritten by shape rather
+    # than by the literal read back from the file (which would be a Python list).
+    if e2term_addr and e2.get("addrs"):
+        patched, count = re.subn(
+            r"(?m)^(\s*addrs:\s*)\[[^\]]*\]",
+            lambda match: f"{match.group(1)}[{e2term_addr}]",
+            patched,
+            count=1,
+        )
+        if not count:  # pragma: no cover - guarded by the e2.get above
+            raise RenderError(
+                f"{where}: could not patch the non-O1 config (E2 address): "
+                f"no 'addrs: [...]' leaf found."
+            )
+
     # Which VF the DU binds and which MAC the O-RU answers on are properties of
     # the RADIO, not of the chart.  The chart ships placeholders, so without
     # this the gNB binds a VF that does not exist on the host and addresses a
@@ -514,7 +564,9 @@ def _patch_ofh_hardware(
     return text
 
 
-def _patched_o1_config(pair: PairPlan) -> dict[str, str]:
+def _patched_o1_config(
+    pair: PairPlan, *, e2term_addr: str | None = None, e2term_port: int = E2TERM_PORT
+) -> dict[str, str]:
     """Rewrite the identity leaves of the chart's O1 datastore.
     values are patched.  Every substitution is counted and a zero count is an
     error: deploying a gNB with the reference identity because a regex stopped
@@ -561,6 +613,22 @@ def _patched_o1_config(pair: PairPlan) -> dict[str, str]:
             "OFH EAL args",
         ),
     ]
+
+    # E2 lives in the datastore (ocudu_e2_extensions) since 26.10, so the RIC
+    # endpoint is patched here like the AMF one. Only the CU-CP carries the
+    # connection leaves, which is why there is exactly one <addrs>. The port is
+    # anchored on <addrs>: `remote_control` has a <port> of its own.
+    if e2term_addr:
+        substitutions.append(
+            (r"<addrs>[^<]*</addrs>", f"<addrs>{e2term_addr}</addrs>", "E2 RIC address")
+        )
+    substitutions.append(
+        (
+            r"(<addrs>[^<]*</addrs>\s*<port>)\d+(</port>)",
+            rf"\g<1>{e2term_port}\g<2>",
+            "E2 RIC port",
+        )
+    )
 
     # Same reason as the non-O1 patch: the O-RU MAC is the radio's, and the
     # chart only carries a placeholder.  Optional, so it is added only when the

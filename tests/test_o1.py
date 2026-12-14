@@ -250,17 +250,22 @@ def test_destroy_deregisters_before_tearing_the_radio_down() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_every_host_key_algorithm_is_shipped() -> None:
-    """The sidecar offers whichever key the client asks for; ship them all."""
-    algorithms = {name for name in o1.HOST_KEY_FILES if name.endswith(".pub")}
+def test_one_host_key_is_shipped_and_it_is_the_registered_one() -> None:
+    """The server installs the *first* key it finds, so shipping several is a trap.
 
-    assert {"ssh_host_ed25519_key.pub", "ssh_host_ecdsa_key.pub"} <= algorithms
-    assert any(name.startswith("ssh_host_rsa_key") for name in algorithms)
+    Whichever of ed25519/ecdsa/rsa sorts first is the identity every client sees,
+    so the shipped key and the SMO registration must be the same one.
+    """
+    public = {name for name in o1.HOST_KEY_FILES if name.endswith(".pub")}
+
+    assert public == {f"{o1.REGISTERED_KEY_KIND}.pub"}
 
 
 def test_the_registered_key_is_one_odl_can_decode() -> None:
-    # ODL 5.0.7 decodes only ssh-rsa, ssh-dss and ecdsa-sha2-nistp256.
-    assert o1.REGISTERED_KEY_KIND == "ssh_host_rsa_key"
+    # ODL 5.0.7 decodes only ssh-rsa, ssh-dss and ecdsa-sha2-nistp256: an ed25519
+    # host key fails with "Unknown public key encoding: EdDSA", and ssh-rsa is
+    # offered only as rsa-sha2, which older adapters cannot verify.
+    assert o1.REGISTERED_KEY_KIND == "ssh_host_ecdsa_key"
 
 
 def test_a_device_is_immutable() -> None:

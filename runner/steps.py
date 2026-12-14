@@ -262,20 +262,15 @@ def build_deploy(
     # Then the clock: an unlocked PHC gives a cell that comes up and carries
     # nothing, which looks like a fronthaul fault.
     steps.extend(_ptp_steps(plan, outdir))
+    # Before the radios: the O1 charts mount a per-function host-key Secret that
+    # `o1 register` also installs in the SMO, and a pod cannot start until the
+    # Secret exists. Creating it here keeps the identity stable across replays.
+    if o1_mod.devices(plan):
+        steps.append(_o1_hostkeys_step(plan))
     for pair in plan.pairs:
         if pair.pair.gnb.simulated:
             continue  # deployed by its UERANSIM release, not as a gNB release
         if pair.pair.gnb.is_split:
-            # The three split images come straight from the upstream registry
-            # (the cluster pulls it anonymously), so the `images` step has
-            # nothing to build -- but the tag has to exist, which is why the
-            # default is a dated one and not the chart's appVersion.
-            if not pair.pair.gnb.images:
-                warnings.append(
-                    f"gNB {pair.pair.gnb.id} is split and pins no images: using "
-                    f"{split_render.UPSTREAM_REGISTRY} at "
-                    f"{split_render.DEFAULT_SPLIT_TAG}"
-                )
             steps.append(
                 _split_gnb_step(
                     pair,
@@ -295,8 +290,9 @@ def build_deploy(
                 call_home=call_home,
             )
         )
-    # O1 comes after the radios: it needs their NETCONF servers to exist (the
-    # host-key Secrets are created here) and the auth Secret the gNB step writes.
+    # O1 registration comes after the radios (they must present the host key the
+    # SMO was told about). The HOST-KEY Secret itself is created earlier, by its
+    # own step: the chart mounts it, so the pod does not start without it.
     # A plan with no OCUDU radio has nothing to register, so the step is not
     # created at all -- and on a cluster without the SMO it skips itself with a
     # warning (`runner o1 register` resolves the endpoint at run time).
@@ -343,6 +339,36 @@ def _images_step(plan: AddressPlan) -> Step:
                 ),
                 cwd=REPO,
                 note="only images whose tags are absent from the registry are built and pushed",
+            ),
+        ),
+    )
+
+
+def _o1_hostkeys_step(plan: AddressPlan) -> Step:
+    """Create the per-function NETCONF host-key Secrets.
+
+    The O1 charts mount `<release>-netconf-hostkey` into both the netconf-server
+    (as its SSH identity) and the O1 adapter (whose `known_hosts` entry pins it),
+    so the Secret has to exist before the pod starts. `o1 register` later reuses
+    the same keys for the SMO allow-list; it never rotates them.
+    """
+    config_path = (plan.testbed.source or Path("testbed.yaml")).expanduser().resolve()
+    return Step(
+        name="o1-hostkeys",
+        title="O1: per-function NETCONF host keys (Secret, never rotated)",
+        commands=(
+            Command(
+                argv=(
+                    sys.executable,
+                    "-m",
+                    "runner",
+                    "--config",
+                    str(config_path),
+                    "o1",
+                    "hostkeys",
+                ),
+                cwd=REPO,
+                note="reused when it already exists, so the SMO registration survives",
             ),
         ),
     )
@@ -983,6 +1009,18 @@ def _ptp_steps(plan: AddressPlan, outdir: Path) -> list[Step]:
     return steps
 
 
+def _du_slices(gnb) -> str:
+    """The scenario's DU slices in the post-renderers' `sst:min:max:ded:prio` form.
+
+    Same ratios as the non-O1 `config.cell_cfg.slicing` in the chart's values:
+    every slice may use the whole cell, with a 10 % floor. Only the DU slice
+    list is injected at deploy time; the CU-CP's ``tai_slice_support_list``
+    comes from the datastore's RRMPolicyRatio members, which the adapter
+    renders itself.
+    """
+    return ";".join(f"{sst}:10:100:10:10" for sst in gnb.radio.slices)
+
+
 def _gnb_step(
     pair,
     outdir: Path,
@@ -998,12 +1036,12 @@ def _gnb_step(
     # constant: `kind` in the config selects them (see render/gnb.PROFILES).
     gnb_profile = gnb_profile_for(gnb.kind)
 
-    env: dict[str, str] = {}
-    if e2term_addr:
-        env["OCUDU_O1_E2_ADDR"] = e2term_addr
-        # The post-renderer injects the E2 block; the port is the RIC Service's
-        # SCTP port, which a reinstall can move.
-        env["OCUDU_O1_E2_PORT"] = e2term_port
+    env: dict[str, str] = {
+        # The adapter projects only the first DU RRM member, so the site slice
+        # list is the one datastore fact the post-renderer still supplies
+        # (same ratios as the non-O1 config's cell_cfg.slicing).
+        "OCUDU_O1_DU_SLICES": _du_slices(gnb),
+    }
     if call_home:
         env["OCUDU_O1_CALLHOME"] = call_home
 
@@ -1055,7 +1093,7 @@ def _gnb_step(
                 ),
                 cwd=GNB_DIR,
                 env=env,
-                note="the post-renderer injects the E2 block and the O1 call-home",
+                note="the post-renderer installs the site entrypoint and the DU slice list",
             ),
             Command(
                 argv=(
@@ -1152,23 +1190,14 @@ def _split_gnb_step(
     ]
     for entry in split_render.components(pair):
         env: dict[str, str] = {
-            # O1 for every function: the post-renderer injects the adapter, the
-            # netconf server and this function's datastore.
-            "OCUDU_O1_PROFILE": entry.profile,
-            "OCUDU_O1_XML": str(base / entry.o1_path),
+            # Which function this render is: selects the entrypoint override and
+            # (for the DU) the slice list, see post-render-split.py.
+            "OCUDU_SPLIT_PROFILE": entry.profile,
         }
-        if e2term_addr:
-            env["OCUDU_O1_E2_ADDR"] = e2term_addr
-            env["OCUDU_O1_E2_PORT"] = str(e2term_port)
+        if entry.role == "du":
+            env["OCUDU_O1_DU_SLICES"] = _du_slices(gnb)
         if call_home:
             env["OCUDU_O1_CALLHOME"] = call_home
-        if entry.role == "cu_up":
-            # The N3 address the UPF must be able to send downlink to.
-            env["OCUDU_N3_IP"] = split_render.n3_address(pair)
-        if entry.role == "cu_cp":
-            # The O1 adapter hardcodes TAC 7 in the CU-CP TAI; the AMF rejects
-            # an NG Setup for a TAC it does not serve.
-            env["OCUDU_SPLIT_TAC"] = str(gnb.radio.tac)
         commands.append(
             Command(
                 argv=(
@@ -1179,20 +1208,20 @@ def _split_gnb_step(
                     f"./{GNB_CHART_SUBDIR}/{entry.chart}",
                     "-n",
                     gnb.namespace,
-                    # The rendered file carries the whole config: unlike the
-                    # monolithic wrapper there is no hand-maintained base layer
-                    # for a split gNB, so this is the only values file.
+                    # The chart's O1 base: sidecars, datastore ConfigMap,
+                    # NETCONF user/password and image defaults. The rendered
+                    # file below overrides the site-specific parts (image tag,
+                    # datastore, node ports, per-function paths).
+                    "-f",
+                    f"./{GNB_CHART_SUBDIR}/{entry.chart}/values-o1.yaml",
                     "-f",
                     str(base / entry.values_path),
-                    # Adds the O1 sidecars/objects for this function, fixes the
-                    # `auto` addresses and removes the CU entrypoints' pod-IP
-                    # injection, see ran-helm-charts/ocudu-gnb/post-render-split.py.
                     "--post-renderer",
                     "./post-render-split.py",
                 ),
                 cwd=GNB_DIR,
                 env=env,
-                note=f"{entry.role}: {entry.profile} profile, O1 + E2, F1/E1 from the rendered datastore",
+                note=f"{entry.role}: native O1 ({entry.profile}), E2 from the datastore",
             )
         )
         commands.append(

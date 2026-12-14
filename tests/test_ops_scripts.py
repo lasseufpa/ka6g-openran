@@ -98,3 +98,67 @@ def test_the_ccc_ack_witness_points_at_the_controlled_function() -> None:
     witness = body.index("ccc_witness_point_at_target\n        if gnb_ack=")
     assert witness > 0
     assert "GNB_LOG_FILE=\"$log\"" in body
+
+
+# --------------------------------------------------------------------------- #
+# which gNB does a gate look at
+# --------------------------------------------------------------------------- #
+
+
+def _resolve(gnb_function: str) -> dict[str, str]:
+    """Source lib.sh and report what it resolved GNB_FUNCTION into."""
+    script = (
+        f'GNB_FUNCTION="{gnb_function}"\n'
+        f'. "{LIB}"\n'
+        'echo "$GNB_DEPLOY|$GNB_ROLE|$GNB_CONTAINER_NAME|$GNB_LOG_FILE"'
+    )
+    out = subprocess.run(
+        ["bash", "-c", script], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    deploy, role, container, log = out.split("|")
+    return {
+        "deploy": deploy,
+        "role": role,
+        "container": container,
+        "log": log,
+    }
+
+
+def test_a_gate_follows_the_function_it_was_given() -> None:
+    """A split is three Deployments; the gate has to look at the right one.
+
+    `verify-mininet.sh` reported "the gNB pod is not Running" and skipped, and
+    `verify-ric.sh` lost its corroboration, on a healthy split — both were
+    probing the monolithic release name because the role mapping lived in
+    verify-gnb-function.sh only (2026-12-12).
+    """
+    assert _resolve("gnb1-cu-cp:cu_cp") == {
+        "deploy": "gnb1-cu-cp",
+        "role": "cu_cp",
+        "container": "ocudu-cu-cp",
+        "log": "/var/log/ocudu/cu_cp.log",
+    }
+    assert _resolve("gnb1-cu-up:cu_up")["container"] == "ocudu-cu-up"
+    # The DU starts a new log directory per start, so the path is a sentinel.
+    du = _resolve("gnb1-du:du")
+    assert du["container"] == "ocudu-du"
+    assert du["log"] == "auto"
+
+
+def test_without_a_function_every_gate_keeps_the_monolithic_default() -> None:
+    assert _resolve("") == {
+        "deploy": "ocudu-gnb",
+        "role": "monolithic",
+        "container": "ocudu-gnb",
+        "log": "/var/log/ocudu/gnb.log",
+    }
+
+
+def test_an_unknown_role_is_refused_rather_than_guessed() -> None:
+    result = subprocess.run(
+        ["bash", "-c", f'GNB_FUNCTION="gnb1:cu" \n. "{LIB}"'],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "unknown role" in result.stderr

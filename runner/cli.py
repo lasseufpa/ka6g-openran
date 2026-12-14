@@ -114,10 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_o1 = sub.add_parser("o1", help="register the gNB functions with the SMO (O1)")
     p_o1.add_argument(
         "action",
-        choices=("register", "status", "deregister"),
+        choices=("register", "status", "deregister", "hostkeys"),
         nargs="?",
         default="register",
-        help="register (default) | status | deregister",
+        help="register (default) | status | deregister | hostkeys",
     )
     p_o1.add_argument(
         "--dry-run", action="store_true", help="print what would change"
@@ -300,7 +300,16 @@ def _o1(plan, sh: Runner, args) -> int:
     The endpoint is resolved from the cluster, so a testbed without the SMO is
     a skip (register/deregister) rather than an error -- but `status` was asked
     a question and answers it.
+
+    `hostkeys` is different: it needs no SMO at all. It creates the per-function
+    host-key Secrets, which the chart mounts into the O1 sidecars, so it runs as
+    a step BEFORE the radios are installed.
     """
+    if args.action == "hostkeys":
+        for device in o1_mod.devices(plan):
+            o1_mod.ensure_host_keys(sh, device)
+        return 0
+
     target = o1_mod.target(sh)
     if target is None:
         message = (
@@ -449,8 +458,8 @@ def _resolve_runtime(plan, sh: Runner):
     e2term, e2port = preflight.resolve_e2term(sh)
     if not e2term:
         print(
-            "warning: RIC E2 terminator Service not found; the gNB values will not "
-            "carry the E2 address (post-render can be given OCUDU_O1_E2_ADDR)",
+            "warning: RIC E2 terminator Service not found; the datastore will keep "
+            "the E2 address it was written with",
             file=sys.stderr,
         )
     influx = _try_influx(sh, plan.testbed.cluster.influx_bucket)

@@ -62,8 +62,10 @@ def test_a_missing_service_yields_no_address() -> None:
     assert port == preflight.E2TERM_PORT
 
 
-def test_the_gnb_step_hands_the_port_to_the_post_renderer() -> None:
-    """The O1 path ignores values.yaml's E2 block; the post-renderer injects it."""
+def test_the_gnb_step_takes_the_endpoint_from_the_rendered_datastore() -> None:
+    """E2 lives in the O1 datastore since 26.10, so the endpoint is a render-time
+    substitution -- the helm step must NOT carry it (a second source would let
+    the two drift). The step still hands the post-renderer the DU slice list."""
     raw = reference_config()
     raw["xapps"] = []  # the xApp step reads rendered descriptors from disk
     plan = addressing.build(config.parse(raw))
@@ -76,8 +78,10 @@ def test_the_gnb_step_hands_the_port_to_the_post_renderer() -> None:
 
     step = next(s for s in deploy.steps if s.name == "gnb-gnb1")
     helm = next(c for c in step.commands if c.argv[0] == "helm")
-    assert helm.env["OCUDU_O1_E2_ADDR"] == ADDR
-    assert helm.env["OCUDU_O1_E2_PORT"] == PORT
+    assert "OCUDU_O1_E2_ADDR" not in helm.env
+    assert "OCUDU_O1_E2_PORT" not in helm.env
+    # `sst:min:max:ded:priority`, one per slice the scenario serves.
+    assert helm.env["OCUDU_O1_DU_SLICES"].split(";")[0].count(":") == 4
 
 
 def test_the_nori_step_reports_the_resolved_endpoint() -> None:

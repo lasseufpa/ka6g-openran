@@ -331,9 +331,14 @@ gnbs:
 is kept. Both are written into the O1 datastore (and the non-O1 config) of the
 monolithic gNB and the split DU.
 
-Only `ocudu + monolithic + oran` is currently implemented. Add another radio
-by adding another `gnbs[]` entry. The runner refuses duplicate VFs or O-RU MAC
-addresses and validates that the radio exists on the declared node.
+Both splits are implemented and verified end to end: `split: monolithic` (one
+`ocudu-gnb` release) and `split: cu-du` (three releases — `cu-cp`, `cu-up`, `du`
+— each with its own datastore, O1 call-home registration, E2 agent and NodePort).
+A split needs `nodes.cu_cp` / `nodes.cu_up` / `nodes.du`, and only one of the two
+can own the radio at a time: the split DU and the monolithic gNB compete for the
+same SR-IOV VF. Add another radio by adding another `gnbs[]` entry. The runner
+refuses duplicate VFs or O-RU MAC addresses and validates that the radio exists
+on the declared node.
 
 ### Simulated gNB and UE fleet
 

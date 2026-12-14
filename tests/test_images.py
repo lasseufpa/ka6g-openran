@@ -54,6 +54,9 @@ def test_only_scenario_enabled_images_are_included() -> None:
     raw = reference_config()
     raw["argo"]["enabled"] = False
     raw["xapps"] = []
+    # The reference scenario deploys a real radio, whose images are built from
+    # the vendored OCUDU sources. Turn that off to isolate the other images.
+    raw["ocudu"] = {"build": "never"}
 
     assert image_builds(_plan(raw)) == ()
 
@@ -67,7 +70,11 @@ def test_present_registry_manifests_are_not_rebuilt_or_pushed(capsys) -> None:
 
     ensure_images(_plan(), sh)
 
-    assert all(command[:3] == ("docker", "manifest", "inspect") for command in sh.commands)
+    docker_commands = [command for command in sh.commands if command[0] == "docker"]
+    assert all(
+        command[:3] == ("docker", "manifest", "inspect")
+        for command in docker_commands
+    )
     assert "already in registry, skipping:" in capsys.readouterr().out
 
 
@@ -89,5 +96,6 @@ def test_registry_errors_are_not_mistaken_for_missing_images() -> None:
     with pytest.raises(StepError, match="could not check registry image"):
         ensure_images(_plan(), sh)
 
-    assert len(sh.commands) == 1
-    assert sh.commands[0][:3] == ("docker", "manifest", "inspect")
+    docker_commands = [command for command in sh.commands if command[0] == "docker"]
+    assert len(docker_commands) == 1
+    assert docker_commands[0][:3] == ("docker", "manifest", "inspect")

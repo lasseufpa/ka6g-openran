@@ -337,8 +337,8 @@ gnbs:
   #   nodes.cu_cp/.cu_up … or one host each
   #   images             optional, per function (`cu_cp`, `cu_up`, `du`):
   #                      `registry/repository:tag`.  Each split function is its
-  #                      own image at its own tag; without this the validated
-  #                      OCUDU build is used (see render/split.py).
+  #                      own image at its own tag; without this the site's OCUDU
+  #                      build is used (cluster.registry + `ocudu.tag`).
   #
   # What changes on the wire: N2 and N3 stay Multus NADs but are attached to the
   # CU-CP and CU-UP pods (each NAD is built on ITS node's CNI interface); F1-C,
@@ -356,10 +356,11 @@ gnbs:
   #     cu_up: worker-3        # user plane: N3, F1-U  (or `cu: worker-1`)
   #     du: worker-2           # the radio: SR-IOV VF + PTP live here
   #   attach: {n2: s1, n3: s2}
+  #   # Optional: pin one function to another build.  Omit the whole block to
+  #   # use the site build (cluster.registry/ocudu/ocudu/<function>:<ocudu.tag>).
   #   images:
-  #     cu_cp: 192.0.2.10:32000/ocudu/ocudu/images/cu-cp:20260804_ff2e6fdf-stable
-  #     cu_up: 192.0.2.10:32000/ocudu/ocudu/images/cu-up:20260804_ff2e6fdf-stable
-  #     du: 192.0.2.10:32000/ocudu/ocudu/images/du-dpdk:20260804_ff2e6fdf-stable
+  #     du: 192.0.2.10:32000/ocudu/ocudu/du:release_26_10
+  #     cu_cp: 192.0.2.10:32000/ocudu/ocudu/cu-cp:release_26_10
   #   radio:
   #     plmn: "00101"
   #     tac: 1
@@ -566,3 +567,29 @@ argo:
   cron: true
   schedule: "*/15 * * * *"
   deadline_seconds: 780
+
+# -----------------------------------------------------------------------------
+# OCUDU BUILD (optional)
+#
+# Which OCUDU build the scene runs, and how the runner obtains it. The images
+# are built from the submodules under `vendor/` (ocudu, ocudu_o1_adapter,
+# ocudu_netconf) and pushed to `cluster.registry`, so a deployment never pulls a
+# dated tag from the OCUDU GitLab registry -- those are pruned after about a
+# month, which is why pinning one used to expire the whole scene.
+#
+# `tag` names the build; `runner images` (part of `apply`) builds and pushes
+# only the images whose tag is absent from the registry.
+#
+# `march` selects the compiler target: `auto` reads
+# `feature.node.kubernetes.io/cpu-cpuid.AVX512F` from every node that runs an
+# OCUDU pod and picks x86-64-v4 when they all have it, x86-64-v3 otherwise.
+# Set it explicitly (x86-64-v3 / x86-64-v4) to override the detection.
+#
+# `build`: auto (build only on a miss, the default) | always (rebuild and
+# re-push the OCUDU images) | never (deploy only, refuse nothing -- the pull
+# fails loudly if the tag is missing).
+#
+# ocudu:
+#   tag: release_26_10
+#   march: auto
+#   build: auto

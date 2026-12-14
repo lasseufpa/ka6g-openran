@@ -63,19 +63,34 @@ from .gnb import (
     networks_annotation,
 )
 
-#: Upstream image paths.  The cluster pulls these anonymously from GitLab (the
-#: live O1 sidecars already do), so a split deployment needs no local mirror --
-#: only the tags, which move independently per function.
-UPSTREAM_REGISTRY = "registry.gitlab.com"
-CU_CP_IMAGE = "ocudu/ocudu/images/cu-cp"
-CU_UP_IMAGE = "ocudu/ocudu/images/cu-up"
-DU_IMAGE = "ocudu/ocudu/images/du-dpdk"
+#: Image repositories inside ``cluster.registry``; the tag is ``ocudu.tag`` (all
+#: three functions are built from the same vendored source, see
+#: runner/images.py).
+CU_CP_IMAGE = "ocudu/ocudu/cu-cp"
+CU_UP_IMAGE = "ocudu/ocudu/cu-up"
+DU_IMAGE = "ocudu/ocudu/du"
 
-#: The build this testbed validated, used when ``gnbs[].images`` does not pin a
-#: per-function tag.  All three are published from the same commit, so they are
-#: pinned together: the charts' own default (``appVersion`` "26.04") is a
-#: release train, not a published tag.
-DEFAULT_SPLIT_TAG = "ubuntu-24.04-avx512-20261127_ea1f0feb"
+#: Fallback tag, used when a values file is rendered without a site config.
+#: The charts' own default (``appVersion`` "26.10") is a release train, not a
+#: published image tag.
+DEFAULT_SPLIT_TAG = "release_26_10"
+
+#: O1 NodePorts per function. 30830 belongs to the RIC's O1 mediator, so the
+#: split functions start at 30832 (30831 is the monolithic gNB).
+O1_NODEPORTS = {"cu_cp": 30832, "cu_up": 30833, "du": 30834}
+
+#: VES collector defaults of the ONAP lab deployment (auth.method=noAuth, so
+#: the credentials are unused but the adapter refuses to start without them).
+VES_HOST = "dcae-ves-collector.onap.svc.cluster.local"
+VES_PORT = 8080
+
+#: Requests == limits for the two O1 sidecars. This is not about their needs --
+#: it is what makes the pod QoS Guaranteed, which the kubelet requires before it
+#: will hand the main container exclusive cores instead of the shared cpuset.
+_SIDECAR_RESOURCES: dict[str, dict[str, str]] = {
+    "requests": {"cpu": "500m", "memory": "512Mi"},
+    "limits": {"cpu": "500m", "memory": "512Mi"},
+}
 
 #: SCTP/UDP ports of the three split Services (the charts' defaults, repeated
 #: here because the config files have to name them).
@@ -185,9 +200,15 @@ def artifacts(
             e2term_addr=e2term_addr,
             e2term_port=e2term_port,
         )
-        # The O1 datastore is a file of its own: the post-renderer turns it into
-        # a ConfigMap, so it never has to travel through the chart's values.
-        rendered[f"{base}/{entry.o1_path}"] = nrm_config(pair, entry)
+        # Also written as its own file: it is the datastore the netconf-server
+        # loads, and diffing it between renders is how a datastore change is
+        # reviewed. The values above carry the same XML to the chart.
+        rendered[f"{base}/{entry.o1_path}"] = nrm_config(
+            pair,
+            entry,
+            e2term_addr=e2term_addr,
+            e2term_port=e2term_port,
+        )
     return rendered
 
 
@@ -205,7 +226,7 @@ def render_component(
     namespace = gnb.namespace
 
     values: dict[str, Any] = {
-        "image": _image(gnb, entry),
+        "image": _image(plan, gnb, entry),
         # Without this the chart's fullname is `<release>-<chart>` and every
         # Service and Deployment carries the chart name a second time
         # (`gnb1-cu-cp-ocudu-cu-cp-f1c`), which the F1/E1 config would have to
@@ -213,6 +234,18 @@ def render_component(
         "fullnameOverride": entry.name,
         "nodeSelector": {
             "kubernetes.io/hostname": _node_for(gnb, entry.role)
+        },
+        # Every OCUDU binary in our images carries the file capabilities
+        # `cap_ipc_lock,cap_sys_nice,cap_perfmon=ep`, and an `execve` of a file
+        # whose capabilities are not all in the container's bounding set fails
+        # with EPERM. The charts add only SYS_NICE (plus IPC_LOCK on the DU), so
+        # the process died as `stdbuf: failed to run command 'ocucp':
+        # Operation not permitted` (exit 126) before it printed a line. The
+        # monolithic chart adds all three, which is why only the split broke.
+        # `capabilities.add` is a list, so it replaces the chart's list: spell
+        # out all three rather than relying on a merge.
+        "securityContext": {
+            "capabilities": {"add": ["SYS_NICE", "IPC_LOCK", "PERFMON"]}
         },
         "persistence": {"hostPath": {"path": _log_path(pair, entry)}},
     }
@@ -272,6 +305,60 @@ def render_component(
         values["network"] = {"hostNetwork": False}
         if not radio.vf_pci:  # pragma: no cover - guarded by config validation
             raise RenderError(f"gnbs[{gnb.id}].radio.vf_pci is required")
+
+    # O1 is native to the split charts since 3.15: the sidecars, the datastore
+    # ConfigMap and the NETCONF credentials all come from these values, so what
+    # the post-renderer does is limited to the entrypoint, the DU slice list and
+    # the headless F1-C/E1 Services.
+    values["configmap"] = {
+        "entrypoint": {"nameOverride": f"{entry.name}-entrypoint"}
+    }
+    values["o1"] = {
+        "enable_ocudu_o1": True,
+        "log_level": "INFO",
+        "netconfServer": {
+            "service": {"nodePort": O1_NODEPORTS[entry.role]},
+            "ssh": {
+                "username": "netconf",
+                "passwordSecret": "ocudu-netconf-auth",
+                "hostKeySecret": f"{entry.name}-netconf-hostkey",
+            },
+            # No StorageClass on the lab clusters; the host key Secret above is
+            # what has to survive a pod recreation.
+            "persistence": {"enabled": False},
+            "image": {
+                "repository": f"{testbed.cluster.registry}/ocudu/netconf",
+                "tag": testbed.ocudu.tag,
+                "pullPolicy": "IfNotPresent",
+            },
+            # Requests must equal limits on *every* container, or the pod is
+            # Burstable and the kubelet's static CPU manager hands it the shared
+            # cpuset instead of exclusive cores: the DU entrypoint then aborts
+            # with "Cgroup CPU set '6-31' has 26 CPUs; expected 16 exclusive
+            # CPUs". The monolithic values set the same pair for the same reason.
+            "resources": _SIDECAR_RESOURCES,
+        },
+        "o1Adapter": {
+            "image": {
+                "repository": f"{testbed.cluster.registry}/ocudu/o1_adapter",
+                "tag": testbed.ocudu.tag,
+                "pullPolicy": "IfNotPresent",
+            },
+            "resources": _SIDECAR_RESOURCES,
+        },
+        "ves": {
+            "host": VES_HOST,
+            "port": VES_PORT,
+            "username": "sample1",
+            "password": "sample1",
+            "scheme": "http",
+        },
+    }
+    values["o1Config"] = {
+        "o1-config.xml": nrm_config(
+            pair, entry, e2term_addr=e2term_addr, e2term_port=e2term_port
+        )
+    }
     return values
 
 
@@ -356,7 +443,13 @@ NRM_ENDPOINTS = {
 }
 
 
-def nrm_config(pair: PairPlan, entry: Component) -> str:
+def nrm_config(
+    pair: PairPlan,
+    entry: Component,
+    *,
+    e2term_addr: str | None = None,
+    e2term_port: str | None = None,
+) -> str:
     """The O1 datastore of one function, as NRM XML.
 
     Built from the wrapper's own ``o1Config`` -- the datastore the monolithic
@@ -456,6 +549,28 @@ def nrm_config(pair: PairPlan, entry: Component) -> str:
     # CU-CP advertises slices the DU does not schedule.
     block = _filter_slices(block, radio.slices)
 
+    # The CU-CP's TAC lives in the OCUDU `nRTAC` extension, and the adapter's
+    # forward path (`seed_cucp._overlay_tracking_area`) fills
+    # `cu_cp.amf.supported_tracking_areas[].tac` from it. The reference
+    # datastore does not carry the leaf, so without this the adapter falls back
+    # to its seed default of 7 while the DU broadcasts the site TAC -- and the
+    # AMF then rejects NG Setup with "unknown-PLMN-or-SNPN" / "Cannot find
+    # Served TAI", after which the CU-CP stops retrying ("misconfiguration").
+    if entry.role == "cu_cp" and "<nRTAC>" not in block:
+        opened = re.search(
+            r"<ocudu_gnbcucpfunction_extensions[^>]*>", block
+        )
+        if opened is None:  # pragma: no cover - defensive
+            raise RenderError(
+                "cu_cp: no ocudu_gnbcucpfunction_extensions container to carry "
+                "nRTAC"
+            )
+        indent = " " * (opened.start() - block.rfind("\n", 0, opened.start()))
+        insertion = (
+            f"{opened.group(0)}\n{indent}  <nRTAC>{radio.tac}</nRTAC>"
+        )
+        block = block.replace(opened.group(0), insertion, 1)
+
     extra = "".join(
         _nrm_endpoint(class_name, endpoint_id, peer_suffix, bind_port, pair, gnb)
         for class_name, endpoint_id, peer_suffix, bind_port in NRM_ENDPOINTS[
@@ -475,6 +590,8 @@ def nrm_config(pair: PairPlan, entry: Component) -> str:
         # the adapter talks to it over the remote-control WS port, and a
         # function without a log file is only visible on stdout.
         block = _add_cu_extensions(block, entry)
+
+    block = _rewrite_e2(block, entry, e2term_addr, e2term_port)
 
     return (
         '<ManagedElement xmlns="urn:3gpp:sa5:_3gpp-common-managed-element">\n'
@@ -504,9 +621,6 @@ def _add_cu_extensions(block: str, entry: Component) -> str:
         if entry.role == "cu_cp"
         else "ocudu_gnbcuupfunction_extensions"
     )
-    closing = f"</{ext_tag}>"
-    if closing not in block:  # pragma: no cover - repo layout guard
-        raise RenderError(f"{entry.role}: no {closing} in the O1 datastore")
     log_file = (
         "/var/log/ocudu/cu_cp.log"
         if entry.role == "cu_cp"
@@ -527,7 +641,76 @@ def _add_cu_extensions(block: str, entry: Component) -> str:
         "\n      </ocudu_remote_control_extensions>"
         "\n    "
     )
-    return block.replace(closing, additions + closing, 1)
+
+    closing = f"</{ext_tag}>"
+    if closing in block:
+        return block.replace(closing, additions + closing, 1)
+
+    # The CU-UP function carries no extension container of its own in the
+    # reference datastore; create one so the trailer has something to read.
+    func_tag = "GNBCUCPFunction" if entry.role == "cu_cp" else "GNBCUUPFunction"
+    func_closing = f"</{func_tag}>"
+    if func_closing not in block:  # pragma: no cover - repo layout guard
+        raise RenderError(f"{entry.role}: no {func_closing} in the O1 datastore")
+    container = (
+        f"\n\n    <{ext_tag} "
+        f'xmlns="urn:ocudu-{func_tag[0].lower()}{func_tag[1:].replace("Function", "function")}-extension:1.0">'
+        + additions
+        + f"\n    </{ext_tag}>"
+    )
+    return block.replace(func_closing, container + "\n  " + func_closing, 1)
+
+
+def _rewrite_e2(
+    block: str,
+    entry: Component,
+    e2term_addr: str | None,
+    e2term_port: str | None,
+) -> str:
+    """Give this function its own ``ocudu_e2_extensions`` container.
+
+    Every split function is a separate E2 node (gNB-CU-CP, gNB-CU-UP, gNB-DU),
+    and the RIC connection leaves (addrs/port/bind_addrs) are per function when
+    the datastores are separate: the YANG `when` that keeps them on the CU-CP
+    only applies inside ONE datastore, which is the monolithic case.
+
+    CCC is served by the DU agent only, so the flag is set there and left off on
+    the CU halves (their agents reject it).
+    """
+    ext_tag, enable_key = {
+        "cu_cp": ("ocudu_gnbcucpfunction_extensions", "enable_cu_cp_e2"),
+        "cu_up": ("ocudu_gnbcuupfunction_extensions", "enable_cu_up_e2"),
+        "du": ("ocudu_gnbdufunction_extensions", "enable_du_e2"),
+    }[entry.role]
+
+    # The wrapper's datastore has the combined-gNB shape (leaves on CU-CP only).
+    block = re.sub(
+        r"(?s)\s*<ocudu_e2_extensions>.*?</ocudu_e2_extensions>", "", block
+    )
+
+    fallback_addr, fallback_port = _fallback_e2()
+    addr = e2term_addr or fallback_addr
+    port = e2term_port or fallback_port
+
+    container = (
+        "      <ocudu_e2_extensions>\n"
+        f"        <{enable_key}>true</{enable_key}>\n"
+        f"        <addrs>{addr}</addrs>\n"
+        f"        <port>{port}</port>\n"
+        "        <bind_addrs>0.0.0.0</bind_addrs>\n"
+        "        <e2sm_kpm_enabled>true</e2sm_kpm_enabled>\n"
+        "        <e2sm_rc_enabled>false</e2sm_rc_enabled>\n"
+        + (
+            "        <e2sm_ccc_enabled>true</e2sm_ccc_enabled>\n"
+            if entry.role == "du"
+            else ""
+        )
+        + "      </ocudu_e2_extensions>\n"
+    )
+    closing = f"</{ext_tag}>"
+    if closing not in block:  # pragma: no cover - repo layout guard
+        raise RenderError(f"{entry.role}: no {closing} in the O1 datastore")
+    return block.replace(closing, container + "    " + closing, 1)
 
 
 def _function_block(xml: str, tag: str) -> str:
@@ -791,6 +974,19 @@ def _du_config(
     return config
 
 
+def _fallback_e2() -> tuple[str, str]:
+    """RIC endpoint baked into the wrapper chart's non-O1 config."""
+    chart_config = (_chart_values().get("config") or {}).get("gnb-config.yml") or ""
+    parsed = yaml.safe_load(chart_config) if chart_config else None
+    if isinstance(parsed, dict) and isinstance(parsed.get("e2"), dict):
+        e2 = parsed["e2"]
+        addrs = e2.get("addrs")
+        addr = addrs[0] if isinstance(addrs, list) and addrs else e2.get("addr")
+        if addr:
+            return str(addr), str(e2.get("port", 36421))
+    return "127.0.0.1", "36421"
+
+
 def _e2_block(
     enable_key: str, addr: str | None, port: str | None
 ) -> dict[str, Any]:
@@ -800,12 +996,7 @@ def _e2_block(
     gNB-CU-UP), so each needs the block -- unlike the monolithic gNB, where one
     block enables three agents inside one process.
     """
-    chart_e2 = ((_chart_values().get("config") or {}).get("gnb-config.yml") or "")
-    fallback_addr, fallback_port = "127.0.0.1", "36421"
-    parsed = yaml.safe_load(chart_e2) if chart_e2 else None
-    if isinstance(parsed, dict) and isinstance(parsed.get("e2"), dict):
-        fallback_addr = parsed["e2"].get("addr", fallback_addr)
-        fallback_port = str(parsed["e2"].get("port", fallback_port))
+    fallback_addr, fallback_port = _fallback_e2()
     return {
         enable_key: True,
         "addrs": [addr or fallback_addr],
@@ -845,13 +1036,13 @@ def _log_path(pair: PairPlan, entry: Component) -> str:
     return f"{HOST_LOG_PATH}/{gnb.id}-{entry.slug}"
 
 
-def _image(gnb: Any, entry: Component) -> dict[str, str]:
+def _image(plan: AddressPlan, gnb: Any, entry: Component) -> dict[str, str]:
     """Image repository + tag for one function.
 
-    A split deployment pulls three different images at three different tags, and
-    the charts' ``appVersion`` ("26.04") is a release train, not a published
-    tag.  ``gnbs[].images`` pins them; the default is the OCUDU build this
-    testbed last validated, which ``validate`` warns about when used.
+    All three images are built from the same vendored OCUDU source and pushed to
+    the lab registry under ``ocudu.tag`` (runner/images.py), so one tag selects
+    the whole build.  ``gnbs[].images`` still pins a function to a different
+    reference, e.g. to compare two builds.
     """
     reference = (gnb.images or {}).get(entry.role)
     if reference:
@@ -861,10 +1052,12 @@ def _image(gnb: Any, entry: Component) -> dict[str, str]:
                 f"gnbs[{gnb.id}].images.{entry.role}: {reference!r} needs an "
                 f"explicit tag (registry/repository:tag)"
             )
-        return {"repository": repository, "tag": tag}
+        return {"repository": repository, "tag": tag, "pullPolicy": "IfNotPresent"}
+    testbed = plan.testbed
     return {
-        "repository": f"{UPSTREAM_REGISTRY}/{entry.image}",
-        "tag": DEFAULT_SPLIT_TAG,
+        "repository": f"{testbed.cluster.registry}/{entry.image}",
+        "tag": testbed.ocudu.tag or DEFAULT_SPLIT_TAG,
+        "pullPolicy": "IfNotPresent",
     }
 
 

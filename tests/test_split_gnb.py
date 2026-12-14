@@ -54,6 +54,15 @@ def _pair(plan):
     return plan.pairs[0]
 
 
+def _values_name(role: str) -> str:
+    """The per-function values file name, e.g. ``cu-cp-values.yaml``."""
+    return {
+        "cu_cp": "cu-cp-values.yaml",
+        "cu_up": "cu-up-values.yaml",
+        "du": "du-values.yaml",
+    }[role]
+
+
 def _configs(plan) -> dict[str, dict]:
     """The three per-function config files, parsed back from the rendered text."""
     rendered = render_all(plan, e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
@@ -172,29 +181,24 @@ def test_a_simulated_gnb_has_no_split() -> None:
 
 
 def test_images_are_pinned_per_function() -> None:
-    plan = _plan(
-        images={
-            "cu_cp": "192.0.2.10:32000/ocudu/ocudu/images/cu-cp:20260804_abc123",
-            "du": "192.0.2.10:32000/ocudu/ocudu/images/du-dpdk:20260804_abc123",
-        }
-    )
+    pins = {
+        "cu_cp": "192.0.2.10:32000/ocudu/ocudu/cu-cp:20260804_abc123",
+        "du": "192.0.2.10:32000/ocudu/ocudu/du:20260804_abc123",
+    }
+    plan = _plan(images=pins)
     rendered = render_all(plan, e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
-    pinned = {"cu_cp", "du"}
     for entry in split.components(_pair(plan)):
         image = rendered[f"gnb/gnb1/{entry.values_path}"]["image"]
-        if entry.role in pinned:
+        if entry.role in pins:
             # A pinned function uses its own registry/tag verbatim.
-            assert image["repository"] == (
-                f"192.0.2.10:32000/ocudu/ocudu/images/{entry.image.split('/')[-1]}"
-            )
-            assert image["tag"] == "20260804_abc123"
+            repository, _, tag = pins[entry.role].rpartition(":")
+            assert image["repository"] == repository
+            assert image["tag"] == tag
         else:
-            # Everything else keeps the validated upstream build rather than the
-            # chart's appVersion, which is not a published tag.
-            assert image["repository"] == (
-                f"registry.gitlab.com/ocudu/ocudu/images/{entry.image.split('/')[-1]}"
-            )
-            assert image["tag"] == split.DEFAULT_SPLIT_TAG
+            # Everything else is the build this site publishes: the lab registry
+            # plus the OCUDU tag it built from vendor/ (runner/images.py).
+            assert image["repository"] == f"192.0.2.10:32000/{entry.image}"
+            assert image["tag"] == "release_26_10"
 
 
 @pytest.mark.parametrize(
@@ -531,14 +535,22 @@ SPLIT_POST_RENDER = (
 )
 
 
-def _run_post_render(manifest: str) -> str:
+def _run_post_render(manifest: str, *, profile: str = "du", callhome: str = "false") -> str:
+    """Run the post-renderer the way the runner does: profile + call-home env."""
     assert SPLIT_POST_RENDER.exists(), f"{SPLIT_POST_RENDER} is missing"
+    env = {
+        **os.environ,
+        "OCUDU_SPLIT_PROFILE": profile,
+        "OCUDU_O1_CALLHOME": callhome,
+        "OCUDU_O1_DU_SLICES": "1:10:100:10:10;2:10:100:10:10;3:10:100:10:10",
+    }
     result = subprocess.run(
         [sys.executable, str(SPLIT_POST_RENDER)],
         input=manifest,
         capture_output=True,
         text=True,
         check=True,
+        env=env,
     )
     return result.stdout
 
@@ -592,54 +604,93 @@ data:
     }
 """
 
+DU_ENTRYPOINT_MANIFEST = """\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gnb1-du-entrypoint
+data:
+  entrypoint-ocudu-du.sh: |
+    process_and_run_du() {
+        update_hal_eal_args "$updated_config"
+        exec stdbuf -oL odu -c "$updated_config"
+    }
+"""
 
-def test_the_post_renderer_makes_the_du_substitute_its_pod_ip() -> None:
-    rendered = _run_post_render(DU_MANIFEST)
-    document = yaml.safe_load(rendered)
-    script = document["spec"]["template"]["spec"]["containers"][0]["args"][2]
-    assert "ocudu-split-o1" in script
-    assert "${POD_IP}" in script
-    assert "exec /etc/entrypoint/entrypoint-ocudu-du.sh /tmp/du-config.yml" in script
+CU_UP_ENTRYPOINT_MANIFEST = """\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gnb1-cu-up-entrypoint
+data:
+  entrypoint-ocudu-cu-up.sh: |
+    process_and_run_cu_up() {
+        inject_ip_overrides "$updated_config" || log_fatal "IP override injection failed"
+        exec stdbuf -oL ocuup -c "$updated_config"
+    }
+"""
+
+NETCONF_DEPLOYMENT_MANIFEST = """\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gnb1-du-entrypoint
+data:
+  entrypoint-ocudu-du.sh: |
+    exec stdbuf -oL odu -c "$1"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gnb1-du
+spec:
+  template:
+    spec:
+      containers:
+        - name: ocudu-du
+          image: example/du
+          args: ["/bin/bash", "-c", "/etc/entrypoint/entrypoint-ocudu-du.sh /etc/config/du-config.yml"]
+        - name: netconf-server
+          image: example/netconf
+          args: ["--config", "du", "--custom-config", "/etc/netconf/o1-config.xml"]
+"""
 
 
-def test_the_cu_up_advertises_its_pod_ip_for_f1u(tmp_path) -> None:
-    """The app rejects a hostname; the address must be the pod IP, substituted at start-up.
+def test_the_post_renderer_installs_the_site_du_entrypoint() -> None:
+    """F1-U advertises the pod IP, not the `auto` value that resolves to 0.0.0.0."""
+    rendered = _run_post_render(DU_ENTRYPOINT_MANIFEST, profile="du")
+    script = yaml.safe_load(rendered)["data"]["entrypoint-ocudu-du.sh"]
+    assert "set_f1u_ext_addr" in script
+    assert "POD_IP" in script
 
-    Without the substitution the CU-UP advertises its `0.0.0.0` bind address,
-    the DU sends the UE's uplink GTP-U to 0.0.0.0 and no user data reaches the
-    UPF (live failure 2026-12-02: RRC/PDU session fine, NAT counter frozen).
+
+def test_the_cu_entrypoints_drop_the_pod_ip_injection() -> None:
+    """N2/N3 egress the Multus interfaces; a POD_IP bind breaks both."""
+    rendered = _run_post_render(CU_ENTRYPOINT_MANIFEST, profile="cucp")
+    script = yaml.safe_load(rendered)["data"]["entrypoint-ocudu-cu-cp.sh"]
+    assert 'inject_ip_overrides "$updated_config"' not in script
+    assert "Keeping the configured N2 bind address" in script
+
+    rendered = _run_post_render(CU_UP_ENTRYPOINT_MANIFEST, profile="cuup")
+    script = yaml.safe_load(rendered)["data"]["entrypoint-ocudu-cu-up.sh"]
+    assert 'inject_ip_overrides "$updated_config"' not in script
+    # ... and the N3 downlink address comes from the `n3` interface instead.
+    assert "set_ngu_ext_addr" in script
+    assert "interface 'n3'" in script
+
+
+def test_the_du_targets_the_cu_up_f1u_bind_port() -> None:
+    """The DU dials the CU-UP's F1-U bind port (2151), not the GTP-U default.
+
+    The chart's Service does the 2152 -> 2151 mapping, so it is a rendered value
+    rather than a post-render edit.
     """
-    docs = _run_post_render_o1(
-        CU_UP_MANIFEST, tmp_path, callhome="false", profile="cuup"
-    )
-    deployment = _documents(docs, "Deployment")[0]
-    container = deployment["spec"]["template"]["spec"]["containers"][0]
-    # `command` becomes ['/bin/bash'] and `args` ['-c', script]; take the last.
-    script = container["args"][-1]
-    # N3 still gets the NAD address...
-    assert "ext_addr:[[:space:]]*)(auto)?" in script
-    # ... and F1-U gets the pod IP from the downward API.
-    assert ': "${POD_IP:?POD_IP must be set by the downward API}"' in script
-    assert 'sed -e "s#__F1U_EXT_ADDR__#${POD_IP}#"' in script
-    templates = [
-        d
-        for d in _documents(docs, "ConfigMap")
-        if d["metadata"]["name"].endswith("-o1-templates")
-    ]
-    assert len(templates) == 1
-    assert "__F1U_EXT_ADDR__" in templates[0]["data"]["_cu_up.yaml"]
-
-
-def test_the_du_targets_the_cu_up_f1u_bind_port(tmp_path) -> None:
-    """The DU dials the CU-UP's F1-U bind port (2151), not the GTP-U default."""
-    docs = _run_post_render_o1(DU_MANIFEST, tmp_path, callhome="false", profile="du")
-    template = next(
-        d["data"]["du.yaml"]
-        for d in _documents(docs, "ConfigMap")
-        if d["metadata"]["name"].endswith("-o1-templates")
-    )
-    assert "peer_port:" in template
-    assert "default(2151)" in template
+    plan = _plan()
+    rendered = render_all(plan, e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+    assert rendered["gnb/gnb1/cu-up-values.yaml"]["f1uService"] == {
+        "port": 2152,
+        "targetPort": 2151,
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -650,15 +701,15 @@ def test_the_du_targets_the_cu_up_f1u_bind_port(tmp_path) -> None:
 def _run_post_render_o1(
     manifest: str, tmp_path: Path, *, callhome: str, profile: str = "du"
 ) -> list[dict]:
-    """Run the post-renderer as the runner does: with an O1 profile and an XML."""
-    xml = tmp_path / "o1.xml"
-    xml.write_text("<o1/>", encoding="utf-8")
+    """Run the post-renderer as the runner does: profile and call-home env.
+
+    The datastore no longer travels through the environment: the chart renders it
+    from the values file, so there is no XML path to pass.
+    """
     env = {
         **os.environ,
-        "OCUDU_O1_PROFILE": profile,
-        "OCUDU_O1_XML": str(xml),
+        "OCUDU_SPLIT_PROFILE": profile,
         "OCUDU_O1_CALLHOME": callhome,
-        "OCUDU_N3_IP": "10.0.3.92",
     }
     result = subprocess.run(
         [sys.executable, str(SPLIT_POST_RENDER)],
@@ -683,73 +734,60 @@ def _netconf_container(docs: list[dict]) -> dict:
     raise AssertionError("no netconf-server container")
 
 
-def test_each_function_gets_its_own_keystore_identity(tmp_path) -> None:
-    """The mounted key is inert unless the call-home script points AT it.
+def test_call_home_is_appended_to_the_netconf_server(tmp_path) -> None:
+    """The chart has no call-home value, so the flag is the post-renderer's job."""
+    docs = _run_post_render_o1(
+        NETCONF_DEPLOYMENT_MANIFEST, tmp_path, callhome="sdnc:4334"
+    )
+    args = _netconf_container(docs)["args"]
+    assert args[-2:] == ["--enable-callhome", "sdnc:4334"]
 
-    The image's script references its baked `genkey` entry, so every function of
-    every gNB presents the same key and ODL can authorise only one of them.
+
+def test_no_call_home_without_the_target(tmp_path) -> None:
+    docs = _run_post_render_o1(NETCONF_DEPLOYMENT_MANIFEST, tmp_path, callhome="false")
+    assert "--enable-callhome" not in _netconf_container(docs)["args"]
+
+
+def test_netconf_auth_is_left_to_the_chart(tmp_path) -> None:
+    """Since 3.15 the chart owns the NETCONF login, the host key and the VES Secret.
+
+    A post-renderer that still added a shadow init container or a
+    ``--netconf_password`` argument would break the adapter, whose flags are
+    ``--netconf_username`` + ``--netconf_password_file``.
     """
-    docs = _run_post_render_o1(DU_MANIFEST, tmp_path, callhome="sdnc:4334")
-
-    (configmap,) = [
-        d
-        for d in _documents(docs, "ConfigMap")
-        if d["metadata"]["name"].endswith("-callhome-setup")
-    ]
-    script = configmap["data"]["setup_callhome.sh"]
-    assert "central-keystore-reference>o1-hostkey<" in script
-    # The identity is the key the runner registers, converted to what the
-    # keystore's `rsa-private-key-format` holds.
-    assert "ssh-keygen -p -m PKCS8" in script
-    assert "/etc/ssh/ssh_host_rsa_key" in script
-    assert "sysrepocfg --edit" in script
+    docs = _run_post_render_o1(NETCONF_DEPLOYMENT_MANIFEST, tmp_path, callhome="false")
+    spec = _documents(docs, "Deployment")[0]["spec"]["template"]["spec"]
+    assert {c["name"] for c in spec["containers"]} == {"ocudu-du", "netconf-server"}
+    assert not spec.get("initContainers")
+    assert all(
+        "--netconf_password" not in (c.get("args") or []) for c in spec["containers"]
+    )
 
 
-def test_the_call_home_script_is_mounted_over_the_image_default(tmp_path) -> None:
-    docs = _run_post_render_o1(DU_MANIFEST, tmp_path, callhome="sdnc:4334")
-    mounts = {
-        mount["mountPath"]: mount
-        for mount in _netconf_container(docs)["volumeMounts"]
-    }
-
-    mount = mounts["/usr/local/bin/setup_callhome.sh"]
-    assert mount["subPath"] == "setup_callhome.sh"
-    assert mount["readOnly"] is True
-    volumes = {
-        volume["name"]: volume
-        for volume in _documents(docs, "Deployment")[0]["spec"]["template"]["spec"][
-            "volumes"
-        ]
-    }
-    assert volumes[mount["name"]]["configMap"]["name"].endswith("-callhome-setup")
-
-
-def test_no_call_home_script_without_call_home(tmp_path) -> None:
-    docs = _run_post_render_o1(DU_MANIFEST, tmp_path, callhome="false")
-    mounts = {m["mountPath"] for m in _netconf_container(docs)["volumeMounts"]}
-
-    assert "/usr/local/bin/setup_callhome.sh" not in mounts
-    assert not [
-        d
-        for d in _documents(docs, "ConfigMap")
-        if d["metadata"]["name"].endswith("-callhome-setup")
-    ]
-
-
-def test_the_post_renderer_drops_the_cu_pod_ip_injection() -> None:
-    """A second `cu_cp:` root would hide the real one, and the bind would break."""
-    rendered = _run_post_render(CU_ENTRYPOINT_MANIFEST)
-    document = yaml.safe_load(rendered)
-    script = document["data"]["entrypoint-ocudu-cu-cp.sh"]
-    assert 'inject_ip_overrides "$updated_config"' not in script
-    assert "inject_ip_overrides disabled by post-render-split.py" in script
+def test_each_function_pins_its_own_host_key_secret() -> None:
+    """One Secret per function: the chart mounts it, the runner registers it."""
+    plan = _plan()
+    rendered = render_all(plan, e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+    for entry in split.components(_pair(plan)):
+        values = rendered[f"gnb/gnb1/{entry.values_path}"]
+        assert values["o1"]["netconfServer"]["ssh"]["hostKeySecret"] == (
+            f"{entry.name}-netconf-hostkey"
+        )
+        # No StorageClass on the lab clusters, so no claim for the running config.
+        assert values["o1"]["netconfServer"]["persistence"]["enabled"] is False
 
 
 def test_the_post_renderer_passes_other_objects_through() -> None:
-    manifest = "apiVersion: v1\nkind: Service\nmetadata:\n  name: gnb1-cu-cp-f1c\n"
-    assert yaml.safe_load(_run_post_render(manifest))["metadata"]["name"] == (
-        "gnb1-cu-cp-f1c"
+    manifest = DU_ENTRYPOINT_MANIFEST + (
+        "---\napiVersion: v1\nkind: Service\nmetadata:\n  name: gnb1-n3\n"
+        "spec:\n  ports: []\n"
     )
+    services = [
+        d
+        for d in yaml.safe_load_all(_run_post_render(manifest))
+        if d and d.get("kind") == "Service"
+    ]
+    assert services[0]["metadata"]["name"] == "gnb1-n3"
 
 
 # --------------------------------------------------------------------------- #
@@ -820,20 +858,27 @@ def test_the_cu_datastores_declare_log_and_remote_control() -> None:
 
 
 def test_the_steps_configure_one_o1_profile_per_release(tmp_path) -> None:
+    """One helm release per function, each with the chart's O1 base layer.
+
+    The profile selects the entrypoint override (and, for the DU, the slice
+    list); the datastore travels through the rendered values, so there is no
+    per-release XML path in the environment any more.
+    """
     step = _gnb_step(build_deploy(_step_plan(), tmp_path).steps)
-    profiles = {
-        cmd.env["OCUDU_O1_PROFILE"]: cmd.env
+    commands = {
+        cmd.env["OCUDU_SPLIT_PROFILE"]: cmd
         for cmd in step.commands
         if cmd.argv[0] == "helm"
     }
-    assert set(profiles) == {"cucp", "cuup", "du"}
-    for profile, env in profiles.items():
-        assert env["OCUDU_O1_XML"].endswith(f"{profile.replace('cuup', 'cu-up').replace('cucp', 'cu-cp')}-o1.xml")
-        assert env["OCUDU_O1_E2_ADDR"] == E2TERM if "OCUDU_O1_E2_ADDR" in env else True
-    # Only the CU-UP advertises an N3 address.
-    assert "OCUDU_N3_IP" in profiles["cuup"]
-    assert "OCUDU_N3_IP" not in profiles["cucp"]
-    assert "OCUDU_N3_IP" not in profiles["du"]
+    assert set(commands) == {"cucp", "cuup", "du"}
+    for profile, command in commands.items():
+        argv = list(command.argv)
+        assert any(arg.endswith("values-o1.yaml") for arg in argv), profile
+        assert "OCUDU_O1_XML" not in command.env
+        assert "OCUDU_O1_E2_ADDR" not in command.env
+    # Only the DU declares slices (the CU-CP's come from the datastore).
+    assert "OCUDU_O1_DU_SLICES" in commands["du"].env
+    assert "OCUDU_O1_DU_SLICES" not in commands["cucp"].env
 
 
 def test_the_steps_create_the_netconf_secret(tmp_path) -> None:
@@ -841,3 +886,53 @@ def test_the_steps_create_the_netconf_secret(tmp_path) -> None:
     secrets = [c for c in step.commands if c.argv[:3] == ("kubectl", "-n", "ran") and "secret" in c.argv]
     assert len(secrets) == 1
     assert "ocudu-netconf-auth" in secrets[0].argv
+
+
+# --------------------------------------------------------------------------- #
+# container tunables the charts get wrong for a locally built image
+# --------------------------------------------------------------------------- #
+
+
+def test_every_function_may_exec_the_capabilities_its_binary_declares() -> None:
+    """Our images carry `cap_sys_nice,cap_ipc_lock,cap_perfmon=ep` on the binary.
+
+    An `execve` of a file whose capabilities are not all in the container's
+    bounding set fails with EPERM, and the charts add only SYS_NICE (plus
+    IPC_LOCK on the DU) -- the process then dies as `stdbuf: failed to run
+    command 'ocucp': Operation not permitted` (exit 126) with no log line at all.
+    """
+    rendered = render_all(_plan(), e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+
+    for role in ("cu_cp", "cu_up", "du"):
+        values = rendered[f"gnb/gnb1/{_values_name(role)}"]
+        added = values["securityContext"]["capabilities"]["add"]
+        assert set(added) == {"SYS_NICE", "IPC_LOCK", "PERFMON"}, role
+
+
+def test_the_o1_sidecars_are_pinned_to_requests_equal_limits() -> None:
+    """Guaranteed QoS is what makes the kubelet give the DU exclusive cores.
+
+    Otherwise the pod is Burstable, lands in the shared cpuset, and the DU
+    entrypoint aborts with "Cgroup CPU set '6-31' has 26 CPUs; expected 16
+    exclusive CPUs".
+    """
+    rendered = render_all(_plan(), e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+
+    for role in ("cu_cp", "cu_up", "du"):
+        o1 = rendered[f"gnb/gnb1/{_values_name(role)}"]["o1"]
+        for sidecar in ("o1Adapter", "netconfServer"):
+            resources = o1[sidecar]["resources"]
+            assert resources["requests"] == resources["limits"], (role, sidecar)
+
+
+def test_the_cu_cp_datastore_carries_the_site_tracking_area() -> None:
+    """`nRTAC` is where the adapter reads `cu_cp.amf.supported_tracking_areas`.
+
+    Without it the adapter falls back to its seed default of TAC 7 while the DU
+    broadcasts the site TAC, and the AMF answers NG Setup with
+    "unknown-PLMN-or-SNPN" -- after which the CU-CP stops retrying.
+    """
+    rendered = render_all(_plan(), e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+    datastore = rendered["gnb/gnb1/cu-cp-o1.xml"]
+
+    assert "<nRTAC>1</nRTAC>" in datastore

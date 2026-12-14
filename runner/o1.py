@@ -82,43 +82,47 @@ CALLHOME_SERVICE = "sdnc-callhome"
 CALLHOME_PORT = 4334
 CALL_HOME = f"{CALLHOME_SERVICE}.{SMO_NAMESPACE}.svc.cluster.local:{CALLHOME_PORT}"
 
-#: Secret the netconf sidecar takes its login password from.  It is created by
-#: the gNB step; the same value is installed as the `root` password inside the
-#: netconf container's private /etc/shadow.
+#: Secret the netconf-server takes its login from. It is created by the gNB
+#: step and referenced by the chart as `o1.netconfServer.ssh.passwordSecret`:
+#: the server creates the SSH user with it and the O1 adapter logs in with it.
 NETCONF_AUTH_SECRET = "ocudu-netconf-auth"
 
-#: NETCONF user the device accepts.  `post-render`'s auth init container runs
-#: `usermod --password <hash> root`, so every OCUDU function logs in as root.
-NETCONF_USER = "root"
+#: NETCONF user the device accepts. Since chart 3.15 the netconf-server creates
+#: this user itself (ietf-ssh-server, password auth); `root` is no longer a
+#: usable login. It must match `o1.netconfServer.ssh.username` in the values.
+NETCONF_USER = "netconf"
+
+#: Host name (and port) the O1 adapter dials. The adapter verifies the server's
+#: SSH host key against the `known_hosts` entry in the same Secret, so it must
+#: equal `o1.netconfServerAddr` and `o1.o1Port` in the values.
+NETCONF_HOST = "localhost"
+NETCONF_PORT = 830
 
 #: Prefix of the `unique-id` this runner writes.  It is what makes the
 #: allow-list reconcilable: entries outside this namespace are somebody else's
 #: and are never touched.
 NODE_ID_PREFIX = "ocudu-"
 
-#: The host keys the netconf image ships and reads from /etc/ssh.  All of them
-#: are overridden: the SMO picks whichever algorithm it prefers, and leaving one
-#: of them as the image's default would reintroduce the shared identity.
+#: The host key the netconf image reads and installs.  It installs *one* key --
+#: the first it finds, in the order ed25519, ecdsa, rsa -- so publishing several
+#: does not give clients a choice: whichever sorts first wins for everybody.
+#: That makes the key type a site-wide decision, and only ECDSA satisfies both
+#: clients here.
 HOST_KEY_FILES = (
-    "ssh_host_ed25519_key",
-    "ssh_host_ed25519_key.pub",
     "ssh_host_ecdsa_key",
     "ssh_host_ecdsa_key.pub",
-    "ssh_host_rsa_key",
-    "ssh_host_rsa_key.pub",
 )
 
-#: The key whose public half is registered in the SMO.  It must be one the ODL
-#: build in ONAP can *decode*: `CallHomeAuthProviderImpl` indexes an allowed
-#: device by running `ssh-client-params.host-key` through
+#: The key whose public half is registered in the SMO.  It must be the one the
+#: server actually serves, and one the ODL build in ONAP can *decode*:
+#: `CallHomeAuthProviderImpl` indexes an allowed device by running
+#: `ssh-client-params.host-key` through
 #: `org.opendaylight.netconf.callhome.protocol.AuthorizedKeysDecoder`, and that
 #: class (ODL 5.0.7) understands only ``ssh-rsa``, ``ssh-dss`` and
-#: ``ecdsa-sha2-nistp256``.  An ed25519 entry -- the natural choice -- fails to
-#: decode, the device is indexed under no key at all, and every call-home attempt
-#: is rejected as an "unlisted device" while the device sees "Server key did not
-#: validate".  The sidecar still ships an ed25519 key as well, so it can serve
-#: any client, but only the ECDSA one can be pre-authorised here.
-REGISTERED_KEY_KIND = "ssh_host_rsa_key"
+#: ``ecdsa-sha2-nistp256``.  An ed25519 server key fails to decode with
+#: "Unknown public key encoding: EdDSA", so a device that serves one is
+#: unreachable from the SMO no matter what is registered for it.
+REGISTERED_KEY_KIND = "ssh_host_ecdsa_key"
 
 CALLHOME_SERVER = "odl-netconf-callhome-server:netconf-callhome-server"
 DEVICE_LIST_PATH = (
@@ -270,9 +274,13 @@ def ensure_host_keys(run: Runner, device: Device) -> None:
     """Create the function's keypair once, and never rotate it.
 
     Rotation would silently break the registration that already points at the
-    old public key, so an existing Secret is left exactly as it is.
+    old public key, so an existing Secret is left exactly as it is -- except for
+    a missing `known_hosts` entry, which is added: the O1 adapter verifies the
+    server against it, and a Secret created before that entry existed would
+    otherwise mount a directory the adapter cannot verify anything with.
     """
     if secret_exists(run, device.namespace, device.secret):
+        _ensure_known_hosts(run, device)
         return
     if run.dry_run:
         # Nothing is executed in a dry run, so there is no key file to package:
@@ -286,9 +294,7 @@ def ensure_host_keys(run: Runner, device: Device) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         for args in (
-            ["-t", "ed25519", "-N", "", "-C", device.mount_point],
             ["-t", "ecdsa", "-b", "256", "-N", "", "-C", device.mount_point],
-            ["-t", "rsa", "-b", "3072", "-N", "", "-C", device.mount_point],
         ):
             run.run(
                 [keygen, *args, "-f", str(directory / "key")],
@@ -298,13 +304,24 @@ def ensure_host_keys(run: Runner, device: Device) -> None:
             )
             produced = directory / "key"
             stem = {
-                "ed25519": "ssh_host_ed25519_key",
                 "ecdsa": "ssh_host_ecdsa_key",
-                "rsa": "ssh_host_rsa_key",
             }[args[1]]
             produced.rename(directory / stem)
             (directory / "key.pub").rename(directory / f"{stem}.pub")
-        files = [f"--from-file={name}={directory / name}" for name in HOST_KEY_FILES]
+
+        # The O1 adapter verifies the netconf-server's host key against this
+        # entry, and the chart mounts the same Secret at /etc/netconf-ssh for
+        # both containers. The bracket form is required off port 22.
+        public = (directory / "ssh_host_ecdsa_key.pub").read_text(encoding="utf-8").split()
+        known_hosts = directory / "known_hosts"
+        known_hosts.write_text(
+            f"[{NETCONF_HOST}]:{NETCONF_PORT} {public[0]} {public[1]}\n",
+            encoding="utf-8",
+        )
+        files = [
+            f"--from-file={name}={directory / name}"
+            for name in (*HOST_KEY_FILES, "known_hosts")
+        ]
         manifest = run.capture(
             [
                 "kubectl",
@@ -328,6 +345,86 @@ def ensure_host_keys(run: Runner, device: Device) -> None:
             quiet=True,
             note=f"store the host keys of {device.deploy} (survives pod restarts)",
         )
+
+
+def _ensure_known_hosts(run: Runner, device: Device) -> None:
+    """Make an existing host-key Secret match what the server actually serves.
+
+    Additive for the keys themselves -- the ECDSA keypair is never regenerated,
+    so a registration that already points at it stays valid. Two corrections are
+    applied to Secrets created by an older version:
+
+    * the adapter's `known_hosts` entry, pinned to the ECDSA key (the adapter
+      verifies the server against it, and it must name the key that is served);
+    * the ed25519 keypair is *removed*, because the netconf-server installs the
+      first key it finds in the order ed25519, ecdsa, rsa. Leaving it in place
+      makes the server serve an ed25519 identity that ODL cannot decode, which
+      shows up as ``Unknown public key encoding: EdDSA`` on the SMO side and
+      ``SSH key exchange error`` on the gNB side.
+    """
+    if run.dry_run:
+        print(
+            f"  DRY-RUN would add a known_hosts entry to "
+            f"{device.namespace}/{device.secret} if it is missing"
+        )
+        return
+
+    public_b64 = run.capture(
+        [
+            "kubectl",
+            "-n",
+            device.namespace,
+            "get",
+            "secret",
+            device.secret,
+            "-o",
+            "jsonpath={.data.ssh_host_ecdsa_key\\.pub}",
+        ]
+    ).strip()
+    if not public_b64:  # pragma: no cover - malformed Secret
+        return
+    parts = (base64.b64decode(public_b64).decode(encoding="utf-8").split())
+    if len(parts) < 2:  # pragma: no cover - malformed key
+        return
+    entry = f"[{NETCONF_HOST}]:{NETCONF_PORT} {parts[0]} {parts[1]}\n"
+
+    current_b64 = run.capture(
+        [
+            "kubectl",
+            "-n",
+            device.namespace,
+            "get",
+            "secret",
+            device.secret,
+            "-o",
+            "jsonpath={.data.known_hosts}",
+        ]
+    ).strip()
+    current = base64.b64decode(current_b64).decode(encoding="utf-8") if current_b64 else ""
+    data: dict[str, str | None] = {"known_hosts": base64.b64encode(entry.encode()).decode()}
+    if current == entry:
+        del data["known_hosts"]
+    # `null` in a merge patch deletes the key; absent keys are a no-op.
+    data["ssh_host_ed25519_key"] = None
+    data["ssh_host_ed25519_key.pub"] = None
+
+    patch = json.dumps({"data": data})
+    run.run(
+        [
+            "kubectl",
+            "-n",
+            device.namespace,
+            "patch",
+            "secret",
+            device.secret,
+            "--type=merge",
+            "-p",
+            patch,
+        ],
+        capture=True,
+        quiet=True,
+        note=f"set the known_hosts entry the O1 adapter verifies for {device.deploy}",
+    )
 
 
 def read_password(run: Runner, namespace: str) -> str:
