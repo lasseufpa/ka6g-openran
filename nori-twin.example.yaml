@@ -101,6 +101,16 @@ gnbs:
     # with an address from the core's blocks, so N2 and N3 can be attached to
     # different switches and routed independently through the transport.
     split: monolithic
+    ocudu:
+      build: auto
+      march: auto
+      sources:
+        gnb:
+          tag: release_26_10
+        o1_adapter:
+          commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db
+        netconf:
+          commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06
     radio:
       frontend: oran
       plmn: "00101"

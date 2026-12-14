@@ -93,6 +93,31 @@ def test_remediation_restarts_the_function_that_reported_the_plane() -> None:
     assert "$(gnb_function_verdicts)" in body
 
 
+def test_the_ru_verdict_is_report_only_and_never_restarts_the_gnb() -> None:
+    """A missing O-RU uplink is not a DU/CU fault and must not bounce them."""
+    body = REMEDIATE.read_text(encoding="utf-8")
+    start = body.index("gate:ru)")
+    arm = body[start : body.index(";;", start)]
+    assert "EXIT_NEEDS_HUMAN" in arm
+    assert 'run "$NS_RAN:deploy' not in arm
+    # The host PTP verdict is report-only too: restarting the gNB cannot lock
+    # the node clock.
+    ptp_start = body.index("gate:ptp)")
+    ptp_arm = body[ptp_start : body.index(";;", ptp_start)]
+    assert "EXIT_NEEDS_HUMAN" in ptp_arm
+    assert 'run "$NS_RAN:deploy' not in ptp_arm
+
+    template = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
+    gnb_unit = next(
+        t for t in template["spec"]["templates"] if t["name"] == "gnb-unit"
+    )
+    steps = gnb_unit["steps"]
+    fix = next(s for group in steps for s in group if s["name"] == "fix")
+    settle = next(s for group in steps for s in group if s["name"] == "settle")
+    assert "!= 'gate:ru'" in fix["when"]
+    assert "!= 'gate:ru'" in settle["when"]
+
+
 def test_the_loop_runs_one_gate_per_function() -> None:
     template = TEMPLATE.read_text(encoding="utf-8")
     # The chain fans out over the functions the stack item carries.
@@ -122,6 +147,43 @@ def test_the_final_assertion_keeps_its_summary_output() -> None:
     body = assert_healthy["container"]["args"][0]
     assert "verify-gnb-function.sh@" in body
     assert 'GNB_FUNCTION="$gnb_fn"' in body
+    # Report-only gate:ru and gate:ptp must exit with their summary before
+    # retrying until the workflow deadline swallows the diagnostic.
+    assert (
+        'gate:ru|gate:ptp|gate:ptp-deps) rc=1; failing="$failing $s"; '
+        "report_only=1 ;;" in body
+    )
+    assert "REPORT-ONLY failure:" in body
+
+
+def test_gate_ru_fails_the_gate_step_but_keeps_the_flow_moving() -> None:
+    template = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
+    gate = next(t for t in template["spec"]["templates"] if t["name"] == "gate")
+    body = gate["container"]["args"][0]
+    assert "gate:ru|gate:ptp|gate:ptp-deps) exit 1" in body
+    assert "exit 0" in body
+
+    gnb_unit = next(
+        t for t in template["spec"]["templates"] if t["name"] == "gnb-unit"
+    )
+    check = next(
+        s for group in gnb_unit["steps"] for s in group if s["name"] == "check"
+    )
+    assert check["continueOn"]["failed"] is True
+
+
+def test_assert_healthy_remediation_knows_the_gnb_function_list() -> None:
+    template = yaml.safe_load(TEMPLATE.read_text(encoding="utf-8"))
+    assert_healthy = next(
+        t for t in template["spec"]["templates"] if t["name"] == "assert-healthy"
+    )
+    env = {e["name"]: e["value"] for e in assert_healthy["container"]["env"]}
+    assert env["GNB_FUNCTIONS"] == "{{workflow.parameters.gnbAssertions}}"
+
+
+def test_the_ru_gate_applies_to_the_monolithic_role_too() -> None:
+    body = GATE.read_text(encoding="utf-8")
+    assert '[ "$GNB_ROLE" = "du" ] || [ "$GNB_ROLE" = "monolithic" ]' in body
 
 
 # ---------------------------------------------------------------------------

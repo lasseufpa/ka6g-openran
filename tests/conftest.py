@@ -13,6 +13,33 @@ SRIOV_RESOURCE = "openshift.io/ocududpdkresource"
 #: The NIC that carries the gNB fronthaul on the gNB machines.
 RADIO_PF = "ens1f0"
 
+#: Pinned source refs used by the reference scenario's OCUDU build.
+OCUDU_TAG = "release_26_10"
+O1_ADAPTER_COMMIT = "3d2ab11ab292ea2bb28732438a24d9675f79c6db"
+NETCONF_COMMIT = "602979a6a8be1d351bf4a2c9d709525087ab3b06"
+
+
+def ocudu_sources(split: str = "monolithic") -> dict[str, dict[str, str]]:
+    """The per-component source refs for one OCUDU gNB."""
+    functions = ("gnb",) if split == "monolithic" else ("cu_cp", "cu_up", "du")
+    sources = {role: {"tag": OCUDU_TAG} for role in functions}
+    sources["o1_adapter"] = {"commit": O1_ADAPTER_COMMIT}
+    sources["netconf"] = {"commit": NETCONF_COMMIT}
+    return sources
+
+
+def ocudu_config(
+    *, split: str = "monolithic", **overrides: Any
+) -> dict[str, Any]:
+    """A complete ``gnbs[].ocudu`` block."""
+    config: dict[str, Any] = {
+        "build": "auto",
+        "march": "auto",
+        "sources": ocudu_sources(split),
+    }
+    config.update(overrides)
+    return config
+
 
 def radio_hw(
     pf: str = RADIO_PF, vf_pci: str = "0000:01:00.1", **extra: Any
@@ -76,6 +103,7 @@ def reference_config() -> dict[str, Any]:
                 "node": "worker-6",
                 "core": "core1",
                 "attach": {"n2": "s1", "n3": "s2"},
+                "ocudu": ocudu_config(),
                 "radio": {
                     "plmn": "00101",
                     "tac": 1,
@@ -109,6 +137,7 @@ def two_radio_config() -> dict[str, Any]:
             "node": "worker-7",
             "core": "core2",
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00102",
                 "tac": 2,
@@ -137,6 +166,7 @@ def shared_core_config() -> dict[str, Any]:
             "node": "worker-7",
             "core": "core1",  # same core as gnb1
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00101",
                 "tac": 1,
@@ -175,6 +205,7 @@ def mixed_core_config() -> dict[str, Any]:
             "node": "worker-7",
             "core": "core1",  # shares core1 with gnb1
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00101",
                 "tac": 1,
@@ -191,6 +222,7 @@ def mixed_core_config() -> dict[str, Any]:
             "node": "worker-8",
             "core": "core2",  # its own core
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00102",
                 "tac": 2,

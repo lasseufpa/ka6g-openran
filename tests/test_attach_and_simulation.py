@@ -820,7 +820,17 @@ def test_independent_layers_run_in_parallel(reference_plan) -> None:
     groups = reconcile["steps"]
     assert len(groups) == 2, "expected one parallel group plus the assert group"
     layers = [step["name"] for step in groups[0]]
-    assert layers == ["ric", "stack", "nori", "sim", "influx", "xapp", "ccc", "rapp"]
+    assert layers == [
+        "ric",
+        "stack",
+        "nori",
+        "sim",
+        "ptp",
+        "influx",
+        "xapp",
+        "ccc",
+        "rapp",
+    ]
     # Nothing in the parallel group orders itself against a sibling: `depends`
     # inside a step group silently serialises it again.
     assert not any("depends" in step for step in groups[0])
@@ -859,6 +869,7 @@ def test_every_gated_chain_is_guarded_at_its_entry_point(reference_plan) -> None
     for chain, gate in (
         ("nori", "noriGate"),
         ("sim", "simGate"),
+        ("ptp", "ptpGate"),
         ("ccc", "cccGate"),
         ("rapp", "rappGate"),
     ):

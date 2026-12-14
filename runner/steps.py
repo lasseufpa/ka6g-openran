@@ -238,6 +238,7 @@ def build_deploy(
         or testbed.xapps
         or testbed.rapps
         or tuple(nic.targets(plan))
+        or any(gnb.ocudu is not None and not gnb.simulated for gnb in testbed.gnbs)
     ):
         steps.append(_images_step(plan))
 

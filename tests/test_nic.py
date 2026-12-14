@@ -19,7 +19,14 @@ import pytest
 from runner import addressing, config
 from runner.render import nic
 from runner.steps import build_deploy, build_destroy
-from tests.conftest import SRIOV_RESOURCE, RADIO_PF, radio_hw, reference_config, vf
+from tests.conftest import (
+    SRIOV_RESOURCE,
+    RADIO_PF,
+    ocudu_config,
+    radio_hw,
+    reference_config,
+    vf,
+)
 
 NIC = {
     "ring": {"rx": 8160, "tx": 8160},
@@ -291,6 +298,7 @@ def test_two_radios_on_one_node_get_their_own_preparation() -> None:
             "node": "worker-6",
             "core": "core1",
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00101",
                 "tac": 1,

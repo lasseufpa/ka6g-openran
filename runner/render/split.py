@@ -53,6 +53,7 @@ import yaml
 
 from ..addressing import AddressPlan, PairPlan
 from ..errors import RenderError
+from ..ocudu import OCUDU_COMPONENTS, image_tag_for
 from .gnb import (
     GNB_ID_BIT_LENGTH,
     HOST_LOG_PATH,
@@ -63,17 +64,11 @@ from .gnb import (
     networks_annotation,
 )
 
-#: Image repositories inside ``cluster.registry``; the tag is ``ocudu.tag`` (all
-#: three functions are built from the same vendored source, see
-#: runner/images.py).
-CU_CP_IMAGE = "ocudu/ocudu/cu-cp"
-CU_UP_IMAGE = "ocudu/ocudu/cu-up"
-DU_IMAGE = "ocudu/ocudu/du"
-
-#: Fallback tag, used when a values file is rendered without a site config.
-#: The charts' own default (``appVersion`` "26.10") is a release train, not a
-#: published image tag.
-DEFAULT_SPLIT_TAG = "release_26_10"
+#: Image repositories inside ``cluster.registry``; the tag is derived from
+#: each function's OCUDU source revision (see ``runner/ocudu.py``).
+CU_CP_IMAGE = OCUDU_COMPONENTS["cu_cp"].repository
+CU_UP_IMAGE = OCUDU_COMPONENTS["cu_up"].repository
+DU_IMAGE = OCUDU_COMPONENTS["du"].repository
 
 #: O1 NodePorts per function. 30830 belongs to the RIC's O1 mediator, so the
 #: split functions start at 30832 (30831 is the monolithic gNB).
@@ -327,8 +322,8 @@ def render_component(
             # what has to survive a pod recreation.
             "persistence": {"enabled": False},
             "image": {
-                "repository": f"{testbed.cluster.registry}/ocudu/netconf",
-                "tag": testbed.ocudu.tag,
+                "repository": f"{testbed.cluster.registry}/{OCUDU_COMPONENTS['netconf'].repository}",
+                "tag": image_tag_for(gnb.ocudu.sources["netconf"]),
                 "pullPolicy": "IfNotPresent",
             },
             # Requests must equal limits on *every* container, or the pod is
@@ -340,8 +335,8 @@ def render_component(
         },
         "o1Adapter": {
             "image": {
-                "repository": f"{testbed.cluster.registry}/ocudu/o1_adapter",
-                "tag": testbed.ocudu.tag,
+                "repository": f"{testbed.cluster.registry}/{OCUDU_COMPONENTS['o1_adapter'].repository}",
+                "tag": image_tag_for(gnb.ocudu.sources["o1_adapter"]),
                 "pullPolicy": "IfNotPresent",
             },
             "resources": _SIDECAR_RESOURCES,
@@ -1037,26 +1032,20 @@ def _log_path(pair: PairPlan, entry: Component) -> str:
 
 
 def _image(plan: AddressPlan, gnb: Any, entry: Component) -> dict[str, str]:
-    """Image repository + tag for one function.
+    """Image repository + tag for one split function.
 
-    All three images are built from the same vendored OCUDU source and pushed to
-    the lab registry under ``ocudu.tag`` (runner/images.py), so one tag selects
-    the whole build.  ``gnbs[].images`` still pins a function to a different
-    reference, e.g. to compare two builds.
+    The repository comes from the runner's fixed layout and the tag from this
+    function's own OCUDU source revision; the registry is inherited from the
+    scenario.  No image reference is written in the config.
     """
-    reference = (gnb.images or {}).get(entry.role)
-    if reference:
-        repository, _, tag = reference.rpartition(":")
-        if not repository or not tag:
-            raise RenderError(
-                f"gnbs[{gnb.id}].images.{entry.role}: {reference!r} needs an "
-                f"explicit tag (registry/repository:tag)"
-            )
-        return {"repository": repository, "tag": tag, "pullPolicy": "IfNotPresent"}
+    if gnb.ocudu is None:  # pragma: no cover - guarded by config validation
+        raise RenderError(
+            f"gnbs[{gnb.id}]: a `kind: ocudu` gNB needs an `ocudu` source block"
+        )
     testbed = plan.testbed
     return {
-        "repository": f"{testbed.cluster.registry}/{entry.image}",
-        "tag": testbed.ocudu.tag or DEFAULT_SPLIT_TAG,
+        "repository": f"{testbed.cluster.registry}/{OCUDU_COMPONENTS[entry.role].repository}",
+        "tag": image_tag_for(gnb.ocudu.sources[entry.role]),
         "pullPolicy": "IfNotPresent",
     }
 

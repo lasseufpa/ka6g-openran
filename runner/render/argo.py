@@ -31,6 +31,7 @@ from typing import Any
 import yaml
 
 from ..addressing import AddressPlan
+from ..config import RadioFrontend
 from ..errors import RenderError
 from .gnb import profile as gnb_profile_for
 
@@ -127,6 +128,12 @@ _GNB_GATE = _argument_pattern("gnbGate")
 #: list for the whole scenario, so the final assertion in `assert-healthy` sees
 #: the same rows the per-stack chain ran.
 _GNB_ASSERTIONS = _argument_pattern("gnbAssertions")
+#: The host PTP synchroniser gate.  ON exactly when the scenario declares PTP
+#: interfaces on a radio node (which is what an O-RU using OCUDU or OAI needs).
+#: `ptpTargets` names the expected DaemonSets, so a missing per-node release is
+#: reported as gate:ptp instead of being silently left out of discovery.
+_PTP_GATE = _argument_pattern("ptpGate")
+_PTP_TARGETS = _argument_pattern("ptpTargets")
 #: The per-run ceiling, present in BOTH files (the template's spec and the
 #: CronWorkflow's workflowSpec).  It is duplicated by design -- the cron copy is
 #: the one visible on a real Workflow object -- so both are patched together.
@@ -261,6 +268,36 @@ def render_workflow_template(plan: AddressPlan) -> str:
             f"the gNB rows from it."
         )
 
+    ptp_targets = render_instances(plan)["ptpTargets"]
+    ptp_gate = "true" if ptp_targets else "false"
+
+    def _replace_ptp_gate(match: re.Match[str]) -> str:
+        return f"{match.group('lead')}- name: ptpGate\n{match.group('ind')}value: \"{ptp_gate}\""
+
+    rendered, ptp_gate_count = _PTP_GATE.subn(_replace_ptp_gate, rendered)
+    if ptp_gate_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: ptpGate` argument to fill "
+            f"in, found {ptp_gate_count}. An O-RU scenario without this gate "
+            f"could report gate:ru while the real fault is local PTP."
+        )
+
+    ptp_targets_json = json.dumps(ptp_targets, separators=(",", ":"))
+
+    def _replace_ptp_targets(match: re.Match[str]) -> str:
+        return (
+            f"{match.group('lead')}- name: ptpTargets\n"
+            f"{match.group('ind')}value: '{ptp_targets_json}'"
+        )
+
+    rendered, ptp_targets_count = _PTP_TARGETS.subn(_replace_ptp_targets, rendered)
+    if ptp_targets_count != 1:
+        raise RenderError(
+            f"{path}: expected exactly one `- name: ptpTargets` argument to "
+            f"fill in, found {ptp_targets_count}. The PTP gate reads the "
+            f"expected synchroniser DaemonSets from it."
+        )
+
     try:
         parsed = yaml.safe_load(rendered)
     except yaml.YAMLError as exc:  # pragma: no cover - defensive
@@ -301,6 +338,15 @@ def render_workflow_template(plan: AddressPlan) -> str:
     if json.loads(parameters["gnbAssertions"]) != render_instances(plan)["gnbAssertions"]:
         raise RenderError(
             f"{path}: the rendered `gnbAssertions` value did not round-trip"
+        )
+    if parameters["ptpGate"] != ptp_gate:
+        raise RenderError(
+            f"{path}: rendered ptpGate is {parameters['ptpGate']!r}, "
+            f"expected {ptp_gate!r}"
+        )
+    if json.loads(parameters["ptpTargets"]) != ptp_targets:
+        raise RenderError(
+            f"{path}: the rendered `ptpTargets` value did not round-trip"
         )
     return _apply_deadline(rendered, path, plan)
 
@@ -406,6 +452,7 @@ def _gnb_functions(gnb: Any, pair_by_id: dict[str, Any]) -> list[str]:
 
 def render_instances(plan: AddressPlan) -> dict[str, Any]:
     """The catalog of cores and gNBs the ops loop must check."""
+    from .ptp import targets as ptp_render_targets
     from .ueransim import releases as ueransim_releases
 
     testbed = plan.testbed
@@ -448,6 +495,22 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
     real_gnbs = [gnb for gnb in testbed.gnbs if not gnb.simulated]
     #: The addressing plan of each gNB, needed to name the split functions.
     pair_by_id = {pair.pair.gnb.id: pair for pair in plan.pairs}
+    ptp_targets_list = [
+        {
+            "node": target.node,
+            "release": target.name,
+            "role": target.settings.role.value,
+        }
+        for target in ptp_render_targets(plan)
+    ]
+    # Every real O-RU radio needs a locked host clock. An O-RU scenario that
+    # forgot the PTP NIC block is still an O-RU scenario: the gate must run and
+    # fail loudly (no declared target / no linuxptp DaemonSet) instead of
+    # silently skipping the clock check.
+    has_oran_radio = any(
+        not gnb.simulated and gnb.radio.frontend is RadioFrontend.ORAN
+        for gnb in testbed.gnbs
+    )
     return {
         "transport": (
             {"namespace": testbed.transport.namespace}
@@ -492,6 +555,11 @@ def render_instances(plan: AddressPlan) -> dict[str, Any]:
         "gnbAssertions": [
             function for gnb in real_gnbs for function in _gnb_functions(gnb, pair_by_id)
         ],
+        # The host PTP synchronisers this scenario must keep locked. One per
+        # node with a PTP NIC, and ON for every O-RU radio even when the PTP
+        # block is missing, so the clock check cannot silently disappear.
+        "ptpGate": bool(ptp_targets_list) or has_oran_radio,
+        "ptpTargets": ptp_targets_list,
         # The simulated RAN, in the shape `verify-ueransim.sh` reads: one entry
         # per UERANSIM release (the unit the chart deploys), each naming its
         # gNBs and how many UEs each of them must serve.  `ues` is per gNB, so

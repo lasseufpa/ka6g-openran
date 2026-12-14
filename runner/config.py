@@ -26,6 +26,12 @@ import yaml
 
 from . import fabric
 from .errors import ConfigError
+from .ocudu import (
+    OCUDU_COMPONENTS,
+    OcuduSource,
+    image_tag_for,
+    required_components,
+)
 
 #: What the ops WorkflowTemplate allows ONE run to take (activeDeadlineSeconds
 #: in ops/argo/workflowtemplate-ops.yaml).  Kept here so the cadence check below
@@ -193,39 +199,24 @@ class Cluster:
 
 @dataclass(frozen=True)
 class Ocudu:
-    """Which OCUDU build this site runs, and how to obtain it.
+    """How one ``kind: ocudu`` gNB is built and which source revisions it uses.
 
-    The images are built from ``vendor/ocudu`` (a git submodule pinned to
-    :attr:`tag`) and pushed to the lab registry, so a deployment never depends
-    on the OCUDU GitLab registry, which prunes dated tags after about a month.
-    The two O1 sidecars (``vendor/ocudu_o1_adapter``, ``vendor/ocudu_netconf``)
-    are built and tagged the same way.
+    Each image is built from a git tag or commit in the vendored source
+    submodule: ``sources.{gnb}`` for a monolithic gNB, or
+    ``sources.{cu_cp,cu_up,du}`` for a split one, plus the two O1 sidecars
+    (``o1_adapter`` and ``netconf``), which have their own upstream repos and
+    therefore their own revisions.  The registry and image repositories are
+    inherited from ``cluster.registry`` and the runner's fixed layout.
 
-    ``march`` selects the build target: ``auto`` reads the nodes' NFD labels
-    (``feature.node.kubernetes.io/cpu-cpuid.AVX512F``) and picks
-    ``x86-64-v4`` when every node scheduling a RAN pod has it, ``x86-64-v3``
-    otherwise. Set it explicitly to override the detection.
-
-    ``build`` decides whether the runner builds at all: ``auto`` builds only
-    when the tag is absent from the registry, ``always`` rebuilds and
-    re-pushes, ``never`` refuses to deploy a missing tag.
+    ``march`` is the C++ compiler target (``x86-64-v3`` or ``x86-64-v4``, or
+    ``auto`` where the runner reads the nodes' AVX-512 NFD label), not a source
+    or image tag.  ``build`` is ``auto`` (build only when the image is absent),
+    ``always`` or ``never``.
     """
 
-    tag: str = "release_26_10"
-    march: str = "auto"
     build: str = "auto"
-    os: str = "ubuntu"
-    os_version: str = "24.04"
-
-    #: Image repositories published to ``cluster.registry`` (built from the
-    #: submodules); the O1 sidecars drop the upstream ``..._nightly_amd64``
-    #: suffix of the GitLab project.
-    GNB_REPO = "ocudu/ocudu/gnb"
-    CU_CP_REPO = "ocudu/ocudu/cu-cp"
-    CU_UP_REPO = "ocudu/ocudu/cu-up"
-    DU_REPO = "ocudu/ocudu/du"
-    O1_ADAPTER_REPO = "ocudu/o1_adapter"
-    NETCONF_REPO = "ocudu/netconf"
+    march: str = "auto"
+    sources: Mapping[str, OcuduSource] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -584,10 +575,9 @@ class Gnb:
     #: Per-gNB traffic override for the simulator (``traffic`` in the entry).
     #: Only a simulated gNB has any; validated against the chart's keys.
     traffic: Mapping[str, Any] | None = None
-    #: Per-function image reference (``registry/repository:tag``), keyed by
-    #: ``cu_cp``/``cu_up``/``du``.  Only a split gNB has any: it pulls three
-    #: images, and their tags move independently of each other.
-    images: Mapping[str, str] | None = None
+    #: OCUDU build inputs for this gNB.  Present exactly when ``kind`` is
+    #: :attr:`GnbKind.OCUDU`; ``None`` for a simulated gNB.
+    ocudu: Ocudu | None = None
 
     @property
     def simulated(self) -> bool:
@@ -675,8 +665,6 @@ class Testbed:
     argo_cron: bool = False
     argo_schedule: str = DEFAULT_ARGO_SCHEDULE
     argo_deadline_seconds: int = ARGO_RUN_CEILING_SECONDS
-    #: OCUDU image identity/build policy (see :class:`Ocudu`).
-    ocudu: Ocudu = field(default_factory=Ocudu)
     source: Path | None = None
     warnings: tuple[str, ...] = field(default=())
 
@@ -873,46 +861,67 @@ def _parse_cluster(raw: Any) -> Cluster:
     )
 
 
-#: Build targets for ``ocudu.march``. The OCUDU CI publishes the avx512 family
-#: as x86-64-v4 and the avx2 family as x86-64-v3, so these two names keep the
-#: local builds comparable to what the project tests.
+#: Build targets for ``gnbs[].ocudu.march``. The OCUDU CI publishes the
+#: avx512 family as x86-64-v4 and the avx2 family as x86-64-v3, so these two
+#: names keep the local builds comparable to what the project tests.
 _OCUDU_MARCH = {"x86-64-v3": "x86-64-v3", "x86-64-v4": "x86-64-v4", "auto": "auto"}
 _OCUDU_BUILD = {"auto", "always", "never"}
 
 
-def _parse_ocudu(raw: Any) -> Ocudu:
-    """Parse the optional ``ocudu:`` section (image tag and build policy)."""
-    if raw is None:
-        return Ocudu()
-    data = _require_mapping(raw, "ocudu")
-    _reject_unknown(data, {"tag", "march", "build", "os", "os_version"}, "ocudu")
-
-    tag = _as_str(data.get("tag", Ocudu.tag), "ocudu.tag")
-    if ":" in tag or "/" in tag:
+def _parse_ocudu_source(raw: Any, where: str) -> OcuduSource:
+    """Parse one ``sources.<component>`` revision (tag XOR commit)."""
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, {"tag", "commit"}, where)
+    has_tag = "tag" in data
+    has_commit = "commit" in data
+    if has_tag == has_commit:
+        raise ConfigError(f"{where}: give exactly one of `tag` or `commit`")
+    if has_tag:
+        return OcuduSource(tag=_as_str(data["tag"], f"{where}.tag"))
+    commit = _as_str(data["commit"], f"{where}.commit")
+    if not re.fullmatch(r"[0-9a-fA-F]{4,64}", commit):
         raise ConfigError(
-            f"ocudu.tag: {tag!r} looks like a reference; give only the tag "
-            "(the repository is derived from cluster.registry)"
+            f"{where}.commit: {commit!r} is not a git commit hash "
+            "(4 to 64 hexadecimal characters)"
         )
+    return OcuduSource(commit=commit)
 
-    march = _as_str(data.get("march", Ocudu.march), "ocudu.march").lower()
+
+def _parse_gnb_ocudu(raw: Any, where: str, split: GnbSplit) -> Ocudu:
+    """Parse the per-gNB ``ocudu:`` block (build policy + per-function refs)."""
+    if raw is None:
+        raise ConfigError(
+            f"{where}: required for a `kind: ocudu` gNB; specify `build`, "
+            "`march` (optional) and `sources` for each function and O1 sidecar"
+        )
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, {"build", "march", "sources"}, where)
+
+    march = _as_str(data.get("march", "auto"), f"{where}.march").lower()
     if march not in _OCUDU_MARCH:
         raise ConfigError(
-            f"ocudu.march: {march!r} is not one of {', '.join(sorted(_OCUDU_MARCH))}"
+            f"{where}.march: {march!r} is not one of {', '.join(sorted(_OCUDU_MARCH))}"
         )
-
-    build = _as_str(data.get("build", Ocudu.build), "ocudu.build").lower()
+    build = _as_str(data.get("build", "auto"), f"{where}.build").lower()
     if build not in _OCUDU_BUILD:
         raise ConfigError(
-            f"ocudu.build: {build!r} is not one of {', '.join(sorted(_OCUDU_BUILD))}"
+            f"{where}.build: {build!r} is not one of {', '.join(sorted(_OCUDU_BUILD))}"
         )
 
-    return Ocudu(
-        tag=tag,
-        march=_OCUDU_MARCH[march],
-        build=build,
-        os=_as_str(data.get("os", Ocudu.os), "ocudu.os"),
-        os_version=_as_str(data.get("os_version", Ocudu.os_version), "ocudu.os_version"),
-    )
+    expected = required_components(split.value)
+    sources_raw = _require_mapping(_require(data, "sources", where), f"{where}.sources")
+    _reject_unknown(sources_raw, set(expected), f"{where}.sources")
+    missing = [role for role in expected if role not in sources_raw]
+    if missing:
+        raise ConfigError(
+            f"{where}.sources: missing source(s) {', '.join(missing)}; "
+            f"a `split: {split.value}` gNB requires: {', '.join(expected)}"
+        )
+    sources = {
+        role: _parse_ocudu_source(sources_raw[role], f"{where}.sources.{role}")
+        for role in expected
+    }
+    return Ocudu(build=build, march=_OCUDU_MARCH[march], sources=sources)
 
 
 def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:
@@ -1569,37 +1578,6 @@ def _parse_placement(
     )
 
 
-def _parse_images(
-    raw: Any, where: str, *, split: GnbSplit
-) -> Mapping[str, str] | None:
-    """Per-function image references (``split: cu-du`` only).
-
-    Each split function is published as its own image with its own tag, so they
-    drift independently: pinning them per gNB keeps a scenario reproducible
-    without editing a chart.  A monolithic gNB has one image that the wrapper
-    chart already states, hence the refusal rather than a silent no-op.
-    """
-    if raw is None:
-        return None
-    if split is not GnbSplit.CU_DU:
-        raise ConfigError(
-            f"{where}: only a `split: cu-du` gNB pulls more than one image; a "
-            f"monolithic gNB's image comes from the chart's values"
-        )
-    data = _require_mapping(raw, where)
-    _reject_unknown(data, set(SPLIT_ROLES), where)
-    out: dict[str, str] = {}
-    for role, value in data.items():
-        reference = _as_str(value, f"{where}.{role}")
-        if ":" not in reference.rsplit("/", 1)[-1]:
-            raise ConfigError(
-                f"{where}.{role}: {reference!r} needs an explicit tag "
-                f"(registry/repository:tag) -- the chart's appVersion is not one"
-            )
-        out[role] = reference
-    return out
-
-
 def _parse_gnbs(
     raw: Any, nodes: Mapping[str, NodeFacts], transport: Transport
 ) -> tuple[Gnb, ...]:
@@ -1633,7 +1611,7 @@ def _parse_gnbs(
                 "split",
                 "radio",
                 "attach",
-                "images",
+                "ocudu",
                 "count",
                 "ues",
                 "traffic",
@@ -1681,7 +1659,14 @@ def _parse_gnbs(
                 f"`monolithic` is the only split a `kind: ueransim` entry has"
             )
         node_name, cu_cp_node, cu_up_node = _parse_placement(data, where, split=split)
-        images = _parse_images(data.get("images"), f"{where}.images", split=split)
+        if kind is GnbKind.OCUDU:
+            ocudu = _parse_gnb_ocudu(data.get("ocudu"), f"{where}.ocudu", split)
+        else:
+            if data.get("ocudu") is not None:
+                raise ConfigError(
+                    f"{where}.ocudu: only a `kind: ocudu` gNB has OCUDU build settings"
+                )
+            ocudu = None
         radio = _parse_radio(data.get("radio"), f"{where}.radio", simulated=simulated)
         if not simulated:
             radio = _resolve_radio(radio, nodes.get(node_name), where)
@@ -1720,7 +1705,7 @@ def _parse_gnbs(
                     attach_n3=attach_n3,
                     ues=ues,
                     traffic=traffic,
-                    images=images,
+                    ocudu=ocudu,
                 )
             )
     return tuple(gnbs)
@@ -1734,6 +1719,26 @@ def _parse_gnbs(
 def _validate(testbed: Testbed) -> list[str]:
     warnings: list[str] = []
     errors: list[str] = []
+
+    # -- OCUDU image identity across gNBs --------------------------------- //
+    # The image reference is derived from the component repository plus the
+    # source tag; two different source revisions must not collide on it.
+    image_origins: dict[str, str] = {}
+    for index, gnb in enumerate(testbed.gnbs):
+        if gnb.kind is not GnbKind.OCUDU or gnb.simulated or gnb.ocudu is None:
+            continue
+        for role, source in gnb.ocudu.sources.items():
+            key = f"{OCUDU_COMPONENTS[role].repository}:{image_tag_for(source)}"
+            origin = f"{source.kind} {source.ref!r}"
+            prior = image_origins.get(key)
+            if prior is not None and prior != origin:
+                errors.append(
+                    f"gnbs[{index}].ocudu.sources.{role}: image {key!r} is "
+                    f"already produced from {prior}; two source revisions cannot "
+                    "share one image tag"
+                )
+            else:
+                image_origins[key] = origin
 
     # -- node references -------------------------------------------------- //
     for index, gnb in enumerate(testbed.gnbs):
@@ -2323,7 +2328,6 @@ TOP_LEVEL_KEYS = {
     "rapps",
     "nori",
     "argo",
-    "ocudu",
 }
 
 
@@ -2340,6 +2344,11 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
             "Remove the `o1:` section; `runner o1 status` inspects the "
             "registration."
         )
+    if "ocudu" in data:
+        raise ConfigError(
+            "ocudu: no longer a top-level section — put the OCUDU build "
+            "settings under each `kind: ocudu` gNB as `gnbs[].ocudu`"
+        )
     _reject_unknown(data, TOP_LEVEL_KEYS, "testbed")
 
     cluster = _parse_cluster(_require(data, "cluster", "testbed"))
@@ -2351,7 +2360,6 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
     xapps = _parse_xapps(data.get("xapps"))
     rapps = _parse_rapps(data.get("rapps"))
     argo_enabled, argo_cron, argo_schedule, argo_deadline = _parse_argo(data.get("argo"))
-    ocudu = _parse_ocudu(data.get("ocudu"))
 
     testbed = Testbed(
         cluster=cluster,
@@ -2366,7 +2374,6 @@ def parse(raw: Mapping[str, Any], source: Path | None = None) -> Testbed:
         argo_cron=argo_cron,
         argo_schedule=argo_schedule,
         argo_deadline_seconds=argo_deadline,
-        ocudu=ocudu,
         source=source,
     )
     warnings = _validate(testbed)

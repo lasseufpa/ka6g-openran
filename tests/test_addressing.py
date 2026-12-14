@@ -10,6 +10,7 @@ from __future__ import annotations
 import pytest
 
 from runner import addressing, config
+from tests.conftest import ocudu_config
 
 #: Hardware one radio needs.  It is a property of the RADIO, not the machine:
 #: two gNBs on one node differ by `pf`/`vf_pci` and nothing else.
@@ -46,6 +47,7 @@ MINIMAL = {
             "node": "wk05",
             "core": "core1",
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1, **HW},
         }
     ],
@@ -128,6 +130,7 @@ def _two_pair_config() -> dict:
                 "node": "wk05",
                 "core": "core1",
                 "attach": {"n2": "s1", "n3": "s2"},
+                "ocudu": ocudu_config(),
                 "radio": {"plmn": "00101", "tac": 1, "gnb_id": 411, "pci": 1, **HW},
             },
             {
@@ -136,6 +139,7 @@ def _two_pair_config() -> dict:
                 "node": "wk06",
                 "core": "core2",
                 "attach": {"n2": "s1", "n3": "s2"},
+                "ocudu": ocudu_config(),
                 "radio": {
                     "plmn": "00102",
                     "tac": 2,

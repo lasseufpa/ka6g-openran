@@ -466,7 +466,7 @@ def test_reference_gnb_values_match_the_hand_maintained_file(reference_plan) -> 
     assert values["image"]["repository"] == (
         f"{reference_plan.testbed.cluster.registry}/ocudu/ocudu/gnb"
     )
-    assert values["image"]["tag"] == reference_plan.testbed.ocudu.tag
+    assert values["image"]["tag"] == reference_plan.testbed.gnbs[0].ocudu.sources["gnb"].ref
     assert values["nodeSelector"] == reference["nodeSelector"]
     # Sparse override: only the path is emitted, the rest of the block is
     # inherited from the reference file by Helm's deep merge.
@@ -619,6 +619,8 @@ def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> 
     from runner import config as config_mod
 
     raw = reference_config()
+    from tests.conftest import ocudu_config
+
     raw["nodes"]["worker-7"] = {"cni_iface": "eno1"}
     raw["gnbs"].append(
         {
@@ -627,6 +629,7 @@ def test_argo_catalog_covers_several_cores_and_a_shared_core(two_radio_plan) -> 
             "node": "worker-7",
             "core": "core1",  # same core as gnb1
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00101",
                 "tac": 1,

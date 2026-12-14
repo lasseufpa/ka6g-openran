@@ -18,7 +18,7 @@ from runner.render import core as core_render
 from runner.render import mininet as mininet_render
 from runner.render import topology as topology_render
 from runner.render import xapps as xapps_render
-from tests.conftest import exposed_interfaces, radio_hw
+from tests.conftest import exposed_interfaces, ocudu_config, radio_hw
 from runner.steps import build_deploy
 
 
@@ -73,6 +73,7 @@ def test_second_gnb_does_not_consume_more_core_blocks(shared_core_plan) -> None:
             "node": "worker-8",
             "core": "core2",
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00102",
                 "tac": 2,

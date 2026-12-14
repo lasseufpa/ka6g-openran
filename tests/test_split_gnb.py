@@ -23,7 +23,13 @@ from runner import addressing, config
 from runner.render import argo as argo_render
 from runner.render import render_all, split
 from runner.steps import build_deploy, build_destroy
-from tests.conftest import reference_config
+from tests.conftest import (
+    NETCONF_COMMIT,
+    O1_ADAPTER_COMMIT,
+    ocudu_config,
+    ocudu_sources,
+    reference_config,
+)
 
 E2TERM = "10.233.21.173"
 E2TERM_PORT = "36421"
@@ -42,6 +48,7 @@ def split_config(**gnb_overrides):
     gnb.pop("node", None)
     gnb["split"] = "cu-du"
     gnb["nodes"] = {"cu_cp": "worker-1", "cu_up": "worker-2", "du": "worker-6"}
+    gnb["ocudu"] = ocudu_config(split="cu-du")
     gnb.update(gnb_overrides)
     return raw
 
@@ -180,56 +187,71 @@ def test_a_simulated_gnb_has_no_split() -> None:
     assert "single process per cell" in str(excinfo.value)
 
 
-def test_images_are_pinned_per_function() -> None:
-    pins = {
-        "cu_cp": "192.0.2.10:32000/ocudu/ocudu/cu-cp:20260804_abc123",
-        "du": "192.0.2.10:32000/ocudu/ocudu/du:20260804_abc123",
-    }
-    plan = _plan(images=pins)
+def test_images_are_derived_from_each_function_source() -> None:
+    sources = ocudu_sources("cu-du")
+    sources["cu_cp"] = {"tag": "release_26_10"}
+    sources["cu_up"] = {"tag": "release_26_11"}
+    sources["du"] = {"commit": "abcdef1234567890"}
+    plan = _plan(ocudu=ocudu_config(split="cu-du", sources=sources))
     rendered = render_all(plan, e2term_addr=E2TERM, e2term_port=E2TERM_PORT)
+    expected_tags = {
+        "cu_cp": "release_26_10",
+        "cu_up": "release_26_11",
+        "du": "abcdef1234567890",
+    }
     for entry in split.components(_pair(plan)):
         image = rendered[f"gnb/gnb1/{entry.values_path}"]["image"]
-        if entry.role in pins:
-            # A pinned function uses its own registry/tag verbatim.
-            repository, _, tag = pins[entry.role].rpartition(":")
-            assert image["repository"] == repository
-            assert image["tag"] == tag
-        else:
-            # Everything else is the build this site publishes: the lab registry
-            # plus the OCUDU tag it built from vendor/ (runner/images.py).
-            assert image["repository"] == f"192.0.2.10:32000/{entry.image}"
-            assert image["tag"] == "release_26_10"
+        # The registry and repository layout are inherited; only the tag
+        # follows the function's own source revision.
+        assert image["repository"] == f"192.0.2.10:32000/{entry.image}"
+        assert image["tag"] == expected_tags[entry.role]
+    sidecars = rendered["gnb/gnb1/cu-cp-values.yaml"]["o1"]
+    assert sidecars["o1Adapter"]["image"]["repository"] == (
+        "192.0.2.10:32000/ocudu/o1_adapter"
+    )
+    assert sidecars["o1Adapter"]["image"]["tag"] == O1_ADAPTER_COMMIT
+    assert sidecars["netconfServer"]["image"]["tag"] == NETCONF_COMMIT
+
+
+def test_ocudu_sources_are_required_per_function() -> None:
+    raw = split_config()
+    raw["gnbs"][0]["ocudu"]["sources"].pop("cu_up")
+    with pytest.raises(config.ConfigError) as excinfo:
+        config.parse(raw)
+    assert "missing source(s) cu_up" in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
     ("mutate", "expected"),
     [
         (
-            lambda g: g.update(images={"du": "repo/du"}),
-            "needs an explicit tag",
+            lambda s: s.update(cu_cp={"tag": "a", "commit": "abcdef12"}),
+            "give exactly one of `tag` or `commit`",
         ),
         (
-            lambda g: g.update(images={"cu": "repo/cu:1"}),
-            "unknown key(s) 'cu'. Allowed: cu_cp, cu_up, du",
+            lambda s: s.update(cu={"tag": "a"}),
+            "unknown key(s) 'cu'",
+        ),
+        (
+            lambda s: s.update(cu_up={"commit": "not-a-hash"}),
+            "is not a git commit hash",
         ),
     ],
 )
-def test_bad_image_overrides_are_refused(mutate, expected) -> None:
+def test_bad_ocudu_sources_are_refused(mutate, expected) -> None:
     raw = split_config()
-    mutate(raw["gnbs"][0])
+    mutate(raw["gnbs"][0]["ocudu"]["sources"])
     with pytest.raises(config.ConfigError) as excinfo:
         config.parse(raw)
     assert expected in str(excinfo.value)
 
 
-def test_a_monolithic_gnb_cannot_override_images() -> None:
+def test_a_monolithic_ocudu_block_requires_the_gnb_source() -> None:
     raw = reference_config()
-    raw["gnbs"][0]["images"] = {"du": "repo/du:1"}
+    raw["gnbs"][0]["ocudu"]["sources"].pop("gnb")
     with pytest.raises(config.ConfigError) as excinfo:
         config.parse(raw)
-    assert "only a `split: cu-du` gNB pulls more than one image" in str(
-        excinfo.value
-    )
+    assert "missing source(s) gnb" in str(excinfo.value)
 
 
 # --------------------------------------------------------------------------- #

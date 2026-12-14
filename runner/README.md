@@ -228,6 +228,15 @@ gnbs:
       cu_cp: worker-1     # N2, E1, F1-C
       cu_up: worker-3     # N3, F1-U  (or `cu: worker-1` for both halves)
       du: worker-2        # the radio: SR-IOV VF + PTP belong here
+    ocudu:
+      build: auto
+      march: auto
+      sources:
+        cu_cp: {tag: release_26_10}
+        cu_up: {tag: release_26_10}
+        du: {tag: release_26_10}
+        o1_adapter: {commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db}
+        netconf: {commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06}
     attach: {n2: s1, n3: s2}
     radio: {...}
 ```
@@ -235,9 +244,10 @@ gnbs:
 * `nodes:` replaces `node`, and `nodes.du` is required: `radio.*` describes the
   DU's hardware, so that is the host that must have the VF and the PTP port.
   Naming both `node` and `nodes` is refused.
-* `images:` optionally pins the three image references (`cu_cp`, `cu_up`,
-  `du`). Each function is published as its own image at its own tag; without
-  this the validated OCUDU build is used.
+* `ocudu.sources` gives each function and each O1 sidecar its own git tag or
+  commit in the vendored submodules (`ran-helm-charts/ocudu-gnb/vendor`); the
+  registry and image names are inherited from `cluster.registry`.  A monolithic
+  gNB uses `gnb` plus `o1_adapter` and `netconf` instead of `cu_cp`/`cu_up`/`du`.
 * **N2/N3 move with the function that terminates them.** Both stay Multus NADs,
   but the N2 NAD is built on the CU-CP's node and the N3 NAD on the CU-UP's.
   F1-C, F1-U and E1 ride the cluster network between the charts' Services, so

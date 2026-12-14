@@ -31,12 +31,4 @@
 [submodule "rapps/slicing-rapp"]
 	path = rapps/slicing-rapp
 	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/slicing-rapp.git
-[submodule "vendor/ocudu"]
-	path = vendor/ocudu
-	url = https://gitlab.com/ocudu/ocudu.git
-[submodule "vendor/ocudu_o1_adapter"]
-	path = vendor/ocudu_o1_adapter
-	url = https://gitlab.com/ocudu/ocudu_elements/ocudu_oran_apps/ocudu_o1_adapter.git
-[submodule "vendor/ocudu_netconf"]
-	path = vendor/ocudu_netconf
-	url = https://gitlab.com/ocudu/ocudu_elements/ocudu_oran_apps/ocudu_netconf.git
+

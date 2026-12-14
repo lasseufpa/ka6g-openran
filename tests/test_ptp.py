@@ -12,15 +12,19 @@ no separate ``ptp_iface`` to keep in sync.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 from runner import addressing, config
-from runner.render import nic, ptp
+from runner.render import argo, nic, ptp
 from runner.render import render_all
 from runner.steps import build_deploy, build_destroy
-from tests.conftest import RADIO_PF, reference_config
+from tests.conftest import RADIO_PF, ocudu_config, reference_config
+
+REPO = Path(__file__).resolve().parent.parent
 
 
 def _plan(**ptp_block):
@@ -300,6 +304,7 @@ def test_two_nodes_get_two_releases_and_two_artifacts() -> None:
             "node": "worker-7",
             "core": "core1",
             "attach": {"n2": "s1", "n3": "s2"},
+            "ocudu": ocudu_config(),
             "radio": {
                 "plmn": "00101",
                 "tac": 1,
@@ -438,3 +443,103 @@ def test_a_transmitter_is_gated_on_the_port_state() -> None:
     assert query[-2] == "24"
     assert query[-1] == RADIO_PF
     assert "transmitter" in step.title
+
+
+# --------------------------------------------------------------------------- #
+# Argo gate wiring
+# --------------------------------------------------------------------------- #
+
+
+def test_argo_ptp_gate_covers_every_oran_radio() -> None:
+    """An O-RU scenario gets the PTP gate even if it forgot the PTP NIC block."""
+    without_ptp = addressing.build(config.parse(reference_config()))
+    assert argo.render_instances(without_ptp)["ptpTargets"] == []
+    # The reference radio is `frontend: oran`: no clock check may disappear
+    # silently when the PTP block is omitted.
+    assert argo.render_instances(without_ptp)["ptpGate"] is True
+
+    raw = reference_config()
+    raw["gnbs"] = [
+        {
+            "id": "sim",
+            "namespace": "sim",
+            "node": "worker-1",
+            "core": "core1",
+            "kind": "ueransim",
+            "attach": {"n2": "s3", "n3": "s7"},
+            "radio": {"plmn": "00101", "tac": 1, "slices": [1]},
+            "ues": {"count": 5, "podSize": 5},
+        }
+    ]
+    no_oru = addressing.build(config.parse(raw))
+    assert argo.render_instances(no_oru)["ptpGate"] is False
+
+    plan = _plan()
+    instances = argo.render_instances(plan)
+    assert instances["ptpGate"] is True
+    assert instances["ptpTargets"] == [
+        {"node": "worker-6", "release": "ptp-worker-6", "role": "receiver"}
+    ]
+
+    document = yaml.safe_load(argo.render_workflow_template(plan))
+    params = {
+        p["name"]: p["value"]
+        for p in document["spec"]["arguments"]["parameters"]
+    }
+    assert params["ptpGate"] == "true"
+    assert json.loads(params["ptpTargets"]) == instances["ptpTargets"]
+
+
+def test_argo_ptp_targets_carry_the_transmitter_role() -> None:
+    raw = reference_config()
+    raw["nodes"]["worker-6"]["nics"] = {
+        RADIO_PF: {"ptp": {"role": "transmitter", "ntp_assist": True}}
+    }
+    plan = addressing.build(config.parse(raw))
+
+    target = argo.render_instances(plan)["ptpTargets"][0]
+    assert target["role"] == "transmitter"
+
+
+def test_workflow_runs_ptp_gate_before_gnb_assertions() -> None:
+    """PTP failure must be named before the gate:ru symptom it causes."""
+    document = yaml.safe_load(argo.render_workflow_template(_plan()))
+    templates = {t["name"]: t for t in document["spec"]["templates"]}
+
+    reconcile = templates["reconcile-all"]["steps"][0]
+    ptp_step = next(s for s in reconcile if s["name"] == "ptp")
+    assert ptp_step["template"] == "chain-ptp"
+    assert ptp_step["when"] == "{{workflow.parameters.ptpGate}} == true"
+
+    check = templates["chain-ptp"]["steps"][0][0]
+    assert check["template"] == "gate"
+    assert check["continueOn"]["failed"] is True
+    check_params = {
+        p["name"]: p["value"] for p in check["arguments"]["parameters"]
+    }
+    assert check_params["script"] == "verify-ptp.sh"
+    assert check_params["ptpTargets"] == "{{workflow.parameters.ptpTargets}}"
+
+    assert_healthy = templates["assert-healthy"]
+    body = assert_healthy["container"]["args"][0]
+    assert "verify-ptp.sh" in body
+    assert body.index("verify-ptp.sh") < body.index("verify-gnb-function.sh@")
+    assert "gate:ru|gate:ptp|gate:ptp-deps) rc=1" in body
+    env = {e["name"]: e["value"] for e in assert_healthy["container"]["env"]}
+    assert env["PTP_TARGETS"] == "{{workflow.parameters.ptpTargets}}"
+
+    gate_body = templates["gate"]["container"]["args"][0]
+    assert "gate:ru|gate:ptp|gate:ptp-deps) exit 1" in gate_body
+
+
+def test_ptp_gate_reads_the_live_lock_state() -> None:
+    body = (REPO / "ops" / "scripts" / "verify-ptp.sh").read_text(
+        encoding="utf-8"
+    )
+    assert "pmc" in body
+    assert "portState" in body
+    assert "offsetFromMaster" in body
+    assert "serverOnly" in body
+    assert "/tmp/ptp4l-healthy" in body
+    assert "/tmp/phc2sys-healthy" in body
+    assert 'echo "$V_GATE_PTP"' in body

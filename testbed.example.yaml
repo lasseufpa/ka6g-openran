@@ -297,6 +297,19 @@ gnbs:
     core: core1
     kind: ocudu             # gNB software
     split: monolithic       # CU and DU in one process
+    # OCUDU build inputs for this gNB.  `sources` names a git tag or commit in
+    # the vendored submodules; the registry, repository and image tag are
+    # derived by the runner.  Monolithic uses `gnb` plus the two O1 sidecars.
+    ocudu:
+      build: auto           # auto | always | never
+      march: auto           # x86-64-v3 | x86-64-v4 | auto (CPU target, not a tag)
+      sources:
+        gnb:
+          tag: release_26_10
+        o1_adapter:
+          commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db
+        netconf:
+          commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06
     attach:
       n2: s1                # where NGAP enters the emulated network
       n3: s2                # where GTP-U enters the emulated network
@@ -335,10 +348,11 @@ gnbs:
   #                      DU, so this is the host that must have the VF and PTP
   #   nodes.cu           both CU halves on one host …
   #   nodes.cu_cp/.cu_up … or one host each
-  #   images             optional, per function (`cu_cp`, `cu_up`, `du`):
-  #                      `registry/repository:tag`.  Each split function is its
-  #                      own image at its own tag; without this the site's OCUDU
-  #                      build is used (cluster.registry + `ocudu.tag`).
+  #   ocudu.sources      per-function source refs: `cu_cp`, `cu_up`, `du` plus
+  #                      the O1 sidecars `o1_adapter` and `netconf`.  Each is
+  #                      `{tag: <git tag>}` or `{commit: <sha>}`; the registry
+  #                      and image names are inherited (see the OCUDU BUILD
+  #                      comment at the bottom of this file).
   #
   # What changes on the wire: N2 and N3 stay Multus NADs but are attached to the
   # CU-CP and CU-UP pods (each NAD is built on ITS node's CNI interface); F1-C,
@@ -356,11 +370,20 @@ gnbs:
   #     cu_up: worker-3        # user plane: N3, F1-U  (or `cu: worker-1`)
   #     du: worker-2           # the radio: SR-IOV VF + PTP live here
   #   attach: {n2: s1, n3: s2}
-  #   # Optional: pin one function to another build.  Omit the whole block to
-  #   # use the site build (cluster.registry/ocudu/ocudu/<function>:<ocudu.tag>).
-  #   images:
-  #     du: 192.0.2.10:32000/ocudu/ocudu/du:release_26_10
-  #     cu_cp: 192.0.2.10:32000/ocudu/ocudu/cu-cp:release_26_10
+  #   ocudu:
+  #     build: auto
+  #     march: auto
+  #     sources:
+  #       cu_cp:
+  #         tag: release_26_10
+  #       cu_up:
+  #         tag: release_26_10
+  #       du:
+  #         tag: release_26_10
+  #       o1_adapter:
+  #         commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db
+  #       netconf:
+  #         commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06
   #   radio:
   #     plmn: "00101"
   #     tac: 1
@@ -569,27 +592,55 @@ argo:
   deadline_seconds: 780
 
 # -----------------------------------------------------------------------------
-# OCUDU BUILD (optional)
+# OCUDU BUILD (inside each `kind: ocudu` gNB, under `gnbs[].ocudu`)
 #
-# Which OCUDU build the scene runs, and how the runner obtains it. The images
-# are built from the submodules under `vendor/` (ocudu, ocudu_o1_adapter,
-# ocudu_netconf) and pushed to `cluster.registry`, so a deployment never pulls a
-# dated tag from the OCUDU GitLab registry -- those are pruned after about a
-# month, which is why pinning one used to expire the whole scene.
+# The images are built from the submodules under
+# `ran-helm-charts/ocudu-gnb/vendor/` (ocudu, ocudu_o1_adapter, ocudu_netconf)
+# and pushed to `cluster.registry`, so a deployment never pulls a dated tag from
+# the OCUDU GitLab registry -- those are pruned after about a month.
 #
-# `tag` names the build; `runner images` (part of `apply`) builds and pushes
-# only the images whose tag is absent from the registry.
+# `sources.<component>` names a git tag or commit in the matching vendor repo;
+# it never contains a registry IP or a full image reference. The runner derives
+# the repository (`ocudu/ocudu/<function>`, `ocudu/o1_adapter`, `ocudu/netconf`)
+# from the component and the image tag from the source ref. Before building a
+# missing image it verifies that the tag/commit exists in the vendor repo.
 #
-# `march` selects the compiler target: `auto` reads
-# `feature.node.kubernetes.io/cpu-cpuid.AVX512F` from every node that runs an
-# OCUDU pod and picks x86-64-v4 when they all have it, x86-64-v3 otherwise.
-# Set it explicitly (x86-64-v3 / x86-64-v4) to override the detection.
+# `march` is the compiler CPU target, not a source/image tag: `auto` reads
+# `feature.node.kubernetes.io/cpu-cpuid.AVX512F` from the gNB's nodes and picks
+# x86-64-v4 when they all have it, x86-64-v3 otherwise. Set x86-64-v3 or
+# x86-64-v4 explicitly to override the detection.
 #
-# `build`: auto (build only on a miss, the default) | always (rebuild and
-# re-push the OCUDU images) | never (deploy only, refuse nothing -- the pull
-# fails loudly if the tag is missing).
+# `build`: auto (build only on a registry miss, the default) | always (rebuild
+# and re-push) | never (deploy only; the pull fails loudly if the image is
+# missing).
 #
-# ocudu:
-#   tag: release_26_10
-#   march: auto
-#   build: auto
+# Monolithic gNB (`split: monolithic`) -- one OCUDU function plus the two O1
+# sidecars:
+#
+#   ocudu:
+#     build: auto
+#     march: auto
+#     sources:
+#       gnb:
+#         tag: release_26_10
+#       o1_adapter:
+#         commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db
+#       netconf:
+#         commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06
+#
+# Split gNB (`split: cu-du`) -- three OCUDU functions plus the two sidecars:
+#
+#   ocudu:
+#     build: auto
+#     march: auto
+#     sources:
+#       cu_cp:
+#         tag: release_26_10
+#       cu_up:
+#         tag: release_26_10
+#       du:
+#         tag: release_26_10
+#       o1_adapter:
+#         commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db
+#       netconf:
+#         commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06

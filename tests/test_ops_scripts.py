@@ -68,6 +68,88 @@ def test_a_timestamp_in_the_future_is_not_young() -> None:
     assert not _too_young(future, "180s")
 
 
+def _ru_ofh_result(
+    log_text: str,
+    *,
+    threshold: int = 20,
+    window: int = 8000,
+) -> tuple[int, bool]:
+    script = (
+        f'. "{LIB}" >/dev/null 2>&1\n'
+        'GNB_LOG_CACHE="$STUB_LOG"\n'
+        'if gnb_ru_ofh_fault; then fault=yes; else fault=no; fi\n'
+        'printf "%s|%s\\n" "$(gnb_ru_ofh_miss_count)" "$fault"\n'
+    )
+    done = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "STUB_LOG": log_text,
+            "GNB_RU_OFH_MISS_THRESHOLD": str(threshold),
+            "GNB_RU_OFH_MISS_WINDOW": str(window),
+        },
+    )
+    count, fault = done.stdout.strip().split("|")
+    return int(count), fault == "yes"
+
+
+def _ofh_miss(kind: str = "uplink") -> str:
+    return (
+        "2026-12-14T16:46:11.189365 [OFH     ] [W] Sector#0: "
+        f"missed incoming User-Plane {kind} messages for slot '390.18', symbol '0'"
+    )
+
+
+def test_repeated_ofh_missing_uplink_messages_are_an_ru_fault() -> None:
+    """The live 2026-12-14 failure: PRACH/RAR ok, Msg3 uplink User-Plane absent."""
+    log = "\n".join([_ofh_miss() for _ in range(19)] + [_ofh_miss("PRACH")])
+    assert _ru_ofh_result(log, threshold=20) == (20, True)
+    assert _ru_ofh_result(log.rsplit("\n", 1)[0], threshold=20) == (19, False)
+
+
+def test_unrelated_ofh_warnings_are_not_an_ru_fault() -> None:
+    log = "\n".join([
+        "2026-12-14T16:46:11.189365 [OFH     ] [W] Sector#0: dropped late downlink resource grid in slot '390.18'",
+        "2026-12-14T16:46:11.189365 [OFH     ] [W] Sector#0: dropped late PRACH request in slot '390.18'",
+        "2026-12-14T16:46:11.189365 [PHY     ] [I] cell scheduling active",
+    ])
+    assert _ru_ofh_result(log) == (0, False)
+
+
+def test_ru_detection_only_counts_the_recent_tail() -> None:
+    old = "\n".join(_ofh_miss() for _ in range(25))
+    recent = "\n".join(f"2026-12-14T16:46:11.189365 [PHY     ] [I] line {i}" for i in range(15))
+    log = old + "\n" + recent
+    assert _ru_ofh_result(log, threshold=5, window=10) == (0, False)
+    assert _ru_ofh_result(log, threshold=5, window=100) == (25, True)
+
+
+def test_the_ru_verdict_is_wired_into_both_gnb_gates() -> None:
+    for name in ("verify-gnb-function.sh", "verify-gnb.sh"):
+        body = (REPO / "ops" / "scripts" / name).read_text(encoding="utf-8")
+        assert "gnb_ru_ofh_fault" in body
+        assert "gnb_ru_ofh_report" in body
+        assert 'echo "$V_GATE_RU"' in body
+
+
+def test_the_ru_report_blames_local_ptp_before_the_oru() -> None:
+    """gate:ru was caused by a local linuxptp sync failure (2026-12-14).
+
+    The OFH-miss diagnosis must send the operator to the node's linuxptp pod
+    first, because an unlocked host clock makes a healthy O-RU lose sync and
+    produces exactly this DU log signature.
+    """
+    lib = LIB.read_text(encoding="utf-8")
+    report = lib[lib.index("gnb_ru_ofh_report()") :]
+    assert "linuxptp synchroniser FIRST" in report
+    assert "./verify-ptp.sh" in report
+    assert 'V_GATE_PTP="gate:ptp"' in lib
+    assert 'V_GATE_PTP_DEPS="gate:ptp-deps"' in lib
+
+
 def test_the_gate_still_consults_the_helper() -> None:
     """The decision must stay wired into the gate, not just exist in lib.sh."""
     gate = (REPO / "ops" / "scripts" / "verify-xapp.sh").read_text(encoding="utf-8")

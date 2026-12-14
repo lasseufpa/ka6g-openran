@@ -28,16 +28,8 @@ import yaml
 from ..addressing import AddressPlan, PairPlan
 from ..config import GnbKind
 from ..errors import RenderError
+from ..ocudu import OCUDU_COMPONENTS, image_tag_for
 from ..preflight import E2TERM_PORT
-
-#: Image repositories inside ``cluster.registry``.  The tag is the OCUDU build
-#: selected by ``ocudu.tag`` (built from ``vendor/`` by runner/images.py): the
-#: upstream dated tags are pruned after about a month, so pinning one here would
-#: rot.  The two O1 sidecars are separate repositories, built from the commits
-#: the chart's values-o1.yaml pins.
-OCUDU_IMAGE = "ocudu/ocudu/gnb"
-O1_ADAPTER_IMAGE_REPO = "ocudu/o1_adapter"
-NETCONF_IMAGE_REPO = "ocudu/netconf"
 
 #: Historical log directory of the reference deployment; later gNBs get a
 #: per-instance subdirectory so two gNBs can never share one log file.
@@ -120,6 +112,12 @@ def render(
     testbed = plan.testbed
     gnb = pair.pair.gnb
     radio = gnb.radio
+    if gnb.ocudu is None:  # pragma: no cover - guarded by config validation
+        raise RenderError(
+            f"gnbs[{gnb.id}]: a `kind: ocudu` gNB needs an `ocudu` source block"
+        )
+    sources = gnb.ocudu.sources
+    registry = testbed.cluster.registry
 
     # The fronthaul hardware is the radio's, not the machine's: a node can host
     # several gNBs, each on its own VF.
@@ -135,11 +133,11 @@ def render(
     )
 
     values: dict[str, Any] = {
-        # Repository AND tag: the tag names a locally built OCUDU image (see
-        # runner/images.py), not a dated GitLab one that would be pruned.
+        # The registry and repository layout are inherited from the scenario;
+        # the tag is derived from this gNB's OCUDU source revision.
         "image": {
-            "repository": f"{testbed.cluster.registry}/{OCUDU_IMAGE}",
-            "tag": testbed.ocudu.tag,
+            "repository": f"{registry}/{OCUDU_COMPONENTS['gnb'].repository}",
+            "tag": image_tag_for(sources["gnb"]),
             "pullPolicy": "IfNotPresent",
         },
         "nodeSelector": {"kubernetes.io/hostname": gnb.node},
@@ -166,15 +164,15 @@ def render(
                 # running config.
                 "persistence": {"enabled": False},
                 "image": {
-                    "repository": f"{testbed.cluster.registry}/{NETCONF_IMAGE_REPO}",
-                    "tag": testbed.ocudu.tag,
+                    "repository": f"{registry}/{OCUDU_COMPONENTS['netconf'].repository}",
+                    "tag": image_tag_for(sources["netconf"]),
                     "pullPolicy": "IfNotPresent",
                 },
             },
             "o1Adapter": {
                 "image": {
-                    "repository": f"{testbed.cluster.registry}/{O1_ADAPTER_IMAGE_REPO}",
-                    "tag": testbed.ocudu.tag,
+                    "repository": f"{registry}/{OCUDU_COMPONENTS['o1_adapter'].repository}",
+                    "tag": image_tag_for(sources["o1_adapter"]),
                     "pullPolicy": "IfNotPresent",
                 }
             },

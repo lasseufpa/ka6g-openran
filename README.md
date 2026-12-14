@@ -309,6 +309,16 @@ gnbs:
     core: core1
     kind: ocudu
     split: monolithic
+    ocudu:
+      build: auto           # auto | always | never
+      march: auto           # x86-64-v3 | x86-64-v4 | auto (CPU target, not a tag)
+      sources:
+        gnb:
+          tag: release_26_10
+        o1_adapter:
+          commit: 3d2ab11ab292ea2bb28732438a24d9675f79c6db
+        netconf:
+          commit: 602979a6a8be1d351bf4a2c9d709525087ab3b06
     attach:
       n2: s1
       n3: s2
