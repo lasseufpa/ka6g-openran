@@ -20,12 +20,18 @@ from pathlib import Path
 
 import yaml
 
-from .config import Infra
+from .config import Infra, Node
 from .sh import Runner
 from .steps import KUBESPRAY, RICS, Paths
 
 MIN_PYTHON = (3, 11)
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+#: Tools kubespray installs on the control-plane nodes during ``cluster.yml``:
+#: ``roles/kubernetes/control-plane`` copies kubectl to ``bin_dir`` and
+#: ``roles/kubernetes-apps/helm`` copies helm.  A control node that is itself a
+#: control-plane node therefore does not need them before the install starts.
+KUBESPRAY_INSTALLED = ("helm", "kubectl")
 
 
 @dataclass
@@ -62,9 +68,15 @@ def run(infra: Infra, paths: Paths, sh: Runner) -> Preflight:
         f"{sys.version_info.major}.{sys.version_info.minor} "
         f"(kubespray's requirements need {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+)",
     )
-    for tool in ("git", "helm", "kubectl", "curl"):
-        found = shutil.which(tool)
-        preflight.add(f"tool/{tool}", found is not None, found or "not on PATH")
+    local_node = _local_node(infra)
+    if local_node is not None and local_node.has("control_plane"):
+        preflight.add(
+            "control-node",
+            True,
+            f"this machine is control-plane node {local_node.name!r}: kubectl and "
+            "helm are installed by kubespray during the `cluster` step",
+        )
+    _check_tooling(local_node, preflight)
 
     preflight.add(
         "kubespray",
@@ -131,6 +143,72 @@ def report(preflight: Preflight) -> int:
         return 1
     print(f"\npreflight passed ({len(preflight.checks)} checks)")
     return 0
+
+
+def _check_tooling(local_node: Node | None, preflight: Preflight) -> None:
+    supplied_by_kubespray = local_node is not None and local_node.has("control_plane")
+    for tool in ("git", "helm", "kubectl", "curl"):
+        found = shutil.which(tool)
+        if found is not None:
+            preflight.add(f"tool/{tool}", True, found)
+        elif supplied_by_kubespray and tool in KUBESPRAY_INSTALLED:
+            # Absent only until `cluster.yml` has run -- on a cluster built
+            # from this node the binaries are already in /usr/local/bin.  Warn
+            # instead of blocking: the cluster step needs neither.
+            preflight.add(
+                f"tool/{tool}",
+                False,
+                f"not on PATH: kubespray installs it on {local_node.name} "
+                "during the `cluster` step",
+                fatal=False,
+            )
+        else:
+            preflight.add(f"tool/{tool}", False, "not on PATH")
+
+
+# --------------------------------------------------------------------------- #
+# Local machine
+# --------------------------------------------------------------------------- #
+
+
+def _local_node(infra: Infra) -> Node | None:
+    """Which declared node this machine is, if the installer runs on one.
+
+    A control node that is itself a control-plane node does not need helm or
+    kubectl installed by hand: ``cluster.yml`` puts both in ``bin_dir`` there.
+    Match on address first (the inventory's ``ansible_host``), then on the
+    hostname for sites whose inventory hostnames are the real hostnames.
+    """
+    addresses = _local_addresses()
+    for node in infra.nodes.values():
+        if node.address in addresses:
+            return node
+    hostname = socket.gethostname().split(".", 1)[0]
+    for node in infra.nodes.values():
+        if node.name == hostname:
+            return node
+    return None
+
+
+def _local_addresses() -> set[str]:
+    """Addresses this machine answers on, best effort, without shelling out."""
+    addresses: set[str] = set()
+    try:
+        for info in socket.getaddrinfo(
+            socket.gethostname(), None, proto=socket.IPPROTO_TCP
+        ):
+            addresses.add(str(info[4][0]))
+    except OSError:
+        pass
+    # The source address the kernel would use to reach the default route.  A UDP
+    # connect sends no packet; it only performs the route lookup.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("192.0.2.1", 9))
+            addresses.add(sock.getsockname()[0])
+    except OSError:
+        pass
+    return addresses
 
 
 # --------------------------------------------------------------------------- #

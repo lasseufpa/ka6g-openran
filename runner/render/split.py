@@ -596,12 +596,6 @@ def nrm_config(
         "  </attributes>\n\n"
         f"  {block}\n"
         "</ManagedElement>\n"
-    ).replace(
-        # `warning` hides the lines that matter for a split gNB: F1 Setup,
-        # cell activation and E1 setup are all INFO, and without them the only
-        # evidence of a working split is `kubectl get pods`.
-        "<all_level>warning</all_level>",
-        "<all_level>info</all_level>",
     )
 
 
@@ -621,14 +615,28 @@ def _add_cu_extensions(block: str, entry: Component) -> str:
         if entry.role == "cu_cp"
         else "/var/log/ocudu/cu_up.log"
     )
+    # CU-CP stays at INFO: its log is small, and the N2 attach lines
+    # ("Connected to AMF. Supported PLMNs") plus the RRC outcome lines are
+    # logged at INFO.  CU-UP runs at WARNING: its INFO channels log every
+    # PDCP/GTP-U PDU and wrote GBs per day; E1AP stays at INFO because
+    # verify-userplane.sh rebuilds the live PDU sessions from the
+    # BearerContextSetupRequest/ReleaseComplete lines.
+    log_levels = (
+        "\n        <all_level>info</all_level>"
+        if entry.role == "cu_cp"
+        else (
+            "\n        <all_level>warning</all_level>"
+            "\n        <e1ap_level>info</e1ap_level>"
+        )
+    )
     additions = (
         "\n\n      <!-- Same shape the monolithic datastore uses; each split"
         "\n           function needs its own log file and its own remote-control"
         "\n           endpoint (the O1 adapter talks to it over that WS port). -->"
         "\n      <ocudu_log_extensions>"
         f"\n        <filename>{log_file}</filename>"
-        "\n        <all_level>warning</all_level>"
-        "\n      </ocudu_log_extensions>"
+        + log_levels
+        + "\n      </ocudu_log_extensions>"
         "\n\n      <ocudu_remote_control_extensions>"
         "\n        <enabled>true</enabled>"
         "\n        <bind_addr>0.0.0.0</bind_addr>"

@@ -36,7 +36,10 @@ Run the commands in this README from the repository root.
 - Linux with Python 3.11 or newer.
 - SSH access to every cluster node.
 - An SSH account with passwordless `sudo` on every node.
-- `git`, `helm`, `kubectl` and an SSH client.
+- `git`, `curl` and an SSH client.
+- `helm` and `kubectl`, unless the control machine is itself a
+  `control_plane` node: kubespray installs both there during the `cluster`
+  step, so preflight only warns until the cluster exists.
 - Network access to every node, the local container registry and the Git
   submodule repositories.
 

@@ -879,6 +879,26 @@ def test_the_cu_datastores_declare_log_and_remote_control() -> None:
         assert "<ocudu_remote_control_extensions>" in _nrm(plan, role)
 
 
+def test_split_log_levels_do_not_flood_the_disk() -> None:
+    """Keep INFO only where the gates read evidence.
+
+    The DU defaults at INFO log every slot/PDU (PHY/MAC/SCHED/RLC/GTPU/FAPI,
+    GBs per day); CU-UP does the same for PDCP/GTP-U.  The E2-DU logger is
+    not bound to a log option and keeps its default level, so E2 setup and
+    control-ack lines survive `warning`.  CU-UP keeps E1AP at INFO because
+    verify-userplane.sh rebuilds live sessions from the BearerContext* lines;
+    CU-CP stays at INFO for the N2/RRC lines it is read for.
+    """
+    plan = _plan()
+    du = _nrm(plan, "du")
+    assert "<all_level>warning</all_level>" in du
+    assert "<all_level>info</all_level>" not in du
+    cu_up = _nrm(plan, "cu_up")
+    assert "<all_level>warning</all_level>" in cu_up
+    assert "<e1ap_level>info</e1ap_level>" in cu_up
+    assert "<all_level>info</all_level>" in _nrm(plan, "cu_cp")
+
+
 def test_the_steps_configure_one_o1_profile_per_release(tmp_path) -> None:
     """One helm release per function, each with the chart's O1 base layer.
 
