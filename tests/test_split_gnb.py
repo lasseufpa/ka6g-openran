@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -564,7 +565,7 @@ def _run_post_render(manifest: str, *, profile: str = "du", callhome: str = "fal
         **os.environ,
         "OCUDU_SPLIT_PROFILE": profile,
         "OCUDU_O1_CALLHOME": callhome,
-        "OCUDU_O1_DU_SLICES": "1:10:100:10:10;2:10:100:10:10;3:10:100:10:10",
+        "OCUDU_O1_DU_SLICES": "1:100:100:1:10;2:100:100:1:10;3:100:100:1:10",
     }
     result = subprocess.run(
         [sys.executable, str(SPLIT_POST_RENDER)],
@@ -978,3 +979,169 @@ def test_the_cu_cp_datastore_carries_the_site_tracking_area() -> None:
     datastore = rendered["gnb/gnb1/cu-cp-o1.xml"]
 
     assert "<nRTAC>1</nRTAC>" in datastore
+
+
+# --------------------------------------------------------------------------- #
+# DU CPU layout: the affinities the O1 adapter cannot carry
+# --------------------------------------------------------------------------- #
+
+O1_OVERRIDE_DIR = (
+    Path(__file__).resolve().parents[1]
+    / "ran-helm-charts"
+    / "ocudu-gnb"
+    / "o1-overrides"
+)
+ADAPTER_TEMPLATES = (
+    Path(__file__).resolve().parents[1]
+    / "ran-helm-charts"
+    / "ocudu-gnb"
+    / "vendor"
+    / "ocudu_o1_adapter"
+    / "templates"
+)
+
+
+def _cpus(spec: object) -> set[int]:
+    out: set[int] = set()
+    for part in str(spec).split(","):
+        lo, _, hi = part.partition("-")
+        out.update(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
+def _render_du_o1_template(**overrides) -> dict:
+    """Render `o1-overrides/du.yaml` the way the O1 adapter does.
+
+    The site file is mounted over the adapter's own `du.yaml`; `_header.yaml`
+    and `_trailer.yaml` still come from the adapter image, so the loader
+    searches both directories in that order.
+    """
+    import jinja2
+
+    source = (O1_OVERRIDE_DIR / "du.yaml").read_text(encoding="utf-8")
+    source = source.replace("__SITE_SLICES__", "[]")
+    env = jinja2.Environment(
+        loader=jinja2.FileSystemLoader(
+            [str(O1_OVERRIDE_DIR), str(ADAPTER_TEMPLATES)]
+        )
+    )
+    context = dict(
+        top_level_config={"gnb_du_id": 3},
+        ru_sdr_config={},
+        ofh_cells=[{"network_interface": "0000:17:06.1"}],
+        ru_dummy_config={},
+        hal_config={"eal_args": "--lcores (0-15)@(6-21) --socket-mem=2048"},
+        du_cells=[{"pci": 1}],
+        ntn_satellites=None,
+        cell_config={"plmn": "00101"},
+        expert_phy_config={},
+        expert_execution_config={},
+        testmode_config={"enabled": False},
+        du_config={},
+        f1ap_config={},
+        f1u_config={},
+        log_config={},
+        remote_control_config={},
+        metrics_config={},
+        pcap_config={},
+        e2_config={},
+    )
+    context.update(overrides)
+    return yaml.safe_load(env.from_string(source).render(**context))
+
+
+def test_the_du_o1_template_pins_the_cpu_layout_in_the_pod_cpuset() -> None:
+    """The affinities have no YANG augmentation, so the adapter template is the
+    only place the DU's CPU layout can be set in O1 mode.  Without it every
+    OCUDU thread shares the whole 16-core cpuset.  The named CPUs must stay
+    inside the pod's exclusive set (the datastore's EAL lcore mask), and the
+    busy-waiting OFH workers must not share cores with the main pool.
+    """
+    eal = re.search(r"<eal_args>.*?@\(([-0-9,]+)\)", _nrm(_plan(), "du"))
+    assert eal, "the DU datastore carries no eal_args lcore mask"
+    pod_cpus = _cpus(eal.group(1))
+
+    expert = _render_du_o1_template()["expert_execution"]
+    affinities = expert["affinities"]
+    main_pool = _cpus(affinities["main_pool_cpus"])
+    timing = _cpus(affinities["ofh"]["timing_cpu"])
+    txrx = [_cpus(mask) for mask in affinities["ofh"]["txrx_cpus"]]
+
+    for named in [main_pool, timing, *txrx]:
+        assert named <= pod_cpus
+    assert not (main_pool & timing)
+    assert all(not (main_pool & mask) for mask in txrx)
+    assert not (timing & txrx[0])
+
+    # Explicit thread count: with this mask the derived default would be
+    # clamped to len(main_pool) - 3, below the 11 the 100 MHz / 4-layer cell
+    # needs.
+    threads = expert["threads"]
+    assert threads["main_pool"]["nof_threads"] > len(main_pool) - 3
+    assert threads["main_pool"]["nof_threads"] <= len(main_pool)
+    assert threads["upper_phy"]["max_pusch_and_srs_concurrency"] == 11
+    assert threads["ofh"]["enable_busy_waiting"] is True
+
+
+def test_the_du_o1_template_keeps_datastore_thread_overrides() -> None:
+    """`ocudu_expert_execution_extensions` in the datastore still wins over the
+    site defaults (that is the only part of the layout YANG can carry)."""
+    expert = _render_du_o1_template(
+        expert_execution_config={
+            "main_pool": {"nof_threads": 9},
+            "upper_phy": {"max_pusch_and_srs_concurrency": "auto"},
+        }
+    )["expert_execution"]
+    assert expert["threads"]["main_pool"]["nof_threads"] == 9
+    assert expert["threads"]["upper_phy"]["max_pusch_and_srs_concurrency"] == "auto"
+
+
+# --------------------------------------------------------------------------- #
+# DU slice defaults: every slice is best-effort over the whole cell
+# --------------------------------------------------------------------------- #
+
+CHART_DIR = Path(__file__).resolve().parents[1] / "ran-helm-charts" / "ocudu-gnb"
+EXPECTED_SLICE_SPEC = "1:100:100:1:10;2:100:100:1:10;3:100:100:1:10"
+
+
+def _default_slices(script: Path) -> str:
+    match = re.search(r'^DEFAULT_SLICES = "([^"]+)"', script.read_text(), re.M)
+    assert match, f"{script.name} carries no DEFAULT_SLICES"
+    return match.group(1)
+
+
+def test_every_du_slice_default_is_best_effort_over_the_whole_cell(tmp_path) -> None:
+    """min = max = 100 and dedicated at the CLI minimum in every place that seeds
+    the DU RRM policy.
+
+    The combination is load-bearing, not cosmetic: with min < max the scheduler
+    builds a `{0, min}` candidate per slice and slot, that candidate takes the
+    UE's single PDSCH occasion (TS 38.214 5.1), so a one-UE slice is capped at
+    its min ratio and never reaches max; and dedicated PRBs are reserved for
+    *every* slice, so a larger ded shrinks what any one of them can be granted.
+    `ded` has to stay at 1: OCUDU's CLI range for `--ded_prb_policy_ratio` is
+    [1, 100], a 0 aborts the gNB at start-up. The four sources (both
+    post-renderers, the chart values, the runner step) must not drift apart.
+    """
+    assert _default_slices(CHART_DIR / "post-render.py") == EXPECTED_SLICE_SPEC
+    assert _default_slices(CHART_DIR / "post-render-split.py") == EXPECTED_SLICE_SPEC
+
+    values = yaml.safe_load((CHART_DIR / "values.yaml").read_text())
+    # `config.gnb-config.yml` is the non-O1 gNB config, embedded as text.
+    gnb_cfg = yaml.safe_load(values["config"]["gnb-config.yml"])
+    slicing = gnb_cfg["cell_cfg"]["slicing"]
+    assert [entry["sst"] for entry in slicing] == [1, 2, 3]
+    for entry in slicing:
+        sched = entry["sched_cfg"]
+        assert sched["min_prb_policy_ratio"] == 100
+        assert sched["max_prb_policy_ratio"] == 100
+        assert sched["ded_prb_policy_ratio"] == 1
+
+    step = _gnb_step(build_deploy(_step_plan(), tmp_path).steps)
+    du_helm = next(
+        cmd
+        for cmd in step.commands
+        if cmd.argv[0] == "helm" and cmd.env.get("OCUDU_SPLIT_PROFILE") == "du"
+    )
+    assert du_helm.env["OCUDU_O1_DU_SLICES"] == EXPECTED_SLICE_SPEC
+

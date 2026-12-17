@@ -1014,12 +1014,14 @@ def _du_slices(gnb) -> str:
     """The scenario's DU slices in the post-renderers' `sst:min:max:ded:prio` form.
 
     Same ratios as the non-O1 `config.cell_cfg.slicing` in the chart's values:
-    every slice may use the whole cell, with a 10 % floor. Only the DU slice
-    list is injected at deploy time; the CU-CP's ``tai_slice_support_list``
-    comes from the datastore's RRMPolicyRatio members, which the adapter
-    renders itself.
+    every slice is best-effort over the whole cell (`min = max = 100`, dedicated
+    at the minimum OCUDU accepts: `--ded_prb_policy_ratio` is range [1, 100], a
+    0 aborts the gNB at start-up), so no slice is capped at its `min` ratio.
+    Only the DU slice list is injected at deploy time; the CU-CP's
+    ``tai_slice_support_list`` comes from the datastore's RRMPolicyRatio
+    members, which the adapter renders itself.
     """
-    return ";".join(f"{sst}:10:100:10:10" for sst in gnb.radio.slices)
+    return ";".join(f"{sst}:100:100:1:10" for sst in gnb.radio.slices)
 
 
 def _gnb_step(
