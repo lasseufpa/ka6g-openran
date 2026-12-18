@@ -212,11 +212,18 @@ class Ocudu:
     ``auto`` where the runner reads the nodes' AVX-512 NFD label), not a source
     or image tag.  ``build`` is ``auto`` (build only when the image is absent),
     ``always`` or ``never``.
+
+    ``config`` is the escape hatch for OCUDU's own parameters: a mapping in the
+    gNB config file's own vocabulary (``cell_cfg.pdsch.max_rank``, ...) whose
+    leaves overwrite the values the runner would otherwise render.  It is
+    applied to the O1 datastore, which is what both shapes actually run on (see
+    ``runner/render/cell_overrides.py``).
     """
 
     build: str = "auto"
     march: str = "auto"
     sources: Mapping[str, OcuduSource] = field(default_factory=dict)
+    config: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -887,6 +894,46 @@ def _parse_ocudu_source(raw: Any, where: str) -> OcuduSource:
     return OcuduSource(commit=commit)
 
 
+#: ``cell_cfg`` leaves the runner derives from elsewhere in the scenario.  An
+#: override of one of these would be overwritten by the runner's own value on
+#: the way out (the radio block wins), so it is refused rather than silently
+#: dropped.
+_RESERVED_CELL_CFG_LEAVES = {
+    "dl_arfcn": "gnbs[].radio.dl_arfcn",
+    "band": "gnbs[].radio.band",
+    "pci": "gnbs[].radio.pci",
+    "plmn": "gnbs[].radio.plmn",
+    "tac": "gnbs[].radio.tac",
+    "slicing": "gnbs[].radio.slices",
+}
+
+
+def _parse_ocudu_config(raw: Any, where: str) -> dict[str, Any]:
+    """Parse ``ocudu.config``: OCUDU parameters to overwrite the defaults.
+
+    The block is deliberately free-form below ``cell_cfg`` -- the OCUDU key
+    names are the interface, so a parameter the runner does not know about is
+    still expressible.  Which paths can actually reach the gNB is decided by
+    the renderer (``runner/render/cell_overrides.py``), which fails loudly on a
+    leaf the O1 datastore cannot carry.
+    """
+    if raw is None:
+        return {}
+    data = _require_mapping(raw, where)
+    _reject_unknown(data, {"cell_cfg"}, where)
+    if "cell_cfg" not in data:
+        return {}
+    cell = _require_mapping(data["cell_cfg"], f"{where}.cell_cfg")
+    for key in sorted(cell):
+        if key in _RESERVED_CELL_CFG_LEAVES:
+            raise ConfigError(
+                f"{where}.cell_cfg.{key}: the runner sets this from "
+                f"{_RESERVED_CELL_CFG_LEAVES[key]}; change it there instead of "
+                f"overriding it here"
+            )
+    return {"cell_cfg": cell}
+
+
 def _parse_gnb_ocudu(raw: Any, where: str, split: GnbSplit) -> Ocudu:
     """Parse the per-gNB ``ocudu:`` block (build policy + per-function refs)."""
     if raw is None:
@@ -895,7 +942,7 @@ def _parse_gnb_ocudu(raw: Any, where: str, split: GnbSplit) -> Ocudu:
             "`march` (optional) and `sources` for each function and O1 sidecar"
         )
     data = _require_mapping(raw, where)
-    _reject_unknown(data, {"build", "march", "sources"}, where)
+    _reject_unknown(data, {"build", "march", "sources", "config"}, where)
 
     march = _as_str(data.get("march", "auto"), f"{where}.march").lower()
     if march not in _OCUDU_MARCH:
@@ -921,7 +968,12 @@ def _parse_gnb_ocudu(raw: Any, where: str, split: GnbSplit) -> Ocudu:
         role: _parse_ocudu_source(sources_raw[role], f"{where}.sources.{role}")
         for role in expected
     }
-    return Ocudu(build=build, march=_OCUDU_MARCH[march], sources=sources)
+    return Ocudu(
+        build=build,
+        march=_OCUDU_MARCH[march],
+        sources=sources,
+        config=_parse_ocudu_config(data.get("config"), f"{where}.config"),
+    )
 
 
 def _parse_nodes(raw: Any) -> dict[str, NodeFacts]:

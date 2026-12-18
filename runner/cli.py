@@ -6,6 +6,7 @@
     python -m runner apply       # converge the cluster to testbed.yaml
     python -m runner status      # what Argo says about the deployment
     python -m runner destroy     # tear the deployment down (reverse order)
+    python -m runner destroy-all # tear down EVERY scenario, whatever --config
 
 Exit codes: 0 success, 1 a step failed, 2 invalid config, 3 preflight failed.
 """
@@ -19,12 +20,12 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import addressing, config, o1 as o1_mod, preflight, status
+from . import addressing, config, discover, o1 as o1_mod, preflight, status
 from .errors import ConfigError, RenderError, StepError
 from .images import ensure_images
 from .render import render_all, write
 from .sh import Runner
-from .steps import build_deploy, build_destroy, execute, outdir_default
+from .steps import build_deploy, build_destroy, build_destroy_all, execute, outdir_default
 
 DEFAULT_CONFIG = "testbed.yaml"
 
@@ -87,6 +88,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="print commands without running them"
     )
 
+    # Unlike `destroy`, this one is deliberately NOT scoped to --config: the
+    # objects that are live were created by SOME scenario, and a scenario switch
+    # is exactly the case where the file you pass no longer describes them (the
+    # gNB shape, the transport, the simulated fleets, the xApps and the rApp all
+    # differ between scenarios).
+    p_destroy_all = sub.add_parser(
+        "destroy-all",
+        help="tear down EVERY scenario this repository defines, whatever --config names",
+    )
+    p_destroy_all.add_argument(
+        "--yes", action="store_true", help="do not ask for confirmation"
+    )
+    p_destroy_all.add_argument(
+        "--only", action="append", metavar="STEP", help="run only these steps (repeatable)"
+    )
+    p_destroy_all.add_argument(
+        "--dry-run", action="store_true", help="print commands without running them"
+    )
+
     p_status = sub.add_parser("status", help="report the Argo verdicts")
     p_status.add_argument(
         "--settle",
@@ -118,6 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="register",
         help="register (default) | status | deregister | hostkeys",
+    )
+    p_o1.add_argument(
+        "--all",
+        action="store_true",
+        help="deregister every ocudu- authorisation, not just this config's "
+        "(for destroy-all)",
     )
     p_o1.add_argument(
         "--dry-run", action="store_true", help="print what would change"
@@ -154,6 +180,8 @@ def main(argv: list[str] | None = None) -> int:
             return _apply(plan, sh, outdir, args)
         if args.command == "destroy":
             return _destroy(plan, sh, args, outdir)
+        if args.command == "destroy-all":
+            return _destroy_all(plan, sh, args, outdir)
         if args.command == "status":
             return _status(sh, args)
         if args.command == "images":
@@ -324,7 +352,7 @@ def _o1(plan, sh: Runner, args) -> int:
     if args.action == "status":
         return o1_mod.status(plan, sh, target)
     if args.action == "deregister":
-        o1_mod.deregister(plan, sh, target)
+        o1_mod.deregister(plan, sh, target, everything=args.all)
         return 0
     o1_mod.register(plan, sh, target)
     return 0
@@ -415,6 +443,41 @@ def _apply(plan, sh: Runner, outdir: Path, args) -> int:
 def _destroy(plan, sh: Runner, args, outdir: Path) -> int:
     deploy = build_destroy(plan, outdir, rappmanager_url=_rappmanager_url(plan, sh))
     print("Teardown plan (reverse order; namespaces and PVCs that hold data are kept)")
+    _print_steps(deploy)
+    execute(deploy, sh, only=args.only, confirm=not args.yes)
+    print("\ndone")
+    return 0
+
+
+def _destroy_all(plan, sh: Runner, args, outdir: Path) -> int:
+    # The inventory is read from the cluster, not from a file: a scenario that
+    # was edited or deleted after it was applied is named by nothing else.
+    # Those reads are strictly read-only, so they run for real even under
+    # --dry-run -- a plan built from skipped queries would be empty and look
+    # like "nothing to do".
+    reader = Runner(dry_run=False, verbose=False)
+    node_port, _detail = preflight.resolve_rappmanager(reader)
+    rappmanager_url = (
+        f"http://{plan.testbed.cluster.access_ip}:{node_port}" if node_port else None
+    )
+    found = discover.inventory(reader, rappmanager_url)
+
+    print("What is deployed right now (read from the cluster, no config involved):")
+    lines = list(discover.describe(found))
+    if not lines:
+        print("  nothing — no runner release, labelled object, gNB NAD or rApp")
+    for line in lines:
+        print(f"  {line}")
+
+    deploy = build_destroy_all(
+        found,
+        rappmanager_url=rappmanager_url,
+        config_path=plan.testbed.source,
+    )
+    print(
+        "\nTeardown plan for all of it (reverse order; namespaces and PVCs that "
+        "hold data are kept)"
+    )
     _print_steps(deploy)
     execute(deploy, sh, only=args.only, confirm=not args.yes)
     print("\ndone")

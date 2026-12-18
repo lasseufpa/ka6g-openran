@@ -37,7 +37,38 @@ plan first and asks for confirmation unless `--yes` is given.
 | `images` | **yes** | Build and push scenario-owned images only when their registry tags are missing |
 | `apply` | **yes** | Preflight, render, then execute the steps |
 | `status` | no | Argo workflow history and CronWorkflow state |
-| `destroy` | **yes** | Reverse-order teardown (namespaces and PVCs are kept) |
+| `destroy` | **yes** | Reverse-order teardown of what `--config` describes (namespaces and PVCs are kept) |
+| `destroy-all` | **yes** | Teardown of what is **deployed**, read from the cluster — no config file involved |
+
+`destroy` is scoped to the config it is given: it removes the objects *that*
+file describes, which is what you want while iterating on one scenario. It
+stops being right the moment the file changes — a scenario switch, or any edit
+to a scenario that is already applied — because the live objects were named by
+the file **as it was when they were created** (a split gNB is three releases
+where a monolithic one is `ocudu-gnb`, and the transport, the simulated fleets,
+NORI, the CCC xApp, the slicing rApp and the O1 authorisations each exist in
+some files and not others).
+
+`destroy-all` therefore asks the **cluster** (`runner/discover.py`), not a file:
+
+| recognised by | what it finds |
+| --- | --- |
+| chart family of the helm release (`CHART_FAMILIES`) | `open5gs`, `ocudu-gnb`, `ocudu-cu-cp/-cu-up/-du`, `mininet`, `onos`, `ka6g-ueransim`, `linuxptp`, the two xApp charts |
+| the label `app.kubernetes.io/part-of=ka6g-testbed` | the NORI Deployment, the NIC prep DaemonSet + ConfigMap |
+| name | the gNB NADs (`ocudu-gnb-n2/-n3`), which the runner applies itself |
+| the rAppManager's own `/rapps` API | rApps **this repository packages** (anything else installed there is left alone) |
+
+Argo and the O1 sweep are always emitted (both tolerate a cluster that has
+neither). Steps are one per object found, in the reverse of the deploy order —
+Argo first, the rApp before the xApp that consumes its policies, NORI before
+the gNB it shares a namespace with, the transport last — and `--only` takes the
+same per-object names (`gnb-gnb1-du`, `transport-mininet`, …). A chart the
+runner starts deploying must be added to `CHART_FAMILIES`, or `destroy-all` will
+not see it. Switching is then the same two commands whatever is live, and
+whatever the repository files say:
+
+    python -m runner destroy-all --yes
+    python -m runner --config <the new scenario> apply --yes
 
 Useful flags: `--config PATH`, `--out DIR`, `--only STEP` (repeatable),
 `--dry-run`, `--yes`, `--skip-preflight`, `--offline` (no cluster queries).
@@ -280,6 +311,54 @@ gnbs:
   one Deployment and one `gnb.log`, and a split gNB has three of each. It stays
   out of the Argo `stacks` (as a simulated gNB does) instead of reporting a
   healthy gNB as failed.
+
+
+### OCUDU parameters from the scenario (`ocudu.config`)
+
+Anything the OCUDU chart does not expose as a runner key can still be set, in
+OCUDU's **own config-file vocabulary**: what is written under
+`gnbs[].ocudu.config` overwrites the value the runner would otherwise render.
+
+```yaml
+gnbs:
+  - id: gnb1
+    kind: ocudu
+    ocudu:
+      sources: {...}
+      config:
+        cell_cfg:
+          nof_antennas_dl: 4
+          pdsch:
+            max_rank: 4
+            mcs_table: qam256
+          pusch:
+            max_rank: 4
+```
+
+* **It is written into the O1 datastore, because that is what the gNB runs on.**
+  Both shapes render with `o1.enable_ocudu_o1: true` (the chart default, and
+  `render/split.py` pins it), so the chart **ignores** its `config:` YAML and the datastore
+  is the config: the adapter templates it back into the gNB's own YAML at pod
+  start. `runner/render/cell_overrides.py` therefore writes each leaf into the
+  matching `ocudu_nrcelldu_*_extensions` container of
+  `gnb/<id>/<function>-o1.xml` (monolithic: `o1Config.o1-config.xml`).
+* **The mapping is the adapter's, inverted.** `cell_cfg.pdsch.max_rank` →
+  `<ocudu_nrcelldu_pdsch_extensions><max_rank>`; the group table is the inverse
+  of `vendor/ocudu_o1_adapter/src/yaml_to_netconf.py` (`_CHANNEL_CONTAINERS`), so
+  a leaf accepted here is one the adapter knows how to render back out. Leaves
+  that live in the base container (`nof_antennas_dl`, `nof_antennas_ul`,
+  `common_scs`, `band`) are accepted bare; `common_scs: 30` is emitted as the
+  model's `KHZ_30`. A container the chart has none of (e.g.
+  `ocudu_nrcelldu_pusch_extensions`) is created.
+* **Everything else fails the render**, loudly: an unknown group, a non-scalar
+  leaf (lists are not projected), or a datastore with no
+  `ocudu_nrcelldu_extensions` (a CU's). A silently dropped parameter would
+  deploy a gNB that does not have what the scenario asked for.
+* **Leaves the runner owns are refused at parse time**, with the block to use
+  instead: `cell_cfg.{dl_arfcn,band,pci,plmn,tac}` come from `radio:`,
+  `cell_cfg.slicing` from `radio.slices`. Only `cell_cfg:` is accepted as a
+  top-level key of `config:`.
+* Only the DU carries a cell, so a split gNB's CU datastores are untouched.
 
 
 ### Where each plane enters the emulated network (`attach`)

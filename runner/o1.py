@@ -768,19 +768,33 @@ def status(plan: AddressPlan, run: Runner, target: SdncTarget) -> int:
     return 0
 
 
-def deregister(plan: AddressPlan, run: Runner, target: SdncTarget) -> None:
-    """Remove this plan's authorisations (teardown)."""
+def deregister(
+    plan: AddressPlan, run: Runner, target: SdncTarget, *, everything: bool = False
+) -> None:
+    """Remove this plan's authorisations (teardown).
+
+    ``everything`` removes every ``ocudu-`` entry whatever the plan says.  That
+    is what ``destroy-all`` needs: the authorisations that are live may belong
+    to a scenario other than the file it was given.  Other users' entries are
+    still left alone -- ``stale_node_ids`` only ever returns ids this runner
+    owns.
+    """
     wanted = devices(plan)
-    if not wanted:
+    if not wanted and not everything:
         return
+    mounts = () if everything else tuple(device.mount_point for device in wanted)
     user, password = target.credentials(run)
     if run.dry_run:
-        for device in wanted:
-            print(f"DRY-RUN would remove {device.mount_point}")
+        for mount_point in mounts:
+            print(f"DRY-RUN would remove {mount_point}")
         return
     with _port_forward(run, target) as base:
         sdnc = Sdnc(base, user, password)
         existing = sdnc.allowed_nodes()
-        for device in wanted:
-            if device.mount_point in existing:
-                sdnc.delete_device(device.mount_point)
+        if everything:
+            for mount_point in stale_node_ids(existing, ()):
+                sdnc.delete_device(mount_point)
+            return
+        for mount_point in mounts:
+            if mount_point in existing:
+                sdnc.delete_device(mount_point)

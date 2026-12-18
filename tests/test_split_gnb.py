@@ -685,6 +685,84 @@ def test_the_post_renderer_installs_the_site_du_entrypoint() -> None:
     script = yaml.safe_load(rendered)["data"]["entrypoint-ocudu-du.sh"]
     assert "set_f1u_ext_addr" in script
     assert "POD_IP" in script
+    assert "update_du_cpu_affinities" in script
+
+
+# The O1 template's own CPU ids, i.e. the layout of a 16-core cpuset that
+# starts at 6 -- what the DU got when it was the first Guaranteed pod admitted
+# to the radio host.
+DU_TEMPLATE_CPUSET = "6-21"
+DU_TEMPLATE_MAIN_POOL = "6-18"
+DU_TEMPLATE_TIMING = "19"
+DU_TEMPLATE_TXRX = "20"
+
+DU_AFFINITY_CONFIG = """\
+expert_execution:
+  affinities:
+    main_pool_cpus: "6-18"
+    main_pool_pinning: mask
+    ofh:
+      timing_cpu: "19"
+      txrx_cpus:
+        - "20"
+  threads:
+    main_pool:
+      nof_threads: 11
+"""
+
+
+def _derive_du_affinities(tmp_path: Path, cpuset: str) -> str:
+    """Run the entrypoint's affinity derivation on a fake cpuset."""
+    script = (
+        Path(__file__).resolve().parents[1]
+        / "ran-helm-charts"
+        / "ocudu-gnb"
+        / "entrypoint"
+        / "entrypoint-ocudu-du.sh"
+    )
+    assert script.exists(), f"{script} is missing"
+    # Strip the trailing `main "$@"` so sourcing does not try to start a DU, and
+    # stub the cgroup reader: the pod's own cpuset is what varies on the cluster.
+    stripped = tmp_path / "entrypoint-ocudu-du.sh"
+    stripped.write_text(
+        "\n".join(script.read_text(encoding="utf-8").splitlines()[:-1]) + "\n",
+        encoding="utf-8",
+    )
+    cfg = tmp_path / "du-config.yml"
+    cfg.write_text(DU_AFFINITY_CONFIG, encoding="utf-8")
+    driver = tmp_path / "driver.sh"
+    driver.write_text(
+        f"set -e\nsource {stripped}\n"
+        f"get_container_cpus() {{ echo '{cpuset}'; }}\n"
+        f"update_du_cpu_affinities {cfg}\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["bash", str(driver)], check=True, capture_output=True, text=True)
+    return cfg.read_text(encoding="utf-8")
+
+
+def test_the_du_affinities_follow_the_pod_cpuset_not_absolute_ids(
+    tmp_path: Path,
+) -> None:
+    """A Guaranteed pod's exclusive cores are chosen by the kubelet at admission
+    time, lowest free first.  With the two CU halves deployed before the DU the
+    DU's 16 cores start at 12, not at 6, and a hardcoded `main_pool_cpus: 6-18`
+    makes OCUDU refuse to start ("Invalid CPU core selected").  The entrypoint
+    therefore re-derives the layout from the pod's own cpuset, exactly like it
+    already does for the EAL lcore mask.
+    """
+    derived = _derive_du_affinities(tmp_path, "12-27")
+    assert 'main_pool_cpus: "12-24"' in derived
+    assert 'timing_cpu: "25"' in derived
+    assert '- "26"' in derived
+    # the busy-waiting OFH workers never share a core with the main pool
+    assert 'main_pool_cpus: "6-18"' not in derived
+
+    # ... and on the cpuset the template was written for it is a no-op.
+    same = _derive_du_affinities(tmp_path, DU_TEMPLATE_CPUSET)
+    assert f'main_pool_cpus: "{DU_TEMPLATE_MAIN_POOL}"' in same
+    assert f'timing_cpu: "{DU_TEMPLATE_TIMING}"' in same
+    assert f'- "{DU_TEMPLATE_TXRX}"' in same
 
 
 def test_the_cu_entrypoints_drop_the_pod_ip_injection() -> None:

@@ -30,6 +30,7 @@ from ..config import GnbKind
 from ..errors import RenderError
 from ..ocudu import OCUDU_COMPONENTS, image_tag_for
 from ..preflight import E2TERM_PORT
+from .cell_overrides import apply_cell_overrides
 
 #: Historical log directory of the reference deployment; later gNBs get a
 #: per-instance subdirectory so two gNBs can never share one log file.
@@ -582,6 +583,7 @@ def _patched_o1_config(
         )
 
     radio = pair.pair.gnb.radio
+    gnb = pair.pair.gnb
     # (pattern, replacement, human description)
     substitutions: list[tuple[str, str, str]] = [
         (r"<gNBId>\d+</gNBId>", f"<gNBId>{radio.gnb_id}</gNBId>", "gNBId"),
@@ -676,7 +678,13 @@ def _patched_o1_config(
                 f"{path}: patching o1Config[{filename!r}] changed the XML "
                 f"structure; refusing to deploy a malformed datastore"
             )
-        patched_files[filename] = content
+        # The scenario's own OCUDU parameters last: they are explicit, and the
+        # datastore is the config the gNB actually runs on.
+        patched_files[filename] = apply_cell_overrides(
+            content,
+            gnb.ocudu.config if gnb.ocudu else None,
+            where=f"{path}: o1Config[{filename!r}]",
+        )
 
     missing = [label for label, count in counts.items() if count == 0]
     if missing:

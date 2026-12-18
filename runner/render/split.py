@@ -54,6 +54,7 @@ import yaml
 from ..addressing import AddressPlan, PairPlan
 from ..errors import RenderError
 from ..ocudu import OCUDU_COMPONENTS, image_tag_for
+from .cell_overrides import apply_cell_overrides
 from .gnb import (
     GNB_ID_BIT_LENGTH,
     HOST_LOG_PATH,
@@ -85,6 +86,29 @@ VES_PORT = 8080
 _SIDECAR_RESOURCES: dict[str, dict[str, str]] = {
     "requests": {"cpu": "500m", "memory": "512Mi"},
     "limits": {"cpu": "500m", "memory": "512Mi"},
+}
+
+#: Main-container CPU of the CU halves, on the radio host.
+#:
+#: Integer requests == limits keep the pod Guaranteed, which is what lets the
+#: kubelet's static CPU manager hand the container *exclusive* cores instead of
+#: the node's shared cpuset -- the same rule the DU relies on.  The charts'
+#: defaults (1 CPU for the CU-CP, 2 for the CU-UP) were sized for a CU that is
+#: not in the user-plane path: measured on this testbed at 300 Mbit/s of DL the
+#: CU-UP alone burns ~1.2 cores of user+system time on the shared pool, so a
+#: 2-CPU quota throttles it well before the ~800 Mbit/s the radio can carry.
+#: ``nori_twin`` runs CU-CP, CU-UP and DU inside one 16-core exclusive cpuset;
+#: this is that budget split per function on the same host (wk05 exposes 26
+#: exclusive cores: PTP 2, DU 16, CU-UP 4, CU-CP 2, 2 spare).
+_CU_RESOURCES: dict[str, dict[str, dict[str, str]]] = {
+    "cu_cp": {
+        "requests": {"cpu": "2", "memory": "4Gi"},
+        "limits": {"cpu": "2", "memory": "4Gi"},
+    },
+    "cu_up": {
+        "requests": {"cpu": "4", "memory": "4Gi"},
+        "limits": {"cpu": "4", "memory": "4Gi"},
+    },
 }
 
 #: SCTP/UDP ports of the three split Services (the charts' defaults, repeated
@@ -254,6 +278,14 @@ def render_component(
         # Permission denied".  An emptyDir is writable and keeps the log for the
         # life of the pod, which is all a CU half needs.
         values["persistence"] = {"enabled": False}
+
+    if entry.role in _CU_RESOURCES:
+        # The CU halves are in the user-plane path whenever the PDU session
+        # exists, so they get the same treatment as the DU: a whole number of
+        # exclusive cores on the radio host instead of a fraction of the shared
+        # pool.  Without this the entry falls back to the chart's 1/2-CPU
+        # defaults and `ocucp`/`ocuup` are throttled by their own cgroup quota.
+        values["resources"] = _CU_RESOURCES[entry.role]
 
     if entry.role == "cu_cp":
         values["config"] = {
@@ -587,6 +619,15 @@ def nrm_config(
         block = _add_cu_extensions(block, entry)
 
     block = _rewrite_e2(block, entry, e2term_addr, e2term_port)
+
+    # The scenario's own OCUDU parameters (``gnbs[].ocudu.config``).  Only the
+    # DU carries a cell, so only its datastore has the containers to write into.
+    if entry.role == "du":
+        block = apply_cell_overrides(
+            block,
+            gnb.ocudu.config if gnb.ocudu else None,
+            where=f"{gnb.id}.du O1 datastore",
+        )
 
     return (
         '<ManagedElement xmlns="urn:3gpp:sa5:_3gpp-common-managed-element">\n'

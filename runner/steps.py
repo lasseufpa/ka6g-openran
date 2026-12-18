@@ -25,11 +25,12 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .addressing import AddressPlan
 from .config import PtpRole
-from .errors import ConfigError, StepError
+from .errors import ConfigError, RenderError, StepError
+from . import discover
 from . import o1 as o1_mod
 from .preflight import E2TERM_PORT
 from .render import nic, ptp
@@ -390,20 +391,7 @@ def build_destroy(
     outdir = outdir or outdir_default()
 
     if testbed.argo_enabled:
-        steps.append(
-            Step(
-                name="argo",
-                title="Argo: remove the ka6g objects (engine kept)",
-                commands=(
-                    Command(
-                        argv=("./argo/install.sh",),
-                        cwd=OPS_DIR,
-                        env={"UNINSTALL": "true"},
-                        note="removes the WorkflowTemplate, CronWorkflow and RBAC",
-                    ),
-                ),
-            )
-        )
+        steps.append(_argo_teardown_step())
 
     if testbed.rapps:
         # Reverse of the deploy order: the rApp goes before the xApp that
@@ -690,6 +678,294 @@ def build_destroy(
         )
 
     return DeployPlan(steps=tuple(steps))
+
+
+def build_destroy_all(
+    found: discover.Inventory,
+    *,
+    rappmanager_url: str | None = None,
+    config_path: Path | None = None,
+) -> DeployPlan:
+    """Teardown of what is ACTUALLY deployed, with no config file involved.
+
+    ``destroy`` removes what a config file describes.  That is right while the
+    file still matches the deployment and useless the moment it does not --
+    which is the case both at a scenario switch and after any edit to a config
+    that is already applied: the objects that are live were named by the file
+    as it was WHEN THEY WERE CREATED (a split gNB is three releases where a
+    monolithic one is ``ocudu-gnb``; the transport, the simulated fleets, NORI,
+    the CCC xApp and the rApp each exist in some files and not others).
+
+    So the input is an inventory read back from the cluster
+    (:mod:`runner.discover`), and the output is one step per object found, in
+    the reverse of the deploy order.  Nothing here depends on which file is
+    passed -- or on any file at all.
+    """
+    steps: list[Step] = [_argo_teardown_step()]
+
+    for family in discover.TEARDOWN_ORDER:
+        if family == "rapp":
+            steps += _rapp_teardown_steps(found, rappmanager_url)
+        elif family == "xapp":
+            for release in found.of_family("xapp"):
+                steps.append(
+                    Step(
+                        name=release.label,
+                        title=f"xApp {release.name}: uninstall ({release.namespace})",
+                        commands=(
+                            Command(
+                                argv=(
+                                    "dms_cli",
+                                    "uninstall",
+                                    release.name,
+                                    release.namespace,
+                                ),
+                                ignore_failure=True,
+                            ),
+                        ),
+                    )
+                )
+        elif family == "nori":
+            # NORI is a plain Deployment the runner applies itself, so it is
+            # found by its label, not by a chart.
+            for item in found.of_kind("Deployment"):
+                steps.append(
+                    Step(
+                        name=f"deployment-{item.name}",
+                        title=f"{item.namespace}/{item.name}: delete the Deployment",
+                        commands=(
+                            Command(
+                                argv=(
+                                    "kubectl",
+                                    "-n",
+                                    item.namespace,
+                                    "delete",
+                                    "deployment",
+                                    item.name,
+                                    "--ignore-not-found",
+                                ),
+                            ),
+                        ),
+                    )
+                )
+        elif family == "o1":
+            steps.append(_o1_deregister_all_step(config_path))
+        elif family == "gnb":
+            for name, releases in _group_releases(found.of_family("gnb")):
+                steps.append(_uninstall_step(name, releases, family))
+            if found.nads:
+                steps.append(_gnb_nads_step(found.nads))
+        elif family == "nic":
+            for namespace, name in _labelled_workloads(found):
+                steps.append(
+                    Step(
+                        name=f"daemonset-{name}",
+                        title=(
+                            f"{namespace}/{name}: delete the DaemonSet and its ConfigMap"
+                        ),
+                        commands=(
+                            Command(
+                                argv=(
+                                    "kubectl",
+                                    "-n",
+                                    namespace,
+                                    "delete",
+                                    "daemonset,configmap",
+                                    name,
+                                    "--ignore-not-found",
+                                ),
+                                ignore_failure=True,
+                                note="the NIC keeps its current settings: no attempt "
+                                "is made to undo them",
+                            ),
+                        ),
+                    )
+                )
+        else:
+            for name, releases in _group_releases(found.of_family(family)):
+                steps.append(_uninstall_step(name, releases, family))
+
+    return DeployPlan(steps=tuple(steps))
+
+
+#: How a discovered release is described, per family.
+_FAMILY_TITLES: Mapping[str, str] = {
+    "core": "core",
+    "gnb": "gNB release",
+    "ptp": "PTP",
+    "sim": "simulated RAN",
+    "transport": "transport",
+}
+
+
+def _group_releases(
+    releases: Sequence[discover.Release],
+) -> tuple[tuple[str, tuple[discover.Release, ...]], ...]:
+    """A family's releases, grouped by name, keeping the order they came in.
+
+    One simulated fleet is one release NAME per namespace (``ueransim-core1`` in
+    ``sim`` and ``sim-direct``), so grouping keeps the step names unique and the
+    teardown of one fleet one step.
+    """
+    grouped: dict[str, list[discover.Release]] = {}
+    for release in releases:
+        grouped.setdefault(release.name, []).append(release)
+    return tuple((name, tuple(group)) for name, group in grouped.items())
+
+
+def _uninstall_step(
+    name: str, releases: Sequence[discover.Release], family: str
+) -> Step:
+    """One discovered helm release (or the same name in several namespaces)."""
+    what = _FAMILY_TITLES.get(family, family)
+    namespaces = ", ".join(release.namespace for release in releases)
+    return Step(
+        name=f"{family}-{name}",
+        title=f"{what} {name}: uninstall ({namespaces})",
+        commands=tuple(
+            Command(
+                argv=("helm", "uninstall", release.name, "-n", release.namespace),
+                ignore_failure=True,
+            )
+            for release in releases
+        ),
+    )
+
+
+def _labelled_workloads(
+    found: discover.Inventory,
+) -> tuple[tuple[str, str], ...]:
+    """The DaemonSet/ConfigMap pairs the runner applied itself, deduplicated.
+
+    The NIC prep is one ConfigMap plus one DaemonSet of the same name, and a
+    single `kubectl delete daemonset,configmap <name>` removes both -- so the
+    two labelled objects must not become two steps.
+    """
+    found_names: list[tuple[str, str]] = []
+    for item in found.labelled:
+        if item.kind not in ("DaemonSet", "ConfigMap"):
+            continue
+        key = (item.namespace, item.name)
+        if key not in found_names:
+            found_names.append(key)
+    return tuple(found_names)
+
+
+def _gnb_nads_step(nads: tuple[tuple[str, str], ...]) -> Step:
+    """The gNB NADs: applied by the runner, so no chart release owns them."""
+    by_namespace: dict[str, list[str]] = {}
+    for namespace, name in nads:
+        by_namespace.setdefault(namespace, []).append(name)
+    commands = tuple(
+        Command(
+            argv=(
+                "kubectl",
+                "-n",
+                namespace,
+                "delete",
+                "network-attachment-definitions",
+                *sorted(by_namespace[namespace]),
+                "--ignore-not-found",
+            ),
+            ignore_failure=True,
+            note="NAD cleanup: a stale NAD makes a later pod attach to an old IP",
+        )
+        for namespace in sorted(by_namespace)
+    )
+    return Step(name="gnb-nads", title="gNB NADs: delete", commands=commands)
+
+
+def _rapp_teardown_steps(
+    found: discover.Inventory, rappmanager_url: str | None
+) -> list[Step]:
+    """One step per rApp the rAppManager reported.
+
+    The guard talks to the rAppManager's own API instead of ``rappctl``: the
+    tool needs the staged tree of the scenario that deployed the rApp, which a
+    config-independent teardown may not have (or may have for the wrong
+    package).  It deletes the instance, deprimes, deletes the package and
+    verifies, which is what the tool would have done.
+    """
+    if not rappmanager_url:
+        return []
+    steps: list[Step] = []
+    for rapp in found.rapps:
+        commands = tuple(
+            Command(
+                argv=(
+                    "bash",
+                    "-c",
+                    _RAPP_ABSENT_QUERY,
+                    "rapp-absent",
+                    rappmanager_url,
+                    rapp.name,
+                    instance,
+                ),
+                ignore_failure=True,
+                note="delete the instance, deprime and delete the package, then verify",
+            )
+            for instance in (rapp.instances or ("",))
+        )
+        steps.append(
+            Step(
+                name=f"rapp-{rapp.name}",
+                title=f"rApp {rapp.name}: undeploy and delete the package",
+                commands=commands,
+            )
+        )
+    return steps
+
+
+def _argo_teardown_step() -> Step:
+    """The Argo teardown, shared by `destroy` and `destroy-all`.
+
+    Always first: the reconcile loop would otherwise re-apply what the rest of
+    the plan removes.  The script passes ``--ignore-not-found`` to every
+    delete, so it is safe on a cluster where nothing was ever applied.
+    """
+    return Step(
+        name="argo",
+        title="Argo: remove the ka6g objects (engine kept)",
+        commands=(
+            Command(
+                argv=("./argo/install.sh",),
+                cwd=OPS_DIR,
+                env={"UNINSTALL": "true"},
+                note="removes the WorkflowTemplate, CronWorkflow and RBAC",
+            ),
+        ),
+    )
+
+
+def _o1_deregister_all_step(config_path: Path | None) -> Step:
+    """One call removes every ``ocudu-`` authorisation the runner owns.
+
+    ``--all`` ignores the devices a config names, which is what a
+    config-independent teardown needs.  A config path is still passed because
+    the CLI loads one to start; its contents do not matter for this action.
+    """
+    return Step(
+        name="o1",
+        title="O1: remove every ocudu- authorisation from the SMO",
+        commands=(
+            Command(
+                argv=(
+                    sys.executable,
+                    "-m",
+                    "runner",
+                    "--config",
+                    str(Path(config_path or "testbed.yaml").expanduser().resolve()),
+                    "o1",
+                    "deregister",
+                    "--all",
+                ),
+                cwd=REPO,
+                ignore_failure=True,
+                note="every ocudu- entry this runner owns; other users' entries "
+                "are left alone",
+            ),
+        ),
+    )
 
 
 # --------------------------------------------------------------------------- //
