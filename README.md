@@ -53,12 +53,22 @@ python -m pip install -r k8s/kubespray/requirements.txt
 python -m pip install pyyaml
 ```
 
-Initialize all repository submodules after cloning:
+Clone the repository with all its submodules. Everything is fetched over HTTPS,
+so no SSH key is needed:
+
+```bash
+git clone --recurse-submodules https://github.com/lasseufpa/ka6g-openran.git
+cd ka6g-openran
+```
+
+In an existing clone, initialize or refresh the submodules with:
 
 ```bash
 git submodule sync --recursive
 git submodule update --init --recursive
 ```
+
+To push changes, see [Contributing over SSH](#contributing-over-ssh).
 
 Verify the required tools:
 
@@ -552,3 +562,38 @@ Use `--force` only when all nodes and the cluster may be reset.
 - [5G Core](core-helm-charts/README.md)
 - [RAN](ran-helm-charts/README.md)
 - [Operations loop](ops/README.md)
+
+## Contributing over SSH
+
+`.gitmodules` uses HTTPS so that anyone can clone. Collaborators do not need to
+edit it: add your SSH key to your GitHub account and run this once per
+workstation.
+
+```bash
+git config --global url."git@github.com:lasseufpa/".insteadOf "https://github.com/lasseufpa/"
+ssh -T git@github.com   # check that GitHub accepts your key
+```
+
+Git then uses SSH for every `lasseufpa` repository, submodules included, in
+both new and existing clones. Third-party submodules keep using HTTPS.
+
+Submodules are checked out at a pinned commit, not on a branch. To change one,
+push the submodule first and then the pointer in this repository:
+
+```bash
+cd core-helm-charts
+git switch main && git pull
+# edit, then:
+git commit -am "..." && git push
+cd ..
+git add core-helm-charts
+git commit -m "Update core-helm-charts" && git push
+```
+
+`ka6g-ueransim` is nested inside `ran-helm-charts`, so push it first, then
+`ran-helm-charts`, then this repository.
+
+## License
+
+Licensed under the Apache License 2.0; see [LICENSE](LICENSE). Third-party
+submodules and files that state another license keep their own.

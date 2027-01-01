@@ -1,27 +1,27 @@
 [submodule "ran-helm-charts"]
 	path = ran-helm-charts
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ran-helm-charts.git
+	url = https://github.com/lasseufpa/ran-helm-charts.git
 [submodule "core-helm-charts"]
 	path = core-helm-charts
-	url = https://gitlab.lasse.ufpa.br/nextwins/wp1/core-helm-charts
+	url = https://github.com/lasseufpa/core-helm-charts.git
 [submodule "tn-mininet-charts"]
 	path = tn-mininet-charts
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/tn-mininet-charts.git
+	url = https://github.com/lasseufpa/tn-mininet-charts.git
 [submodule "xapps/kpm-python-xapp"]
 	path = xapps/kpm-python-xapp
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/kpm-python-xapp.git
+	url = https://github.com/lasseufpa/kpm-python-xapp.git
 [submodule "k8s/kubespray"]
 	path = k8s/kubespray
 	url = https://github.com/kubernetes-sigs/kubespray.git
 [submodule "vllm-helm-chart"]
 	path = vllm-helm-chart
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/vllm-helm-chart.git
+	url = https://github.com/lasseufpa/vllm-helm-chart.git
 [submodule "ops"]
 	path = ops
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ops.git
+	url = https://github.com/lasseufpa/ka6g-ops.git
 [submodule "xapps/ccc-python-x-app"]
 	path = xapps/ccc-python-x-app
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/ccc-python-x-app.git
+	url = https://github.com/lasseufpa/ccc-python-xapp.git
 [submodule "rics/near-rt-ric/ric-dep"]
 	path = rics/near-rt-ric/ric-dep
 	url = https://gerrit.o-ran-sc.org/r/ric-plt/ric-dep
@@ -30,5 +30,5 @@
 	url = https://github.com/o-ran-sc/it-dep.git
 [submodule "rapps/slicing-rapp"]
 	path = rapps/slicing-rapp
-	url = http://gitlab.lasse.ufpa.br/nextwins/wp1/slicing-rapp.git
+	url = https://github.com/lasseufpa/slicing-rapp.git
 
