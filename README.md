@@ -414,9 +414,9 @@ scenario, the real and simulated radios are checked together.
 Validate and preview the scenario:
 
 ```bash
-python -m runner validate --config testbed.yaml
-python -m runner plan --config testbed.yaml
-python -m runner preflight --config testbed.yaml
+python -m runner --config testbed.yaml validate
+python -m runner --config testbed.yaml plan
+python -m runner --config testbed.yaml preflight
 ```
 
 `plan` prints derived IPs, subnets, NADs, routes and commands. `preflight`
@@ -426,7 +426,7 @@ a read-only plan that does not query cluster resources.
 Render the generated values and manifests without deploying:
 
 ```bash
-python -m runner render --config testbed.yaml
+python -m runner --config testbed.yaml render
 ```
 
 Artifacts are written to `runner/generated/` by default.
@@ -434,7 +434,7 @@ Artifacts are written to `runner/generated/` by default.
 Deploy or reconcile the scenario:
 
 ```bash
-python -m runner apply --config testbed.yaml
+python -m runner --config testbed.yaml apply
 ```
 
 The runner first renders the plan, confirms the action and deploys the
@@ -450,10 +450,10 @@ components in this order:
 Useful execution flags:
 
 ```bash
-python -m runner apply --config testbed.yaml --yes
-python -m runner apply --config testbed.yaml --dry-run
-python -m runner apply --config testbed.yaml --only core-core1
-python -m runner apply --config testbed.yaml --only gnb-gnb1
+python -m runner --config testbed.yaml apply --yes
+python -m runner --config testbed.yaml apply --dry-run
+python -m runner --config testbed.yaml apply --only core-core1
+python -m runner --config testbed.yaml apply --only gnb-gnb1
 ```
 
 Use `--only` to resume or redeploy a specific step. Repeat `--only` to select
@@ -464,8 +464,8 @@ multiple steps.
 Check the generated plan and scenario summary:
 
 ```bash
-python -m runner validate --config testbed.yaml
-python -m runner status --config testbed.yaml
+python -m runner --config testbed.yaml validate
+python -m runner --config testbed.yaml status
 kubectl get pods -A
 ```
 
@@ -506,9 +506,9 @@ For xApp metrics and reconciliation details, see:
 Edit `testbed.yaml`, then validate and apply again:
 
 ```bash
-python -m runner validate --config testbed.yaml
-python -m runner plan --config testbed.yaml
-python -m runner apply --config testbed.yaml
+python -m runner --config testbed.yaml validate
+python -m runner --config testbed.yaml plan
+python -m runner --config testbed.yaml apply
 ```
 
 The same command is used for scale-out, scale-in and configuration changes.
@@ -519,13 +519,13 @@ fleet is scaled down.
 Preview teardown:
 
 ```bash
-python -m runner destroy --config testbed.yaml --dry-run
+python -m runner --config testbed.yaml destroy --dry-run
 ```
 
 Destroy in reverse deployment order:
 
 ```bash
-python -m runner destroy --config testbed.yaml --yes
+python -m runner --config testbed.yaml destroy --yes
 ```
 
 This removes the deployed scenario; it does not remove the Kubernetes platform.
