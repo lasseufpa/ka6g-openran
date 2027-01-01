@@ -1,4 +1,4 @@
-# ka6g-testbed
+# ka6g-openran
 
 This repository installs and manages a complete KA6G testbed on Kubernetes.
 Use the two declarative tools in this repository:
