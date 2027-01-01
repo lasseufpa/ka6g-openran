@@ -8,8 +8,8 @@ all:
       access_ip: 10.10.61.235
       ansible_user: k8s-admin
       ansible_python_interpreter: /usr/bin/python3
-      ansible_password: lasse
-      ansible_become_password: lasse
+      ansible_password: CHANGE_ME
+      ansible_become_password: CHANGE_ME
       ansible_become_method: sudo
     ka6g-lab-wk1:
       ansible_host: 10.10.61.215
@@ -17,8 +17,8 @@ all:
       access_ip: 10.10.61.215
       ansible_user: k8s-admin
       ansible_python_interpreter: /usr/bin/python3
-      ansible_password: lasse
-      ansible_become_password: lasse
+      ansible_password: CHANGE_ME
+      ansible_become_password: CHANGE_ME
       ansible_become_method: sudo
     ka6g-lab-wk2:
       ansible_host: 10.10.61.186
@@ -26,8 +26,8 @@ all:
       access_ip: 10.10.61.186
       ansible_user: k8s-admin
       ansible_python_interpreter: /usr/bin/python3
-      ansible_password: lasse
-      ansible_become_password: lasse
+      ansible_password: CHANGE_ME
+      ansible_become_password: CHANGE_ME
       ansible_become_method: sudo
   children:
     kube_control_plane:

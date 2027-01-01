@@ -51,11 +51,11 @@ ssh:
   # or a key, not both.  A password is stored in clear text here: acceptable
   # for lab VMs, use a key for anything that matters.
   user: k8s-admin
-  password: lasse
+  password: CHANGE_ME
   # private_key: /home/you/.ssh/id_ed25519
   #
   # Defaults to `password`.  Only set it when sudo asks for a different secret.
-  become_password: lasse
+  become_password: CHANGE_ME
   # port: 22
 
 # Hardware facts, declared ONCE per node.  The key is the inventory hostname,
