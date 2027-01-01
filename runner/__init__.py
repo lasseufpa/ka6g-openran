@@ -1,4 +1,4 @@
-"""ka6g-testbed scenario runner.
+"""ka6g-openran scenario runner.
 
 Reads one site-specific file (``testbed.yaml``) and converges a Kubernetes
 cluster to the mobile-network deployment it describes:

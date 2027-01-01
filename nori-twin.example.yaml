@@ -1,5 +1,5 @@
 # =============================================================================
-# ka6g-testbed — "nori twin" TEMPLATE: a real gNB and the ns-3 simulator, with
+# ka6g-openran — "nori twin" TEMPLATE: a real gNB and the ns-3 simulator, with
 # NO transport between them.
 #
 # One physical OCUDU gNB and NORI sharing one core, with no emulated network in

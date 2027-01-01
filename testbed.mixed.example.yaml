@@ -1,5 +1,5 @@
 # =============================================================================
-# ka6g-testbed — ONE REAL RADIO AND THREE SIMULATED ONES, on one core.
+# ka6g-openran — ONE REAL RADIO AND THREE SIMULATED ONES, on one core.
 #
 # This is the scenario the ops loop was extended for, and the one deployed on
 # the live testbed.  A physical OCUDU gNB on wk05 and three simulated UERANSIM

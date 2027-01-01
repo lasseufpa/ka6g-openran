@@ -1,5 +1,5 @@
 # =============================================================================
-# ka6g-testbed — the only file you edit to deploy a scenario.
+# ka6g-openran — the only file you edit to deploy a scenario.
 #
 # Everything site specific lives here.  Everything internal (N2/N3 addresses,
 # subnets, VLANs, ports, namespaces) is derived from the order of the entries
